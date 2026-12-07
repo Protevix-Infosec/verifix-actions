@@ -1,0 +1,310 @@
+# release-check: policy and lint gate for verifix-actions.
+#
+# Fails when:
+# - the baked callback hostname and the OIDC audience environment do not pair
+#   up (ADR-0028 section 3). A hostname must be in exactly one allow-list and
+#   paired with that list's audience: `local_hosts` with `local`,
+#   `prod_hosts` with `prod`. `prod_hosts` is empty until a production
+#   hostname exists, so every prod pairing fails today;
+# - the parsed workflows have any shape other than the expected one: exact
+#   top-level and job keys, explicit per-job permissions, a timeout on every
+#   job, runs-on ubuntu-24.04, steps that are block-style mappings with known
+#   keys, GitHub-owned actions pinned by full SHA with a version comment, no
+#   overwrite, no expression inside a run script, no secrets, no anchors or
+#   aliases (ADR-0026 sections 1 to 3);
+# - the caller template differs in shape from the expected one;
+# - actionlint (pinned by version and SHA-256) reports a problem.
+# It also checks ADR-0026 G4: a job without id-token: write has no OIDC
+# request variables.
+#
+# The checks parse YAML with the runner image's preinstalled mikefarah yq v4
+# and evaluate the result with jq. Any parse error or unexpected type fails
+# closed. Failure messages are fixed strings: no file content is printed, so a
+# pull request cannot inject workflow commands through this job's log.
+#
+# A pull request can change this file too. This check is a guard against
+# mistakes; the control is the reusable-workflow SHA allow-list on the
+# Verifix side, plus code-owner review on main.
+
+name: release-check
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: policy
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Policy checks
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::release-check: $1"; exit 1; }
+          scan=.github/workflows/scan.yml
+          check=.github/workflows/release-check.yml
+          caller=templates/caller-verifix.yml
+          work="${RUNNER_TEMP}/release-check"
+          mkdir -p "${work}"
+
+          # 0. yq: the runner image's mikefarah yq v4. Its version is recorded.
+          command -v yq > /dev/null || fail "yq is missing from the runner image"
+          yq_version="$(yq --version 2> /dev/null || true)"
+          yq_re='mikefarah/yq.* version v?4\.[0-9]+'
+          [[ "${yq_version}" =~ $yq_re ]] || fail "expected mikefarah yq v4"
+          echo "release-check: ${yq_version}"
+
+          # 1a. The anchor/alias query, and a self-test of it. `alias` on a
+          #     plain node returns the node's own value in yq v4, so the query
+          #     tests the node kind instead. The self-test runs this exact
+          #     query on fixtures and expects exact counts: a clean file 0, an
+          #     anchor 1, an anchor and its alias 2, a merge key 2. An alias
+          #     always comes with its anchor, so only the exact count shows
+          #     that the alias itself was caught.
+          anchor_query='[.. | select(anchor != "" or kind == "alias")] | length'
+          selftest="${work}/anchor-selftest"
+          mkdir -p "${selftest}"
+          printf 'a: 1\nb: text with & and * in it\nc: [x, y]\n' > "${selftest}/clean.yml"
+          printf 'base: &b\n  x: 1\n' > "${selftest}/anchor.yml"
+          printf 'base: &b\n  x: 1\nuse: *b\n' > "${selftest}/alias.yml"
+          printf 'base: &b\n  x: 1\nm:\n  <<: *b\n  y: 2\n' > "${selftest}/merge.yml"
+          n="$(yq "${anchor_query}" "${selftest}/clean.yml" 2> /dev/null)" || fail "anchor self-test could not run"
+          [[ "${n}" == "0" ]] || fail "anchor self-test: a clean file was flagged"
+          for t in anchor:1 alias:2 merge:2; do
+            n="$(yq "${anchor_query}" "${selftest}/${t%%:*}.yml" 2> /dev/null)" || fail "anchor self-test could not run"
+            [[ "${n}" == "${t##*:}" ]] || fail "anchor self-test: ${t%%:*} gave ${n}, expected ${t##*:}"
+          done
+          echo "release-check: anchor self-test passed"
+
+          # 1b. Parse each file. No anchors or aliases; no flow style under jobs.
+          for f in "${scan}" "${check}" "${caller}"; do
+            json="${work}/$(basename "${f}").json"
+            yq -o=json '.' "${f}" > "${json}" 2> /dev/null || fail "${f}: not valid YAML"
+            n="$(yq "${anchor_query}" "${f}" 2> /dev/null)" \
+              || fail "${f}: anchor check failed"
+            [[ "${n}" == "0" ]] || fail "${f}: anchors and aliases are not allowed"
+            n="$(yq '[.jobs | .. | select(style == "flow")] | length' "${f}" 2> /dev/null)" \
+              || fail "${f}: style check failed"
+            [[ "${n}" == "0" ]] || fail "${f}: flow-style YAML is not allowed under jobs"
+          done
+          scan_json="${work}/scan.yml.json"
+          check_json="${work}/release-check.yml.json"
+          caller_json="${work}/caller-verifix.yml.json"
+
+          # Shared jq definitions. Messages are fixed strings.
+          defs='
+            def step_problems(job):
+              (if (.steps | type) != "array" or (.steps | length) == 0
+                 then "\(job): steps must be a non-empty list" else empty end),
+              ((.steps // [])[] |
+                if type != "object" then "\(job): a step is not a mapping"
+                elif (keys - ["env", "id", "name", "run", "uses", "with"]) != [] then "\(job): a step has an unexpected key"
+                elif has("run") == has("uses") then "\(job): a step needs exactly one of run or uses"
+                elif has("env") and (.env | type) != "object" then "\(job): step env must be a mapping"
+                elif has("with") and (.with | type) != "object" then "\(job): step with must be a mapping"
+                elif has("run") and ((.run | type) != "string" or (.run | test("\\$\\{\\{")))
+                  then "\(job): a run script is not a string or contains an expression"
+                elif has("uses") and ((.uses | type) != "string" or (.uses | test("^actions/[a-z0-9-]+@[0-9a-f]{40}$") | not))
+                  then "\(job): uses must be actions/<name>@<40-hex SHA>"
+                elif (.with.overwrite // false) != false then "\(job): overwrite must not be true"
+                else empty end);
+            def job_problems(job; want_keys; want_perms):
+              if type != "object" then "\(job): not a mapping"
+              else
+                (if keys != want_keys then "\(job): unexpected job keys" else empty end),
+                (if .["runs-on"] != "ubuntu-24.04" then "\(job): runs-on must be ubuntu-24.04" else empty end),
+                (if (.["timeout-minutes"] | (type == "number") or (type == "string" and test("^\\$\\{\\{")))
+                   then empty else "\(job): timeout-minutes is missing or malformed" end),
+                (if .permissions != want_perms then "\(job): permissions must be exactly \(want_perms | tojson)" else empty end),
+                step_problems(job)
+              end;
+            def no_secrets(file):
+              if [.. | objects | select(has("secrets"))] | length > 0 then "\(file): secrets are not allowed" else empty end;
+          '
+
+          report_problems() {
+            local label="$1"
+            local json="$2"
+            local program="$3"
+            local problems
+            problems="$(jq -r "${defs} ${program}" "${json}" 2> /dev/null)" || fail "${label}: unexpected shape"
+            if [[ -n "${problems}" ]]; then
+              while IFS= read -r p; do echo "::error::release-check: ${p}"; done <<< "${problems}"
+              exit 1
+            fi
+          }
+
+          # 2. scan.yml structure.
+          report_problems scan.yml "${scan_json}" '
+            (if keys != ["defaults", "jobs", "name", "on", "permissions"] then "scan.yml: unexpected top-level keys" else empty end),
+            (if .permissions != {} then "scan.yml: top-level permissions must be {}" else empty end),
+            (if .defaults != {"run": {"shell": "bash"}} then "scan.yml: defaults must be run.shell bash" else empty end),
+            (if (.on | type) != "object" or (.on | keys) != ["workflow_call"] then "scan.yml: the only trigger must be workflow_call" else empty end),
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["report", "scan"] then "scan.yml: jobs must be exactly scan and report"
+             else
+               (.jobs.scan | job_problems("scan.yml scan";
+                  ["concurrency", "name", "outputs", "permissions", "runs-on", "steps", "timeout-minutes"];
+                  {"contents": "read"})),
+               (.jobs.report | job_problems("scan.yml report";
+                  ["concurrency", "env", "name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"];
+                  {"id-token": "write"})),
+               (if .jobs.report.needs != "scan" then "scan.yml report: needs must be scan" else empty end),
+               (if (.jobs.report.env | type) != "object" or (.jobs.report.env | keys) != ["VERIFIX_CALLBACK_URL", "VERIFIX_OIDC_AUDIENCE"]
+                  then "scan.yml report: job env must hold exactly the two callback constants" else empty end),
+               (if [.jobs[].steps[]? | .env? // {} | keys[] | select(startswith("VERIFIX_CALLBACK") or startswith("VERIFIX_OIDC"))] | length > 0
+                  then "scan.yml: callback constants may be set only in the report job env" else empty end)
+             end),
+            no_secrets("scan.yml"),
+            (if [.. | strings | select(test("https?://"))] != [.jobs.report.env.VERIFIX_CALLBACK_URL]
+               then "scan.yml: a URL appears outside VERIFIX_CALLBACK_URL" else empty end),
+            (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
+               then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end)
+          '
+
+          # 3. release-check.yml structure.
+          report_problems release-check.yml "${check_json}" '
+            (if keys != ["concurrency", "defaults", "jobs", "name", "on", "permissions"] then "release-check.yml: unexpected top-level keys" else empty end),
+            (if .permissions != {} then "release-check.yml: top-level permissions must be {}" else empty end),
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["g4-no-id-token", "policy"] then "release-check.yml: jobs must be exactly policy and g4-no-id-token"
+             else
+               (.jobs.policy | job_problems("release-check.yml policy";
+                  ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
+               (.jobs["g4-no-id-token"] | job_problems("release-check.yml g4-no-id-token";
+                  ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"}))
+             end),
+            no_secrets("release-check.yml")
+          '
+
+          # 4. Caller template: exact shape.
+          report_problems caller-verifix.yml "${caller_json}" '
+            (if keys != ["jobs", "name", "on", "permissions"] then "caller: unexpected top-level keys" else empty end),
+            (if .on != {"repository_dispatch": {"types": ["verifix-scan"]}} then "caller: the only trigger must be repository_dispatch of type verifix-scan" else empty end),
+            (if .permissions != {} then "caller: top-level permissions must be {}" else empty end),
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["verifix"] then "caller: exactly one job, verifix"
+             else
+               (if (.jobs.verifix | type) != "object" or (.jobs.verifix | keys) != ["permissions", "uses", "with"]
+                  then "caller: the job may have only permissions, uses and with" else empty end),
+               (if .jobs.verifix.permissions != {"contents": "read", "id-token": "write"}
+                  then "caller: the job must grant exactly contents read and id-token write" else empty end),
+               (if .jobs.verifix.uses != "Protevix-Infosec/verifix-actions/.github/workflows/scan.yml@<FULL_SHA>"
+                  then "caller: the job must call scan.yml at the <FULL_SHA> placeholder" else empty end),
+               (if (.jobs.verifix.with | type) != "object" or (.jobs.verifix.with | keys) != ["commit_sha", "language_profile", "scan_job_id", "schema_version"]
+                  then "caller: with must pass exactly the four inputs" else empty end)
+             end),
+            no_secrets("caller")
+          '
+
+          # 5. Version comments on uses lines. yq reads the comment; jq
+          #    cannot see comments, so this is the one check made on yq output.
+          comment_re='^(# ?)?v[0-9]+\.[0-9]+\.[0-9]+$'
+          for f in "${scan}" "${check}"; do
+            json="${work}/$(basename "${f}").json"
+            want="$(jq '[.jobs[].steps[] | select(has("uses"))] | length' "${json}" 2> /dev/null)" \
+              || fail "${f}: unexpected shape"
+            mapfile -t comments < <(yq '.jobs[].steps[] | select(has("uses")) | .uses | line_comment' "${f}" 2> /dev/null || true)
+            [[ "${#comments[@]}" -eq "${want}" ]] || fail "${f}: every uses needs a version comment"
+            for c in "${comments[@]}"; do
+              [[ "${c}" =~ $comment_re ]] || fail "${f}: a uses version comment is not vX.Y.Z"
+            done
+          done
+
+          # 6. Callback hostname and audience environment pair up.
+          local_hosts=("verifix-cb.protevixinfosec.com")
+          prod_hosts=()
+          in_list() {
+            local needle="$1"
+            shift
+            local h
+            for h in "$@"; do
+              if [[ "${h}" == "${needle}" ]]; then return 0; fi
+            done
+            return 1
+          }
+          url="$(jq -r '.jobs.report.env.VERIFIX_CALLBACK_URL | strings' "${scan_json}")"
+          aud="$(jq -r '.jobs.report.env.VERIFIX_OIDC_AUDIENCE | strings' "${scan_json}")"
+          url_re='^https://([a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)/v1/actions/callback$'
+          aud_re='^verifix:(local|prod):actions-callback:v1$'
+          [[ "${url}" =~ $url_re ]] || fail "VERIFIX_CALLBACK_URL is not https://<host>/v1/actions/callback"
+          host="${BASH_REMATCH[1]}"
+          [[ "${aud}" =~ $aud_re ]] || fail "VERIFIX_OIDC_AUDIENCE is not verifix:<local|prod>:actions-callback:v1"
+          aud_env="${BASH_REMATCH[1]}"
+          is_local=false
+          is_prod=false
+          if in_list "${host}" "${local_hosts[@]}"; then is_local=true; fi
+          if in_list "${host}" "${prod_hosts[@]}"; then is_prod=true; fi
+          if [[ "${is_local}" == true && "${is_prod}" == true ]]; then
+            fail "${host} is in both local_hosts and prod_hosts"
+          fi
+          case "${aud_env}" in
+            local)
+              [[ "${is_local}" == true ]] || fail "${host} is not in local_hosts, so it cannot pair with the local audience" ;;
+            prod)
+              [[ "${is_prod}" == true ]] || fail "${host} is not in prod_hosts, so it cannot pair with the prod audience" ;;
+            *)
+              fail "unknown audience environment" ;;
+          esac
+          echo "release-check: callback host ${host} pairs with audience ${aud_env}"
+
+          echo "release-check: policy checks passed"
+
+      - name: Install actionlint (pinned)
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/actionlint"
+          mkdir -p "${dir}"
+          archive="${dir}/actionlint.tar.gz"
+          curl --silent --show-error --fail --location --proto '=https' --tlsv1.2 \
+            --max-time 120 -o "${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict -
+          tar -xzf "${archive}" -C "${dir}" actionlint
+
+      - name: actionlint
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/actionlint/actionlint" -color .github/workflows/scan.yml .github/workflows/release-check.yml
+          # The caller template carries a placeholder: lint a copy with a dummy SHA.
+          lint_dir="${RUNNER_TEMP}/lint/.github/workflows"
+          mkdir -p "${lint_dir}"
+          sed 's/@<FULL_SHA>$/@0000000000000000000000000000000000000000/' templates/caller-verifix.yml \
+            > "${lint_dir}/verifix.yml"
+          "${RUNNER_TEMP}/actionlint/actionlint" -color "${lint_dir}/verifix.yml"
+
+  g4-no-id-token:
+    name: g4-no-id-token
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Assert no OIDC request variables without id-token write
+        run: |
+          set -euo pipefail
+          if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::release-check: OIDC request variables present without id-token write (ADR-0026 G4)"
+            exit 1
+          fi
+          echo "release-check: G4 holds"

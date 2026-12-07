@@ -1,0 +1,40 @@
+# Verifix caller workflow, template v0.
+#
+# Commit this file to your repository's default branch at exactly
+#   .github/workflows/verifix.yml
+# Verifix reads that path and checks the file matches this template. Do not
+# add triggers, jobs, secrets or permissions: a changed file is refused.
+#
+# Verifix starts a scan by sending a repository_dispatch event of type
+# verifix-scan. GitHub runs repository_dispatch workflows only from the
+# default branch, so the file must live there.
+#
+# The job grants only what the Verifix reusable workflow needs. Inside it, the
+# scan job narrows to contents read and the report job narrows to id-token
+# write, which it uses to request a GitHub OIDC token for the Verifix
+# callback. No secret is passed and nothing is inherited.
+
+name: verifix
+
+on:
+  repository_dispatch:
+    types: [verifix-scan]
+
+permissions: {}
+
+jobs:
+  verifix:
+    permissions:
+      contents: read
+      id-token: write
+    # Replace <FULL_SHA> with the 40-character commit SHA of the
+    # verifix-actions release that Verifix gives you. Never a tag or a
+    # branch: Verifix refuses callbacks from a workflow SHA not on its
+    # allow-list.
+    uses: Protevix-Infosec/verifix-actions/.github/workflows/scan.yml@<FULL_SHA>
+    with:
+      # format() also accepts a numeric schema version as the string input.
+      schema_version: ${{ format('{0}', github.event.client_payload.schema_version) }}
+      scan_job_id: ${{ github.event.client_payload.scan_job_id }}
+      commit_sha: ${{ github.event.client_payload.commit_sha }}
+      language_profile: ${{ github.event.client_payload.language_profile }}
