@@ -1,0 +1,371 @@
+# Verifix reusable scan workflow, v0 (M1 demo release).
+#
+# Called only from a customer's thin caller file (templates/caller-verifix.yml),
+# which is triggered by a Verifix `repository_dispatch` of type `verifix-scan`.
+# Design: Verifix ADR-0026 (Accepted) sections 1 to 4, and ADR-0028 (local
+# demo profile against real GitHub).
+#
+# Two jobs (ADR-0026 S2):
+#   scan    contents: read only. No id-token. Checks out the dispatched commit,
+#           checks it, enforces the size caps, runs the scan and uploads one
+#           results artifact. Everything this job produces is customer-attested
+#           (ADR-0026 residual risk R1).
+#   report  id-token: write only. Never checks out customer code. Downloads the
+#           artifact by id, checks its SHA-256, builds the v1 callback body,
+#           mints a GitHub OIDC token for the Verifix audience and POSTs once,
+#           with bounded retries on 5xx and network errors.
+#
+# v0 scope: the scan is a stub. It always reports an empty findings list. No
+# scanner binary or release asset is used yet.
+#
+# Untrusted input rule: no GitHub expression appears inside a `run:` script.
+# Inputs and event values reach scripts only through `env:`, quoted, and are
+# checked against a strict pattern before use. release-check enforces this.
+#
+# The nonce is deliberately NOT a workflow input. Step `env:` and action
+# `with:` values are printed in the job log before any step can mask them, so
+# the report job reads the nonce straight from the dispatch event file,
+# validates it without printing it, and masks it.
+
+name: verifix-scan
+
+on:
+  workflow_call:
+    inputs:
+      schema_version:
+        description: Dispatch payload schema version. Must be "1".
+        type: string
+        required: true
+      scan_job_id:
+        description: Verifix scan job id (lowercase UUID).
+        type: string
+        required: true
+      commit_sha:
+        description: Commit to scan (40 lowercase hex).
+        type: string
+        required: true
+      language_profile:
+        description: >-
+          <ecosystem>-<runtime>, one of python-3.11, python-3.12,
+          javascript-20, javascript-22, java-17, java-21.
+        type: string
+        required: true
+
+# Every job narrows this explicitly (ADR-0026 G5).
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scan:
+    name: scan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # ADR-0026 D8: whole-run lifetime 30 min (Python, JavaScript) and 45 min
+    # (Java). The report job below takes at most 8 of those minutes.
+    timeout-minutes: ${{ startsWith(inputs.language_profile, 'java-') && 37 || 22 }}
+    concurrency:
+      group: verifix-scan-${{ inputs.scan_job_id }}
+      cancel-in-progress: false
+    outputs:
+      artifact_name: ${{ steps.stub_scan.outputs.artifact_name }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - name: Validate inputs
+        env:
+          SCHEMA_VERSION: ${{ inputs.schema_version }}
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          LANGUAGE_PROFILE: ${{ inputs.language_profile }}
+          EVENT_ACTION: ${{ github.event.action }}
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          sha_re='^[0-9a-f]{40}$'
+          [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
+          [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
+          [[ "${SCHEMA_VERSION}" == "1" ]] || fail "schema_version_invalid"
+          [[ "${SCAN_JOB_ID}" =~ $uuid_re ]] || fail "scan_job_id_invalid"
+          [[ "${COMMIT_SHA}" =~ $sha_re ]] || fail "commit_sha_invalid"
+          # <ecosystem>-<runtime>, the AGENTS.md section 3 MVP matrix.
+          profile_re='^(python-3\.(11|12)|javascript-(20|22)|java-(17|21))$'
+          [[ "${LANGUAGE_PROFILE}" =~ $profile_re ]] || fail "language_profile_invalid"
+          # ADR-0026 G4: this job must not be able to request an OIDC token.
+          if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            fail "scan_job_has_id_token_access"
+          fi
+          echo "verifix: inputs valid"
+
+      - name: Check out the scan commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          fetch-tags: false
+          submodules: false
+          lfs: false
+          show-progress: false
+
+      - name: Verify commit and enforce caps
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          head_sha="$(git -C src rev-parse HEAD)"
+          [[ "${head_sha}" == "${COMMIT_SHA}" ]] || fail "checkout_head_mismatch"
+          # ADR-0026 D8 caps. Over a cap means Unsupported, not scanned.
+          max_files=10000
+          max_bytes=200000000
+          files="$(find src -path src/.git -prune -o ! -type d -print | wc -l)"
+          bytes="$(du -s -b --exclude=.git src | cut -f1)"
+          if (( files > max_files )); then fail "unsupported_too_many_files"; fi
+          if (( bytes > max_bytes )); then fail "unsupported_too_large"; fi
+          echo "verifix: commit verified, ${files} files, ${bytes} bytes"
+
+      # v0 stub scan: an empty findings list in the v1 results schema.
+      - name: Scan (v0 stub)
+        id: stub_scan
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/verifix-out"
+          mkdir -p "${out_dir}"
+          # One name per run attempt: artifact names are unique within a run.
+          name="verifix-results-${GITHUB_RUN_ATTEMPT}.json"
+          jq -n -c '{version: 1, scan_job_id: env.SCAN_JOB_ID, commit_sha: env.COMMIT_SHA, findings: []}' \
+            > "${out_dir}/${name}"
+          echo "artifact_name=${name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload results artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/verifix-out/${{ steps.stub_scan.outputs.artifact_name }}
+          # Uploaded as the raw file, so artifact-digest is the file's SHA-256.
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+          # Never true (ADR-0026 section 3). release-check enforces this.
+          overwrite: false
+
+  report:
+    name: report
+    needs: scan
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    timeout-minutes: 8
+    concurrency:
+      group: verifix-report-${{ inputs.scan_job_id }}
+      cancel-in-progress: false
+    env:
+      # Baked into this release (ADR-0026 section 2, ADR-0028 section 3).
+      # release-check fails unless the hostname and the audience environment
+      # pair up: verifix-cb.protevixinfosec.com only with `local`.
+      VERIFIX_CALLBACK_URL: "https://verifix-cb.protevixinfosec.com/v1/actions/callback"
+      VERIFIX_OIDC_AUDIENCE: "verifix:local:actions-callback:v1"
+    steps:
+      - name: Validate inputs and scan outputs
+        env:
+          SCHEMA_VERSION: ${{ inputs.schema_version }}
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          LANGUAGE_PROFILE: ${{ inputs.language_profile }}
+          EVENT_ACTION: ${{ github.event.action }}
+          RUNNER_ENV: ${{ runner.environment }}
+          ARTIFACT_NAME: ${{ needs.scan.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.scan.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.scan.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          sha_re='^[0-9a-f]{40}$'
+          id_re='^[1-9][0-9]{0,18}$'
+          digest_re='^(sha256:)?[0-9a-f]{64}$'
+          [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
+          [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
+          [[ "${SCHEMA_VERSION}" == "1" ]] || fail "schema_version_invalid"
+          [[ "${SCAN_JOB_ID}" =~ $uuid_re ]] || fail "scan_job_id_invalid"
+          [[ "${COMMIT_SHA}" =~ $sha_re ]] || fail "commit_sha_invalid"
+          # <ecosystem>-<runtime>, the AGENTS.md section 3 MVP matrix.
+          profile_re='^(python-3\.(11|12)|javascript-(20|22)|java-(17|21))$'
+          [[ "${LANGUAGE_PROFILE}" =~ $profile_re ]] || fail "language_profile_invalid"
+          [[ "${ARTIFACT_ID}" =~ $id_re ]] || fail "artifact_id_invalid"
+          [[ "${ARTIFACT_DIGEST}" =~ $digest_re ]] || fail "artifact_digest_invalid"
+          [[ "${ARTIFACT_NAME}" == "verifix-results-${GITHUB_RUN_ATTEMPT}.json" ]] || fail "artifact_name_invalid"
+          # The inputs must be the dispatched values, not edited by the caller.
+          [[ "$(jq -r '.client_payload.scan_job_id | strings' "${GITHUB_EVENT_PATH}")" == "${SCAN_JOB_ID}" ]] \
+            || fail "scan_job_id_not_dispatched"
+          [[ "$(jq -r '.client_payload.commit_sha | strings' "${GITHUB_EVENT_PATH}")" == "${COMMIT_SHA}" ]] \
+            || fail "commit_sha_not_dispatched"
+          echo "verifix: inputs valid"
+
+      - name: Download results artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.scan.outputs.artifact_id }}
+          path: ${{ runner.temp }}/verifix-in
+          digest-mismatch: error
+
+      - name: Verify artifact and build callback body
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          ARTIFACT_NAME: ${{ needs.scan.outputs.artifact_name }}
+          ARTIFACT_DIGEST: ${{ needs.scan.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          max_bytes=10485760
+          in_dir="${RUNNER_TEMP}/verifix-in"
+          expected_digest="${ARTIFACT_DIGEST#sha256:}"
+
+          # Exactly one regular file of the expected name. No extraction.
+          mapfile -t entries < <(find "${in_dir}" -mindepth 1 -print)
+          [[ "${#entries[@]}" -eq 1 ]] || fail "artifact_layout_invalid"
+          file="${in_dir}/${ARTIFACT_NAME}"
+          [[ "${entries[0]}" == "${file}" && -f "${file}" && ! -L "${file}" ]] || fail "artifact_layout_invalid"
+          size="$(stat -c %s "${file}")"
+          (( size <= max_bytes )) || fail "artifact_too_large"
+          actual_digest="$(sha256sum "${file}" | cut -d ' ' -f 1)"
+          [[ "${actual_digest}" == "${expected_digest}" ]] || fail "artifact_digest_mismatch"
+
+          # Results schema v1: unknown fields rejected. The API validates
+          # again and is the control; this check is a convenience.
+          jq -e '
+            type == "object"
+            and (keys == ["commit_sha", "findings", "scan_job_id", "version"])
+            and .version == 1
+            and .scan_job_id == env.SCAN_JOB_ID
+            and .commit_sha == env.COMMIT_SHA
+            and (.findings | type == "array" and length <= 50000 and all(.[]; type == "object"))
+            and ([paths | length] | max // 0) <= 15
+            and all(.. | numbers; . == floor and fabs <= 9007199254740991)
+          ' "${file}" > /dev/null || fail "artifact_schema_invalid"
+
+          # The nonce comes from the dispatch event file, never from an input
+          # or env block (those are printed in the log). It is checked
+          # against its exact form before anything is printed, so a crafted
+          # value cannot inject a workflow command, then masked.
+          # 256 random bits, base64url without padding: 43 characters, and
+          # the last one carries 2 zero bits.
+          nonce_re='^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
+          nonce="$(jq -r '.client_payload.nonce | strings' "${GITHUB_EVENT_PATH}")"
+          [[ "${nonce}" =~ $nonce_re ]] || fail "nonce_invalid"
+          echo "::add-mask::${nonce}"
+
+          umask 077
+          body="${RUNNER_TEMP}/verifix-callback-body.json"
+          # The nonce reaches jq through its environment, never its argv.
+          VERIFIX_NONCE="${nonce}" EXPECTED_DIGEST="${expected_digest}" jq -c '{
+            version: 1,
+            scan_job_id: env.SCAN_JOB_ID,
+            nonce: env.VERIFIX_NONCE,
+            commit_sha: env.COMMIT_SHA,
+            artifact_digest: env.EXPECTED_DIGEST,
+            findings: .findings
+          }' "${file}" > "${body}"
+          unset nonce
+          body_size="$(stat -c %s "${body}")"
+          (( body_size <= max_bytes )) || fail "callback_body_too_large"
+          echo "verifix: callback body ready, ${body_size} bytes"
+
+      - name: Send callback
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          body="${RUNNER_TEMP}/verifix-callback-body.json"
+          resp="$(mktemp)"
+          hdrs="$(mktemp)"
+          trap 'rm -f "${body}" "${resp}" "${hdrs}"' EXIT
+          [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] \
+            || fail "id_token_unavailable"
+          # The request token is written into a curl config line below, so it
+          # must not contain a quote, backslash, whitespace or newline.
+          request_token_re='^[A-Za-z0-9._~+/=-]{1,8192}$'
+          [[ "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" =~ $request_token_re ]] || fail "id_token_request_token_malformed"
+          audience_q="$(jq -rn 'env.VERIFIX_OIDC_AUDIENCE | @uri')"
+          token_re='^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+          error_body_re='^\{"error":"[a-z_]{1,64}"\}$'
+          max_attempts=4
+          attempt=1
+          while :; do
+            # A fresh token for every attempt: each request carries an unseen
+            # jti and an iat inside the API's 300-second window. Credentials
+            # reach curl on stdin (--config -), never on its command line.
+            wait_s=0
+            token=""
+            if token_json="$(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+                  | curl --config - --silent --show-error --fail \
+                      --proto '=https' --tlsv1.2 \
+                      --connect-timeout 10 --max-time 20 \
+                      "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_q}")"; then
+              token="$(printf '%s' "${token_json}" | jq -r '.value | strings')"
+            fi
+            unset token_json
+            if [[ -n "${token}" ]]; then
+              # Checked before printing anything, then masked.
+              if [[ ! "${token}" =~ $token_re || "${#token}" -gt 8192 ]]; then
+                fail "oidc_token_malformed"
+              fi
+              echo "::add-mask::${token}"
+              set +e
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "${token}" \
+                | curl --config - --silent --show-error --fail-with-body \
+                    --proto '=https' --tlsv1.2 \
+                    --connect-timeout 10 --max-time 45 \
+                    -H 'Content-Type: application/json' \
+                    --data-binary "@${body}" \
+                    -D "${hdrs}" -o "${resp}" -w '%{http_code}' \
+                    "${VERIFIX_CALLBACK_URL}")"
+              rc=$?
+              set -e
+              unset token
+              if [[ "${rc}" -eq 0 && "${status}" == "202" ]]; then
+                echo "verifix: callback accepted (attempt ${attempt})"
+                exit 0
+              fi
+              if [[ "${status}" =~ ^5[0-9][0-9]$ ]]; then
+                echo "::warning::verifix: callback attempt ${attempt} got HTTP ${status}"
+                retry_after="$(grep -i '^retry-after:' "${hdrs}" | tail -n 1 | tr -d '\r' | cut -d ':' -f 2 | tr -d ' ' || true)"
+                if [[ "${retry_after}" =~ ^[0-9]{1,4}$ ]]; then
+                  # Base 10: a leading zero must not be read as octal.
+                  wait_s=$(( 10#${retry_after} ))
+                fi
+              elif [[ "${status}" == "000" ]]; then
+                echo "::warning::verifix: callback attempt ${attempt} network error (curl ${rc})"
+              else
+                # 4xx or an unexpected status: never retried. The API's
+                # error bodies are fixed codes; print one only in that form.
+                resp_text="$(head -c 256 "${resp}")"
+                if [[ "${resp_text}" =~ $error_body_re ]]; then
+                  fail "callback_refused HTTP ${status} ${resp_text}"
+                fi
+                fail "callback_refused HTTP ${status}"
+              fi
+            else
+              echo "::warning::verifix: OIDC token request failed (attempt ${attempt})"
+            fi
+            if (( attempt >= max_attempts )); then
+              fail "callback_failed_after_${max_attempts}_attempts"
+            fi
+            # Back off 5, 10, 20 s, or the server's Retry-After, capped at 30 s.
+            if (( wait_s == 0 )); then wait_s=$(( 5 * (1 << (attempt - 1)) )); fi
+            if (( wait_s > 30 )); then wait_s=30; fi
+            sleep "${wait_s}"
+            attempt=$(( attempt + 1 ))
+          done
