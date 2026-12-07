@@ -74,11 +74,33 @@ jobs:
           [[ "${yq_version}" =~ $yq_re ]] || fail "expected mikefarah yq v4"
           echo "release-check: ${yq_version}"
 
-          # 1. Parse each file. No anchors or aliases; no flow style under jobs.
+          # 1a. The anchor/alias query, and a self-test of it. `alias` on a
+          #     plain node returns the node's own value in yq v4, so the query
+          #     tests the node kind instead. The self-test runs this exact
+          #     query on fixtures and expects exact counts: a clean file 0, an
+          #     anchor 1, an anchor and its alias 2, a merge key 2. An alias
+          #     always comes with its anchor, so only the exact count shows
+          #     that the alias itself was caught.
+          anchor_query='[.. | select(anchor != "" or kind == "alias")] | length'
+          selftest="${work}/anchor-selftest"
+          mkdir -p "${selftest}"
+          printf 'a: 1\nb: text with & and * in it\nc: [x, y]\n' > "${selftest}/clean.yml"
+          printf 'base: &b\n  x: 1\n' > "${selftest}/anchor.yml"
+          printf 'base: &b\n  x: 1\nuse: *b\n' > "${selftest}/alias.yml"
+          printf 'base: &b\n  x: 1\nm:\n  <<: *b\n  y: 2\n' > "${selftest}/merge.yml"
+          n="$(yq "${anchor_query}" "${selftest}/clean.yml" 2> /dev/null)" || fail "anchor self-test could not run"
+          [[ "${n}" == "0" ]] || fail "anchor self-test: a clean file was flagged"
+          for t in anchor:1 alias:2 merge:2; do
+            n="$(yq "${anchor_query}" "${selftest}/${t%%:*}.yml" 2> /dev/null)" || fail "anchor self-test could not run"
+            [[ "${n}" == "${t##*:}" ]] || fail "anchor self-test: ${t%%:*} gave ${n}, expected ${t##*:}"
+          done
+          echo "release-check: anchor self-test passed"
+
+          # 1b. Parse each file. No anchors or aliases; no flow style under jobs.
           for f in "${scan}" "${check}" "${caller}"; do
             json="${work}/$(basename "${f}").json"
             yq -o=json '.' "${f}" > "${json}" 2> /dev/null || fail "${f}: not valid YAML"
-            n="$(yq '[.. | select(anchor != "" or alias != "")] | length' "${f}" 2> /dev/null)" \
+            n="$(yq "${anchor_query}" "${f}" 2> /dev/null)" \
               || fail "${f}: anchor check failed"
             [[ "${n}" == "0" ]] || fail "${f}: anchors and aliases are not allowed"
             n="$(yq '[.jobs | .. | select(style == "flow")] | length' "${f}" 2> /dev/null)" \
