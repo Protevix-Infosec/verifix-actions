@@ -451,6 +451,48 @@ content_case "an executable Latin-1 *.java without a shebang word is allowed" ok
 z_utf8_other() { printf '\351' | tee "$1/notes.txt" "$1/a.rb" > "$1/APP.PY"; }
 content_case "files that are not targets may have any encoding" ok z_utf8_other
 
+echo "# Target files the engine would misread fail closed: line breaks"
+for sfx in .py .pyi .js .jsx .cjs .mjs .ts .tsx .java .min.js .d.ts; do
+  utf8_case "a bare CR in *${sfx}" incomplete "f${sfx}" 'x\n// a\ry\nz\n'
+  utf8_case "CRLF line ends in *${sfx} are allowed" ok "f${sfx}" 'x\r\n\r\n// a\r\ny\r\n'
+done
+utf8_case "a CR as the first byte" incomplete a.py '\rx = 1\n'
+utf8_case "a CR as the last byte" incomplete a.py 'x = 1\n\r'
+utf8_case "a CR as the last byte after CRLF lines" incomplete a.js 'x\r\ny\r'
+utf8_case "CR CR LF" incomplete a.ts 'x\r\r\ny\r\n'
+utf8_case "LF CR" incomplete a.js 'x\n\ry\n'
+utf8_case "a file that is one CR" incomplete A.java '\r'
+utf8_case "a bare CR in a Latin-1 *.java" incomplete A.java '// \351\rclass A {}\n'
+utf8_case "a bare CR right after a Latin-1 byte pair in *.java" incomplete A.java '// \303\r\303\n'
+utf8_case "CRLF in a Latin-1 *.java is allowed" ok A.java '// \351\r\nclass A {}\r\n'
+utf8_case "a bare CR in a file that is not a target is allowed" ok notes.txt 'a\rb\n'
+z_cr_split() { { head -c 1048575 /dev/zero | tr '\0' '#'; printf '\r\n'; } > "$1/a.py"; }
+content_case "a CRLF across two reads is allowed" ok z_cr_split
+z_cr_split_bad() { { head -c 1048575 /dev/zero | tr '\0' '#'; printf '\rx\n'; } > "$1/a.py"; }
+content_case "a bare CR as the last byte of a read" incomplete z_cr_split_bad
+for word in python node ts-node; do
+  script_nul "#!/usr/bin/env ${word}\n"'// a\rb\n'; content_case "a bare CR in a ${word} script" incomplete z_fmt
+  script_nul "#!/usr/bin/env ${word}\r\n"'// a\r\nb\r\n'; content_case "CRLF in a ${word} script is allowed" ok z_fmt
+done
+for sep in 2028:'\342\200\250' 2029:'\342\200\251'; do
+  for sfx in .js .jsx .cjs .mjs .ts .tsx .min.js .d.ts; do
+    utf8_case "a raw U+${sep%%:*} in *${sfx}" incomplete "f${sfx}" "// a${sep#*:}b\n"
+  done
+  for sfx in .py .pyi .java; do
+    utf8_case "a raw U+${sep%%:*} in *${sfx} is allowed" ok "f${sfx}" "// a${sep#*:}b\n"
+  done
+  for word in node nodejs js ts-node; do
+    script_nul "#!/usr/bin/env ${word}\n// a${sep#*:}b\n"; content_case "a raw U+${sep%%:*} in a ${word} script" incomplete z_fmt
+  done
+  script_nul "#!/usr/bin/env python3\n# a${sep#*:}b\n"; content_case "a raw U+${sep%%:*} in a python script is allowed" ok z_fmt
+  utf8_case "a raw U+${sep%%:*} as the last character" incomplete a.js "x${sep#*:}"
+done
+z_sep_two() { printf '// node\n// \342\200\250\nclass A {}\n' > "$1/A.java"; chmod 755 "$1/A.java"; }
+content_case "a raw U+2028 in an executable *.java that is also a node script" incomplete z_sep_two
+utf8_case "escaped U+2028 and U+2029 are allowed" ok a.js 'const s = "\\u2028\\u2029\\u{2028}\\r";\n'
+# The neighbours of U+2028 and U+2029, and characters no language breaks a line at.
+utf8_case "other separators are allowed" ok a.ts '// \342\200\247 \342\200\252 \302\205 \013 \014 \034 \035 \036 x\n'
+
 echo "# Target files the engine would misread fail closed: paths"
 z_u_file() { echo 1 > "$1/a"$'\xff'".py"; }
 content_case "a target name that is not valid UTF-8" incomplete z_u_file
@@ -639,7 +681,9 @@ z_s_name() { echo 1 > "$1/VFXPATH_CANARY"$'\xff'".py"; }
 z_s_link() { echo 1 > "$1/VFXPATH_CANARY.txt"; ln -s VFXPATH_CANARY.txt "$1/VFXPATH_CANARY.py"; }
 z_s_utf8() { printf '# \351\n' > "$1/VFXPATH_CANARY.py"; }
 z_s_language() { echo 1 > "$1/VFXPATH_CANARY.js"; ln -s VFXPATH_CANARY.js "$1/VFXPATH_CANARY.py"; }
-for blind in z_s_nul z_s_name z_s_link z_s_utf8 z_s_language; do
+z_s_cr() { printf '# a\rb\n' > "$1/VFXPATH_CANARY.py"; }
+z_s_sep() { printf '// a\342\200\250b\n' > "$1/VFXPATH_CANARY.js"; }
+for blind in z_s_nul z_s_name z_s_link z_s_utf8 z_s_language z_s_cr z_s_sep; do
   scan_with argv.sh 900 "${blind}"; expect_status "step: ${blind#z_s_} case is engine_error/incomplete" incomplete
   check "step: ${blind#z_s_} case: opengrep is not run" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
   check "step: ${blind#z_s_} case: no file name in the log or results" \

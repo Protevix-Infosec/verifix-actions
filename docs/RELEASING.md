@@ -48,23 +48,32 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 ## Release checklist
 
 1. Merge to `main` through a reviewed pull request, with `release-check` and `fixtures` green.
-2. **Manual cross-repo pin check.** On the commit to be tagged, confirm by reading both repositories:
+2. **Manual cross-repo pin check.** Record the full SHA of the merged commit on `main`. Every step below uses exactly this commit. On it, confirm by reading both repositories:
    - the Opengrep SHA-256 in `scan.yml` equals `engines.json` linux-x64;
    - the rules SHA-256 in `scan.yml` equals `rules-bundle.json` `sha256`, and the asset URL names `rules-bundle.json` `asset`;
    - `RULES_VERIFIX_VERSION` and `RULES_GITLAB_VERSION` in `scan.yml` equal `rules-bundle.json` `ruleSetVersions`, and the Verifix `ruleset.json`;
    - the engine version `1.33.1` in `scan.yml` (fetch step, scan step and report job) equals `engines.json` `engines.opengrep.version`.
-3. Confirm that the Verifix API on `main` accepts what this release sends. RC1 sends callback body version 2, `kind: "scan"` (ADR-0032 §1), and accepts dispatch payload `schema_version` `"1"`. For RC1 that means body v2 handling (Verifix #35 slice 3) and caller-file detection (Verifix #202) are on Verifix `main`. The next step proves it.
-4. **Tag gate: no tag until a real run is accepted.** One real `scan.yml` run on `Protevix-Infosec/verifix-demo-flask`, at the commit to be tagged, must post a v2 callback that the Verifix API accepts. This can only happen after Verifix #35 slice 3 is merged. The tests in this repository do not replace it: they do not send a callback or run on the `repository_dispatch` path. Keep the evidence for the release notes: the run URL or id, the commit, and the API's acceptance.
-5. Tag the commit, for example `git tag -s v0.2.0-rc1 <commit>`, and push the tag.
-6. Record the full commit SHA: `git rev-parse 'v0.2.0-rc1^{commit}'`.
-7. Add the allow-list entry in the Verifix repository (owner-approved). Record:
-   - `sha` and `release`;
-   - `environments: [local]` while the callback host is the local demo tunnel;
+3. Confirm that the Verifix API on `main` accepts what this release sends. RC1 sends callback body version 2, `kind: "scan"` (ADR-0032 §1), and accepts dispatch payload `schema_version` `"1"`. For RC1 that means body v2 handling (Verifix #35 slice 3) and caller-file detection (Verifix #202) are on Verifix `main`. Do not go on until both are. The tag gate (step 6) proves it.
+4. **Allow-list the merged commit, before tagging.** The API accepts callbacks only from allow-listed commits, so the tag gate needs this entry. Add it in the Verifix repository (owner-approved), then restart the API and the dispatcher. Record:
+   - `sha`: the full SHA from step 2;
+   - `release`: the planned tag, for example `v0.2.0-rc1`;
+   - `environments: [local]` only;
    - the dispatch payload and callback body versions;
    - `engines.opengrep: 1.33.1`;
    - `rule_set_versions` from `rules-bundle.json`.
-8. Release notes record both SHA-256 values, the rule-set versions, and the tag gate's run evidence (step 4).
+5. Pin that SHA in the caller file of `Protevix-Infosec/verifix-demo-flask`. Leave every other caller file alone until the release is tagged.
+6. **Tag gate: no tag until a real run is accepted.** One real `scan.yml` run on `Protevix-Infosec/verifix-demo-flask`, at the allow-listed commit, must post a v2 callback that the Verifix API accepts. The tests in this repository do not replace it: they do not send a callback or run on the `repository_dispatch` path. Keep the evidence for the release notes: the run URL or id, the commit, and the API's acceptance.
+
+   If the run fails or its callback is refused, do not tag. Withdraw the commit as described below. A fix is a new commit and starts again at step 1.
+7. Tag the commit only after the API has accepted the callback, for example `git tag -s v0.2.0-rc1 <sha>`. **The tag must point at exactly the allow-listed commit:** before pushing it, check that `git rev-parse 'v0.2.0-rc1^{commit}'` equals the entry's `sha`, and that the tag name equals its `release`.
+8. Release notes record the full commit SHA, both SHA-256 values, the rule-set versions, and the tag gate's run evidence (step 6).
 
 ## Withdrawing a release
 
-Remove its allow-list entry in the Verifix repository (owner-approved) and restart the API and the dispatcher. Older releases keep working. Before a tag exists, revert the pull request instead.
+This applies to a tagged release, and to a commit that was allow-listed but failed the tag gate:
+
+1. Remove its allow-list entry in the Verifix repository (owner-approved) and restart the API and the dispatcher. Verifix then refuses its callbacks. Older releases keep working.
+2. Pin caller files that use it back to a release that is still allow-listed.
+3. If it was never tagged, do not tag it. Fix the problem in a new pull request, or revert the merged one.
+
+A commit that was merged but never allow-listed only needs the last step.

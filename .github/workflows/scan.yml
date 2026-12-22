@@ -437,6 +437,9 @@ jobs:
           #     UTF-8. Opengrep then drops every rule that needs a regular
           #     expression match. The bundle's Java rules are not affected
           #     (e2e checks this on every Java fixture in the bundle);
+          #   - a target with a line break Opengrep does not see, so that a
+          #     comment hides the code after it: a CR without an LF in any
+          #     language, or U+2028 or U+2029 in JavaScript or TypeScript;
           #   - a target file whose path is not valid UTF-8;
           #   - a symlink named like a target, unless it resolves to a target
           #     file of the same language, or to a directory, inside the
@@ -470,6 +473,8 @@ jobs:
                 close($fh);
                 incomplete() if index($data, "\0") >= 0;
                 incomplete() unless $language eq "java" || defined(text($data));
+                incomplete() if $data =~ /\r(?!\n)/;
+                incomplete() if $language =~ /\b[jt]s\b/ && $data =~ /\xE2\x80[\xA8\xA9]/;
               }
               my $root = Cwd::realpath(".");
               defined($root) or die "root";

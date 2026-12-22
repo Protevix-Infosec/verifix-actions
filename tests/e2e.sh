@@ -299,6 +299,28 @@ mkdir -p "${T}/utf8"
 step_on utf8 "${T}/utf8"
 check "valid non-ASCII JavaScript and Python: ok with all 7 findings" jq -e \
   '.scan_status == "ok" and (.findings | length) == 7' "${STEP_RESULTS}"
+# Line breaks the engine does not see: the whole file becomes one comment.
+# one_comment <line break> <first line> <file> <out>
+one_comment() { { printf '%s\n' "$2"; cat "$3"; } | SEP="$1" perl -pe 's/\n/$ENV{SEP}/' > "$4"; }
+breaks=(cr:js cr:ts cr:py cr:java u2028:js u2028:ts u2029:js u2029:ts)
+declare -A sep=([cr]=$'\r' [u2028]=$'\xe2\x80\xa8' [u2029]=$'\xe2\x80\xa9') lead=([js]='//' [ts]='//' [java]='//' [py]='#')
+declare -A sink=([js]="${sink_js}" [ts]="${sink_js}" [py]="${sink_py}" [java]="${T}/blind-ctl/A.java")
+for entry in "${breaks[@]}"; do
+  brk="${entry%%:*}" ext="${entry#*:}"
+  mkdir -p "${T}/blind-${brk}-${ext}"
+  one_comment "${sep[${brk}]}" "${lead[${ext}]} c" "${sink[${ext}]}" "${T}/blind-${brk}-${ext}/A.${ext}"
+  blind_spot "${brk}-${ext}" "${T}/blind-${brk}-${ext}"
+done
+# CRLF, the escaped characters in JavaScript, and the raw characters in Python
+# and Java (where they do not end a line) lose nothing.
+mkdir -p "${T}/breaks-ok"
+one_comment $'\r\n' '// "\u2028\u2029"' "${sink_js}" "${T}/breaks-ok/server.js"
+one_comment $'\r\n' $'# \xe2\x80\xa8 \xe2\x80\xa9 x' "${sink_py}" "${T}/breaks-ok/app.py"
+one_comment $'\r\n' $'// \xe2\x80\xa8 \xe2\x80\xa9 x' "${T}/blind-ctl/A.java" "${T}/breaks-ok/A.java"
+step_on breaks-ok "${T}/breaks-ok"
+check "CRLF, and separators that end no line: ok with every finding" jq -e --slurpfile c "${T}/blind-ctl.json" \
+  '.scan_status == "ok" and ([.findings[] | [.path, .rule_id, .start_line - 1]] | unique)
+   == ([$c[0].results[] | [(.path | split("/") | last), (.check_id | split(".") | last), .start.line] | select(.[0] != "server.ts")] | unique)' "${STEP_RESULTS}"
 # Java is allowed because the bundle's Java rules lose nothing. This runs every
 # Java fixture in the bundle, so a new rule that does lose findings fails here:
 # then drop the Java exception in check_target_contents.
