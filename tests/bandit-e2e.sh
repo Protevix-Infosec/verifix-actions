@@ -207,6 +207,14 @@ mkdir -p "${SRC}/.github/scripts"
 printf '%b' "${sink}" > "${SRC}/.github/scripts/tool.py"
 scan "${SRC}" a.py
 check "an uncovered Python file under .github does not fail the run" test "${RC}" -eq 0
+for f in w.pyw .py .hidden.py; do printf '%b' "${sink}" > "${SRC}/${f}"; done
+engine_on "${SRC}"
+check "the engine lists uncovered .pyw, .py and hidden .py files" test "${ENGINE}" == "1 0 4 4"
+scan "${SRC}" a.py
+check "so the run is ok, and reports only the covered file" jq -e \
+  '.run_status == "ok" and [.files[].path] == ["a.py"]' "${OUT}"
+check "and its exit code is 0" test "${RC}" -eq 0
+rm "${SRC}/w.pyw" "${SRC}/.py" "${SRC}/.hidden.py"
 # Bandit gives up on a path over 4096 bytes without saying so.
 (
   cd "${SRC}" || exit 1
