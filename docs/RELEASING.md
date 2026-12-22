@@ -25,9 +25,9 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
 6. At run time the guarantee is the SHA-256 pin, not cosign.
 7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step:
    - `OPENGREP_MAX_TARGET_BYTES`: the default `--max-target-bytes` in `cli/src/semgrep/constants.py`, and that a file of exactly that size is still scanned;
-   - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANG_RE`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
+   - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANGS`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
    - `list_targets`: how the engine reads the first line of an executable file. `e2e` compares this too.
-   - If an `e2e` check that "the engine alone finds nothing" fails, the engine has changed how it treats those files. Review `check_target_contents` before relaxing anything.
+   - If an `e2e` check of what "the engine alone gives" fails, the engine or the rules have changed how those files are treated. Review `check_target_contents` before relaxing anything.
 8. Repeat the network/telemetry check with the exact scan arguments.
 
 For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a release branch, not a tag. It is bound to the tagged commit:
@@ -43,7 +43,7 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 2. Create a release named `rules-<version>` on its own commit. The tag must not match `v*`, so that release-check's tag trigger does not run.
 3. Upload that exact file as `verifix-rules-<version>.tar`.
 4. Never overwrite an asset. A fix is a new version, with a new release and a new pin.
-5. If the bundle adds a rule language, extend the file-selection constants in `scan.yml` (step 7 above) before pinning it. `e2e` fails until its language list is updated.
+5. If the bundle adds a rule language, extend the file-selection constants in `scan.yml` (step 7 above) before pinning it. `e2e` fails until its language list is updated. `e2e` also fails if a new Java rule loses findings in files that are not UTF-8; then drop the Java exception in `check_target_contents`.
 
 ## Release checklist
 

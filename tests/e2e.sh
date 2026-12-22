@@ -134,6 +134,8 @@ printf 'env python\n%s12345\377' "${pad}" > "${zoo}/sb-byte8192"
 printf 'env python\n%s123456\377' "${pad}" > "${zoo}/sb-byte8193"
 printf 'env python\n%s12345\303\251' "${pad}" > "${zoo}/sb-straddle"
 cp /bin/true "${zoo}/sb-true"
+# The engine does not select a script that is not UTF-8. The check lists it.
+printf '#!/usr/bin/env node\n// \351\n' > "${zoo}/sb-latin1"
 chmod 755 "${zoo}"/sb-*
 printf '#!/usr/bin/env python\nx = 1\n' | tee "${zoo}/sb-mode500" "${zoo}/sb-mode654" > "${zoo}/sb-mode700"
 chmod 500 "${zoo}/sb-mode500"
@@ -148,7 +150,8 @@ check "the engine runs on the selection tree" test "$(engine_on "${zoo}" "${T}/z
 RUNNER_TEMP="${RT}" bash -c 'source "$1"; OPENGREP_MAX_TARGET_BYTES=0; list_oversized_targets "$2" "$3" && list_targets "$2" "$4" exact' \
   _ "${T}/scan-lib.sh" "${zoo}" "${T}/zoo-list" "${T}/zoo-list-exact"
 check "the checks list the selection tree" test $? -eq 0
-names='split("\u0000") | map(select(. != "") | ltrimstr("./")) | sort'
+# Entries are <languages>:./<path>.
+names='split("\u0000") | map(select(. != "") | .[index("./") + 2:]) | sort'
 jq -Rs "${names}" "${T}/zoo-list" > "${T}/zoo-ours.json"
 jq -Rs "${names}" "${T}/zoo-list-exact" > "${T}/zoo-exact.json"
 jq --arg root "${zoo}/" '[.paths.scanned[] | ltrimstr($root)] | sort' "${T}/zoo-raw.json" > "${T}/zoo-engine.json"
@@ -160,10 +163,10 @@ check "every file the engine selects is on the check's list" jq -n -e \
 # executables with a shebang word in the first line that it does not select.
 check "the size check's list adds only the known doubtful files" jq -n -e \
   --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-ours.json" \
-  '$o[0] - $e[0] == ["limit-over.py", "sb-args", "sb-binary", "sb-byte8192", "sb-char256", "sb-mode654", "sb-python3.12"]'
-check "the exact list is the engine's selection plus the file over the limit" jq -n -e \
+  '$o[0] - $e[0] == ["limit-over.py", "sb-args", "sb-binary", "sb-byte8192", "sb-char256", "sb-latin1", "sb-mode654", "sb-python3.12"]'
+check "the exact list is the engine's selection, the file over the limit and the non-UTF-8 script" jq -n -e \
   --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-exact.json" \
-  '$o[0] == ($e[0] + ["limit-over.py"] | sort)'
+  '$o[0] == ($e[0] + ["limit-over.py", "sb-latin1"] | sort)'
 
 echo "# The exact selection against the engine: awkward first lines and modes"
 # Each file is an executable without a suffix, unless a mode says otherwise.
@@ -229,21 +232,28 @@ check "empty repository: ok with no findings" jq -e \
 scan_repo "${here}/fixtures/repo" after-empty
 
 echo "# Files the engine misreads without an error"
-# blind_spot <label> <dir>: the engine alone reports no result and no error,
-# and the step gives engine_error. If the first check fails after an engine
-# bump, the engine may have been fixed: see docs/RELEASING.md.
-blind_spot() {
-  local raw="${T}/blind-$1.json" d="${T}/blind-step-$1" st
-  st="$(engine_on "$2" "${raw}")"
-  check "$1: the engine alone finds nothing and reports no error" jq -e --arg st "${st}" \
-    '$st == "ok" and .results == [] and .errors == [] and ((.paths.skipped // []) == [])' "${raw}"
+# step_on <label> <dir>: the whole scan step on a copy of the tree, with the
+# engine and rules already fetched. Sets STEP_RESULTS.
+step_on() {
+  local d="${T}/step-$1"
   mkdir -p "${d}/rt" "${d}/ws"
   cp -a "$2" "${d}/ws/src"
   cp -a "${RT}/verifix-engine" "${RT}/verifix-rules" "${d}/rt/"
   RUNNER_TEMP="${d}/rt" GITHUB_WORKSPACE="${d}/ws" GITHUB_OUTPUT="${d}/out" bash "${T}/scan.sh" > "${d}/scan.log" 2>&1
+  STEP_RESULTS="${d}/rt/verifix-out/verifix-results-1.json"
+}
+# blind_spot <label> <dir> [results left]: the engine alone reports only that
+# many results (0 by default) and no error, and the step gives engine_error.
+# If the first check fails after an engine bump, the engine may have been
+# fixed: see docs/RELEASING.md.
+blind_spot() {
+  local raw="${T}/blind-$1.json" left="${3:-0}" st
+  st="$(engine_on "$2" "${raw}")"
+  check "$1: the engine alone gives ${left} results and no error" jq -e --arg st "${st}" --argjson left "${left}" \
+    '$st == "ok" and (.results | length) == $left and .errors == [] and ((.paths.skipped // []) == [])' "${raw}"
+  step_on "$1" "$2"
   check "$1: the step gives engine_error, incomplete, no findings" jq -e \
-    '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' \
-    "${d}/rt/verifix-out/verifix-results-1.json"
+    '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' "${STEP_RESULTS}"
 }
 sink_js="${here}/fixtures/repo/server.js"
 sink_py="${here}/fixtures/repo/app.py"
@@ -263,6 +273,66 @@ cp "${sink_py}" "${T}/blind-link/payload.txt"
 ln -s payload.txt "${T}/blind-link/app.py"
 cp "${sink_py}" "${T}/blind-name/a"$'\xff'".py"
 for blind in nul-js nul-ts nul-java nul-py link name; do blind_spot "${blind}" "${T}/blind-${blind}"; done
+
+# Contents that are not UTF-8: one Latin-1 byte in a comment after the code.
+for ext in js jsx cjs mjs ts tsx; do
+  mkdir -p "${T}/blind-latin1-${ext}"
+  { cat "${sink_js}"; printf '// \351\n'; } > "${T}/blind-latin1-${ext}/server.${ext}"
+  blind_spot "latin1-${ext}" "${T}/blind-latin1-${ext}"
+done
+mkdir -p "${T}/blind-latin1-script" "${T}/blind-latin1-py" "${T}/blind-latin1-cookie"
+{ printf '#!/usr/bin/env node\n// \351\n'; cat "${sink_js}"; } > "${T}/blind-latin1-script/server"
+chmod 755 "${T}/blind-latin1-script/server"
+blind_spot latin1-script "${T}/blind-latin1-script"
+# Python loses the findings of some rules and keeps the others: 3 of 6 here,
+# also with a coding cookie that declares the encoding.
+{ cat "${sink_py}"; printf '# \351\n'; } > "${T}/blind-latin1-py/app.py"
+{ printf '# -*- coding: latin-1 -*-\n'; cat "${T}/blind-latin1-py/app.py"; } > "${T}/blind-latin1-cookie/app.py"
+check "control: app.py alone has 6 results" jq -e \
+  '[.results[] | select(.path | endswith("/app.py"))] | length == 6' "${T}/blind-ctl.json"
+blind_spot latin1-py "${T}/blind-latin1-py" 3
+blind_spot latin1-cookie "${T}/blind-latin1-cookie" 3
+# Valid non-ASCII text loses nothing.
+mkdir -p "${T}/utf8"
+{ printf '\357\273\277// \303\251 \346\227\245 \360\237\230\200 \357\277\277\n'; cat "${sink_js}"; } > "${T}/utf8/server.js"
+{ printf '# \303\251 \346\227\245 \360\237\230\200\n'; cat "${sink_py}"; } > "${T}/utf8/app.py"
+step_on utf8 "${T}/utf8"
+check "valid non-ASCII JavaScript and Python: ok with all 7 findings" jq -e \
+  '.scan_status == "ok" and (.findings | length) == 7' "${STEP_RESULTS}"
+# Java is allowed because the bundle's Java rules lose nothing. This runs every
+# Java fixture in the bundle, so a new rule that does lose findings fails here:
+# then drop the Java exception in check_target_contents.
+mkdir -p "${T}/java-ctl" "${T}/java-latin1"
+while IFS= read -r -d '' f; do
+  cat "${f}" > "${T}/java-ctl/$(basename "${f}")"
+  { printf '// \351 \377\n'; cat "${f}"; printf '\n// \300\200 \355\240\200\n'; } > "${T}/java-latin1/$(basename "${f}")"
+done < <(find "${RT}/verifix-rules/fixtures" -name '*.java' -print0)
+engine_on "${T}/java-ctl" "${T}/java-ctl.json" > /dev/null
+java_rules='[.results[] | [(.path | split("/") | last), (.check_id | split(".") | last)]] | sort'
+jq "${java_rules}" "${T}/java-ctl.json" > "${T}/java-want.json"
+check "control: every Java rule in the bundle has a result" jq -n -e --slurpfile w "${T}/java-want.json" \
+  --slurpfile i "${RT}/verifix-rules/meta/rule-index.json" \
+  '([$w[0][][1]] | unique) == ([$i[0].rules[] | select(.id | test("java-")) | .id] | sort)'
+engine_on "${T}/java-latin1" "${T}/java-latin1.json" > /dev/null
+check "Java that is not UTF-8 loses no result" test "$(jq "${java_rules}" "${T}/java-latin1.json")" == "$(cat "${T}/java-want.json")"
+step_on java-latin1 "${T}/java-latin1"
+check "Java that is not UTF-8: ok with findings" jq -e '.scan_status == "ok" and (.findings | length) > 0' "${STEP_RESULTS}"
+
+# A symlink to a target of another language: only that language's rules run.
+mkdir -p "${T}/blind-link-py-js" "${T}/blind-link-ts-js" "${T}/ts-ctl"
+cp "${sink_py}" "${T}/blind-link-py-js/p.js"
+ln -s p.js "${T}/blind-link-py-js/app.py"
+printf 'function f(db, x) { db.query("SELECT * FROM t WHERE a = " + x); }\n' > "${T}/ts-ctl/a.ts"
+cp "${T}/ts-ctl/a.ts" "${T}/blind-link-ts-js/b.js"
+ln -s b.js "${T}/blind-link-ts-js/a.ts"
+engine_on "${T}/ts-ctl" "${T}/ts-ctl.json" > /dev/null
+check "control: the TypeScript sink has a result as a.ts" jq -e '.results | length > 0' "${T}/ts-ctl.json"
+blind_spot link-ts-js "${T}/blind-link-ts-js"
+engine_on "${T}/blind-link-py-js" "${T}/link-py-js.json" > /dev/null
+check "link-py-js: the engine alone gives no result" jq -e '.results == []' "${T}/link-py-js.json"
+step_on link-py-js "${T}/blind-link-py-js"
+check "link-py-js: the step gives engine_error, incomplete, no findings" jq -e \
+  '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' "${STEP_RESULTS}"
 
 echo "# A target just over the limit fails the scan; other large files do not"
 cp -a "${here}/fixtures/repo" "${T}/large"

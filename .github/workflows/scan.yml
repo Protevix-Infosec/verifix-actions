@@ -335,63 +335,82 @@ jobs:
           # Re-check all three on an engine or rules bump (docs/RELEASING.md).
           # Reporting skipped files by name is verifix #221.
           OPENGREP_MAX_TARGET_BYTES=1000000
-          OPENGREP_TARGET_SUFFIXES=(.py .pyi .js .jsx .cjs .mjs .ts .tsx .java)
-          OPENGREP_SHEBANG_RE='python|python2|python3|node|nodejs|js|ts-node'
-          # One valid UTF-8 character, as bytes (RFC 3629).
-          UTF8_CHAR_RE='(?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})'
+          # Each entry is <suffix or word>:<language>. JavaScript and TypeScript
+          # are separate: each file is scanned with its own language's rules.
+          OPENGREP_TARGET_SUFFIXES='py:python pyi:python js:js jsx:js cjs:js mjs:js ts:ts tsx:ts java:java'
+          OPENGREP_SHEBANGS='python:python python2:python python3:python node:js nodejs:js js:js ts-node:ts'
           target_suffix_test=()
-          for suffix in "${OPENGREP_TARGET_SUFFIXES[@]}"; do
-            target_suffix_test+=(-o -name "*${suffix}")
+          for entry in ${OPENGREP_TARGET_SUFFIXES}; do
+            target_suffix_test+=(-o -name "*.${entry%%:*}")
           done
           target_suffix_test=("${target_suffix_test[@]:1}")
+          # Perl: text(<bytes>) is the decoded text, or undef unless the bytes
+          # are strictly valid UTF-8 (no overlong form, surrogate or code
+          # point over 10FFFF; the built-in decoder allows the last two).
+          # shellcheck disable=SC2016
+          PERL_TEXT='
+            sub text {
+              my ($text) = @_;
+              return undef unless utf8::decode($text);
+              return undef if $text =~ /[^\x{0}-\x{D7FF}\x{E000}-\x{10FFFF}]/;
+              return $text;
+            }'
 
           # list_targets <target> <out> <exact|wide> [find test...]: writes the
-          # NUL-terminated names (./path) of the regular files Opengrep would
-          # select and that pass the find tests. Like Opengrep, it ignores .git
-          # and does not follow symlinks. Fails if any part of the tree or a
-          # file cannot be read. LC_ALL=C makes names plain bytes.
+          # regular files Opengrep would select and that pass the find tests,
+          # as NUL-terminated <languages>:./<path> entries. Like Opengrep, it
+          # ignores .git and does not follow symlinks. Fails if any part of the
+          # tree or a file cannot be read. LC_ALL=C makes names plain bytes.
           # Opengrep also selects an executable file, whatever its name, when
           # its first line ends with a shebang word. It reads the line as
           # Python text: strict UTF-8 over the first 8192 bytes, lines ending
           # at CR or LF, 255 characters at most, trailing space dropped.
-          #   exact  that rule, so a compiled binary is not a target.
+          #   exact  that rule, so a compiled binary is not a target. A file
+          #          that starts with #! is listed even if it is not UTF-8:
+          #          Opengrep skips such a script without an error.
           #   wide   the word anywhere in the line: when in doubt, a target.
           list_targets() {
             local target="$1" out="$2" match="$3" work
             shift 3
             local -a executable=(-perm -0500)
             if [[ "${match}" == "wide" ]]; then executable=(-perm /111); fi
-            work="$(mktemp "${RUNNER_TEMP}/verifix-scripts.XXXXXXXX")" || return 1
+            work="$(mktemp "${RUNNER_TEMP}/verifix-candidates.XXXXXXXX")" || return 1
             (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type f "$@" \
-              \( "${target_suffix_test[@]}" \) -print0) > "${out}" 2> /dev/null || return 1
-            (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type f "$@" \
-              ! \( "${target_suffix_test[@]}" \) "${executable[@]}" -print0) > "${work}" 2> /dev/null || return 1
-            (cd "${target}" && LC_ALL=C perl -e '
+              \( "${target_suffix_test[@]}" -o "${executable[@]}" \) -print0) > "${work}" 2> /dev/null || return 1
+            (cd "${target}" && LC_ALL=C perl -e "${PERL_TEXT}"'
               use strict; use warnings;
-              my ($match, $words, $char) = @ARGV;
+              my ($match, $suffixes, $shebangs) = @ARGV;
+              my %by_suffix = map { split /:/ } split / /, $suffixes;
+              my %by_word = map { split /:/ } split / /, $shebangs;
               $/ = "\0";
               while (defined(my $name = <STDIN>)) {
                 chomp $name;
-                open(my $fh, "<:raw", $name) or die "open";
-                defined(read($fh, my $head, 8192)) or die "read";
-                close($fh);
-                if ($match eq "wide") {
-                  my ($line) = substr($head, 0, 1020) =~ /\A([^\n]*)/;
-                  next unless $line =~ /$words/;
-                } else {
-                  (my $whole = $head) =~ s/[\xC2-\xF4][\x80-\xBF]{0,2}\z//;
-                  next unless $whole =~ /\A(?:$char)*+\z/;
-                  my ($line) = $head =~ /\A([^\r\n]*)/;
-                  ($line) = $line =~ /\A((?:$char){0,255})/;
-                  utf8::decode($line);
-                  $line =~ s/[\t\x0B\x0C\x1C-\x20\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+\z//;
-                  next unless $line =~ /(?:$words)\z/;
+                my %languages;
+                $languages{$by_suffix{$1}} = 1 if $name =~ /\.([a-z]+)\z/ && $by_suffix{$1};
+                # An executable x.java with a Python shebang is scanned as both.
+                if (!%languages || $match eq "exact" && ((stat($name))[2] & 0500) == 0500) {
+                  open(my $fh, "<:raw", $name) or die "open";
+                  defined(read($fh, my $head, 8192)) or die "read";
+                  close($fh);
+                  if ($match eq "wide") {
+                    my ($line) = substr($head, 0, 1020) =~ /\A([^\n]*)/;
+                    $languages{any} = 1 if grep { index($line, $_) >= 0 } keys %by_word;
+                  } else {
+                    # The block may end inside a character.
+                    (my $cut = $head) =~ s/[\xC2-\xF4][\x80-\xBF]{0,2}\z//;
+                    my $text = text($head) // text($cut);
+                    $text = $head if !defined($text) && $head =~ /\A#!/;
+                    my ($line) = ($text // "") =~ /\A([^\r\n]{0,255})/;
+                    $line =~ s/[\t\x0B\x0C\x1C-\x20\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+\z//;
+                    $line =~ /\Q$_\E\z/ and $languages{$by_word{$_}} = 1 for keys %by_word;
+                  }
                 }
-                print "$name\0" or die "write";
+                next unless %languages;
+                print join(",", sort keys %languages), ":$name\0" or die "write";
               }
               close(STDOUT) or die "write";
-            ' "${match}" "${OPENGREP_SHEBANG_RE}" "${UTF8_CHAR_RE}") \
-              < "${work}" >> "${out}" 2> /dev/null || return 1
+            ' "${match}" "${OPENGREP_TARGET_SUFFIXES}" "${OPENGREP_SHEBANGS}") \
+              < "${work}" > "${out}" 2> /dev/null || return 1
             rm -f "${work}"
           }
 
@@ -414,9 +433,14 @@ jobs:
           # check_target_contents <target>: prints ok, or incomplete when the
           # tree has something Opengrep 1.33.1 would miss without an error:
           #   - a target file with a NUL byte;
+          #   - a Python, JavaScript or TypeScript target that is not valid
+          #     UTF-8. Opengrep then drops every rule that needs a regular
+          #     expression match. The bundle's Java rules are not affected
+          #     (e2e checks this on every Java fixture in the bundle);
           #   - a target file whose path is not valid UTF-8;
           #   - a symlink named like a target, unless it resolves to a target
-          #     file or a directory inside the checkout and outside .git.
+          #     file of the same language, or to a directory, inside the
+          #     checkout and outside .git.
           # Fails if it cannot tell. A link is resolved but never opened, and
           # no file name is printed.
           check_target_contents() {
@@ -426,24 +450,26 @@ jobs:
             list_targets "${target}" "${list}" exact || return 1
             (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type l \
               \( "${target_suffix_test[@]}" \) -print0) > "${links}" 2> /dev/null || return 1
-            verdict="$(cd "${target}" && LC_ALL=C perl -e '
+            verdict="$(cd "${target}" && LC_ALL=C perl -e "${PERL_TEXT}"'
               use strict; use warnings; use Cwd (); use Errno ();
-              my ($list, $links, $char) = @ARGV;
+              my ($list, $links, $suffixes) = @ARGV;
+              my %by_suffix = map { split /:/ } split / /, $suffixes;
               sub incomplete { print "incomplete"; exit 0 }
               $/ = "\0";
-              my %is_target;
+              my %languages;
               open(my $names, "<:raw", $list) or die "list";
-              while (defined(my $name = <$names>)) {
-                chomp $name;
-                $is_target{$name} = 1;
-                incomplete() unless $name =~ /\A(?:$char)*+\z/;
+              while (defined(my $entry = <$names>)) {
+                chomp $entry;
+                my ($language, $name) = split /:/, $entry, 2;
+                $languages{$name} = $language;
+                incomplete() unless defined(text($name));
                 open(my $fh, "<:raw", $name) or die "open";
-                my $n;
-                while ($n = sysread($fh, my $data, 1048576)) {
-                  incomplete() if index($data, "\0") >= 0;
-                }
+                my ($data, $n) = ("");
+                1 while $n = sysread($fh, $data, 1048576, length($data));
                 defined($n) or die "read";
                 close($fh);
+                incomplete() if index($data, "\0") >= 0;
+                incomplete() unless $language eq "java" || defined(text($data));
               }
               my $root = Cwd::realpath(".");
               defined($root) or die "root";
@@ -459,10 +485,12 @@ jobs:
                 incomplete() unless index($to, "$root/") == 0;
                 my $path = "." . substr($to, length($root));
                 incomplete() if $path =~ m{/\.git(?:/|\z)};
-                incomplete() unless -d _ || $is_target{$path};
+                next if -d _;
+                my ($suffix) = $link =~ /\.([a-z]+)\z/;
+                incomplete() unless grep { $_ eq $by_suffix{$suffix} } split /,/, $languages{$path} // "";
               }
               print "ok";
-            ' "${list}" "${links}" "${UTF8_CHAR_RE}" 2> /dev/null)" || return 1
+            ' "${list}" "${links}" "${OPENGREP_TARGET_SUFFIXES}" 2> /dev/null)" || return 1
             rm -f "${list}" "${links}"
             echo "${verdict}"
           }

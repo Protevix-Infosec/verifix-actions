@@ -401,6 +401,56 @@ content_case "NULs in files that are not targets are allowed" ok z_nul_other
 z_nul_git() { mkdir -p "$1/.git"; printf '\0' > "$1/.git/x.py"; }
 content_case "NULs under .git are allowed" ok z_nul_git
 
+echo "# Target files the engine would misread fail closed: contents that are not UTF-8"
+# utf8_case <name> <wanted> <file> <printf format of the contents>
+utf8_case() {
+  local file="$3" fmt="$4"
+  # shellcheck disable=SC2059
+  z_utf8() { printf "${fmt}" > "$1/${file}"; }
+  content_case "$1" "$2" z_utf8
+}
+for sfx in .py .pyi .js .jsx .cjs .mjs .ts .tsx .min.js .d.ts; do
+  utf8_case "one Latin-1 byte in *${sfx}" incomplete "f${sfx}" 'x = 1\n// \351\ny = 2\n'
+done
+utf8_case "one Latin-1 byte in *.java is allowed" ok F.java '// \351\nclass F {}\n'
+utf8_case "a NUL in a Latin-1 *.java is still a hit" incomplete F.java '// \351\0\nclass F {}\n'
+utf8_case "a coding cookie does not excuse Latin-1 Python" incomplete a.py '# -*- coding: latin-1 -*-\n# \351\n'
+# Invalid: lone and stray bytes, overlong forms, surrogates, over 10FFFF, cut off.
+for bad in '\200' '\205' '\240' '\376' '\377' '\300\200' '\301\277' '\340\200\200' '\360\200\200\200' \
+  '\355\240\200' '\355\277\277' '\355\240\275\355\270\200' '\364\220\200\200' '\365\200\200\200' '\342\202' '\360\237\230'; do
+  utf8_case "invalid bytes ${bad//\\/ } in a comment" incomplete a.js "// ${bad} end\n"
+  utf8_case "invalid bytes ${bad//\\/ } at the end of the file" incomplete a.js "// ${bad}"
+done
+utf8_case "an invalid byte as the first byte" incomplete a.ts '\377x\n'
+# Valid: accents, CJK, emoji, noncharacters, a byte order mark, the limits.
+utf8_case "valid non-ASCII contents are allowed" ok a.js \
+  '\357\273\277// \303\251 \346\227\245 \360\237\230\200 \357\277\276 \357\277\277 \357\267\220 \355\237\277 \356\200\200 \364\217\277\277 \302\200 \357\277\275\n'
+z_utf8_late() { { head -c 999999 /dev/zero | tr '\0' '#'; printf '\377'; } > "$1/a.py"; }
+content_case "an invalid last byte of a file at the size limit" incomplete z_utf8_late
+# A character across the 1048576-byte read boundary, and a long non-ASCII file.
+z_utf8_split() { { head -c 1048575 /dev/zero | tr '\0' '#'; printf '\303\251\n'; } > "$1/a.py"; }
+content_case "a valid character across two reads is allowed" ok z_utf8_split
+z_utf8_long() { perl -e 'print "\xc3\xa9" x 499999' > "$1/a.js"; }
+content_case "half a million two-byte characters are allowed" ok z_utf8_long
+z_utf8_long_bad() { perl -e 'print "\xc3\xa9" x 499999, "\xc3"' > "$1/a.js"; }
+content_case "the same with a cut-off last character" incomplete z_utf8_long_bad
+# The engine does not even select a script that is not UTF-8 near its start.
+script_nul '#!/usr/bin/env node\n// \351\n'; content_case "a node script that is not UTF-8" incomplete z_fmt
+script_nul '#!/usr/bin/env python3\r\n# \351\n'; content_case "a python script that is not UTF-8" incomplete z_fmt
+script_nul '#!/opt/\351/ts-node\240\n'; content_case "a script whose first line is not UTF-8" incomplete z_fmt
+script_nul '#!/bin/sh\n# \351 python\n'; content_case "a shell script that is not UTF-8 is not a target" ok z_fmt
+z_utf8_deep() { { printf '#!/usr/bin/env node\n'; head -c 9000 /dev/zero | tr '\0' '#'; printf '\351'; } > "$1/tool"; chmod 755 "$1/tool"; }
+content_case "a node script with an invalid byte far from its start" incomplete z_utf8_deep
+# Opengrep selects by suffix and by first line, so one file can have two languages.
+z_utf8_java_plain() { { printf '// python\n'; head -c 9000 /dev/zero | tr '\0' '#'; printf '\351'; } > "$1/A.java"; }
+z_utf8_java_script() { z_utf8_java_plain "$1"; chmod 755 "$1/A.java"; }
+content_case "an executable *.java that is also a python script is not exempt" incomplete z_utf8_java_script
+content_case "the same file is only java when it is not executable" ok z_utf8_java_plain
+z_utf8_java_exec() { printf '// \351\nclass A {}\n' > "$1/A.java"; chmod 755 "$1/A.java"; }
+content_case "an executable Latin-1 *.java without a shebang word is allowed" ok z_utf8_java_exec
+z_utf8_other() { printf '\351' | tee "$1/notes.txt" "$1/a.rb" > "$1/APP.PY"; }
+content_case "files that are not targets may have any encoding" ok z_utf8_other
+
 echo "# Target files the engine would misread fail closed: paths"
 z_u_file() { echo 1 > "$1/a"$'\xff'".py"; }
 content_case "a target name that is not valid UTF-8" incomplete z_u_file
@@ -438,12 +488,33 @@ link_case() {
     ln -s ../out "$1/outdir"; ln -s pkg "$1/pkglink"
     ln -s loopb "$1/loopa"; ln -s loopa "$1/loopb"
     mkfifo "$1/pipe"
+    mkdir "$1/kinds"
+    echo 'x = 1' | tee "$1"/kinds/x.{py,pyi,js,jsx,cjs,mjs,ts,tsx} > "$1/kinds/x.java"
+    printf '#!/usr/bin/env node\n' > "$1/kinds/node"
+    printf '#!/usr/bin/env ts-node\n' > "$1/kinds/ts-node"
+    chmod 755 "$1/kinds/node" "$1/kinds/ts-node"
     ln -s "${to//@SRC@/$1}" "$1/${link}"
   }
   content_case "$1" "$2" z_link
 }
 link_case "link to a target file is allowed" ok l.py app.py
-link_case "link to a target of another language is allowed" ok l.py pkg/a.js
+# Python, JavaScript, TypeScript and Java are separate groups.
+link_case "python link to a .js target" incomplete l.py pkg/a.js
+link_case "javascript link to a .py target" incomplete l.js app.py
+link_case "java link to a .py target" incomplete l.java app.py
+link_case "python link to a .java target" incomplete l.py kinds/x.java
+link_case "typescript link to a .js target" incomplete l.ts pkg/a.js
+link_case "javascript link to a .ts target" incomplete l.js kinds/x.ts
+link_case "chain that ends in another language" incomplete l.js hop2
+for pair in py:pyi pyi:py js:jsx jsx:mjs mjs:cjs cjs:js ts:tsx tsx:ts java:java; do
+  link_case ".${pair%%:*} link to a .${pair##*:} target is allowed" ok "l.${pair%%:*}" "kinds/x.${pair##*:}"
+done
+link_case "javascript link to a node script is allowed" ok l.js kinds/node
+link_case "javascript link to a ts-node script is allowed" ok l.js kinds/ts-node
+link_case "typescript link to a ts-node script is allowed" ok l.ts kinds/ts-node
+link_case "typescript link to a node script" incomplete l.ts kinds/node
+link_case "javascript link to a python script" incomplete l.js tool
+link_case "java link to a python script" incomplete l.java tool
 link_case "link to a script the engine selects is allowed" ok l.py tool
 link_case "chain of links to a target is allowed" ok l.py hop2
 link_case "link through a linked directory is allowed" ok l.js pkglink/a.js
@@ -566,7 +637,9 @@ check "step: opengrep is not run after a failed check" test ! -e "${T}/s${n_sc}/
 z_s_nul() { printf '\0' > "$1/VFXPATH_CANARY.js"; }
 z_s_name() { echo 1 > "$1/VFXPATH_CANARY"$'\xff'".py"; }
 z_s_link() { echo 1 > "$1/VFXPATH_CANARY.txt"; ln -s VFXPATH_CANARY.txt "$1/VFXPATH_CANARY.py"; }
-for blind in z_s_nul z_s_name z_s_link; do
+z_s_utf8() { printf '# \351\n' > "$1/VFXPATH_CANARY.py"; }
+z_s_language() { echo 1 > "$1/VFXPATH_CANARY.js"; ln -s VFXPATH_CANARY.js "$1/VFXPATH_CANARY.py"; }
+for blind in z_s_nul z_s_name z_s_link z_s_utf8 z_s_language; do
   scan_with argv.sh 900 "${blind}"; expect_status "step: ${blind#z_s_} case is engine_error/incomplete" incomplete
   check "step: ${blind#z_s_} case: opengrep is not run" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
   check "step: ${blind#z_s_} case: no file name in the log or results" \
