@@ -16,7 +16,7 @@ This is release candidate RC1. v0 (the M1 demo release) ran a stub scan; RC1 run
    - every entry is a regular file with an allowed name, with at most 500 entries and 4 MiB in total;
    - every file matches the bundle's own `MANIFEST.sha256`, and no file is missing from the manifest or extra;
    - its rule-set versions are the ones baked into `scan.yml`.
-6. Checks file sizes. Opengrep silently skips a source file over 1,000,000 bytes, so if a Python, JavaScript, TypeScript or Java file (or an executable script for them) is larger, Opengrep does not run and the result is `engine_error`. Other large files, such as images and lockfiles, do not matter. Then runs Opengrep with the Verifix `engines.json` arguments: nosem comments, `.semgrepignore` and git ignores are switched off. It runs only the bundled rules, in an empty working directory with an empty `HOME`. No rule or configuration is read from the repository, and the engine's own output is never printed.
+6. Checks the files Opengrep would scan: Python, JavaScript, TypeScript and Java files, and executable scripts for them. Opengrep does not run, and the result is `engine_error`, if one of them is over 1,000,000 bytes, contains a NUL byte or has a path that is not valid UTF-8, or if a symlink named like one does not lead to a scanned file or a directory in the checkout. Other files, such as images, lockfiles and compiled binaries, do not normally matter. Some files the engine cannot fully parse may not be reported; see verifix #221. Then runs Opengrep with the Verifix `engines.json` arguments: nosem comments, `.semgrepignore` and git ignores are switched off. It runs only the bundled rules, in an empty working directory with an empty `HOME`. No rule or configuration is read from the repository, and the engine's own output is never printed.
 7. Writes a closed results file (ADR-0032): for each finding, only the rule id, the repository-relative path, the start and end lines, and a SHA-256 of the matched text. No source text, snippet or engine message leaves the runner. An engine crash, a timeout, malformed output, an unknown rule id, a skipped file or a path Verifix cannot express gives `scan_status: engine_error` with no findings, never `ok` with zero findings.
 8. Uploads the results file as an artifact, and outputs its name, id and SHA-256 digest.
 
@@ -42,7 +42,7 @@ The callback URL and the audience are constants baked into each release. They ar
 The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes the **manual cross-repo pin check**: the Opengrep and rules SHA-256 pins and the rule-set versions in `scan.yml` must equal Verifix `packages/scanners/engines.json` and `rules-bundle.json`. Verifix issue #203 tracks automating that check. In short:
 
 1. Merge to `main` through a reviewed pull request, with `release-check` and `fixtures` green.
-2. Do the cross-repo pin check, then tag the commit and record its full SHA. Customers and Verifix pin this SHA, never the tag.
+2. Do the cross-repo pin check and pass the tag gate (one real run on the demo repository whose callback the Verifix API accepts), then tag the commit and record its full SHA. Customers and Verifix pin this SHA, never the tag.
 3. Add the SHA to the Verifix allow-list (`policies/verifix-actions-allowlist.yaml`) **for the local environment only** while the callback host is the demo tunnel.
 4. Pin the SHA in the demo repositories' caller files.
 

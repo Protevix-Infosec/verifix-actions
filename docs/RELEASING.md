@@ -26,6 +26,8 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
 7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step:
    - `OPENGREP_MAX_TARGET_BYTES`: the default `--max-target-bytes` in `cli/src/semgrep/constants.py`, and that a file of exactly that size is still scanned;
    - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANG_RE`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
+   - `list_targets`: how the engine reads the first line of an executable file. `e2e` compares this too.
+   - If an `e2e` check that "the engine alone finds nothing" fails, the engine has changed how it treats those files. Review `check_target_contents` before relaxing anything.
 8. Repeat the network/telemetry check with the exact scan arguments.
 
 For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a release branch, not a tag. It is bound to the tagged commit:
@@ -51,16 +53,17 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
    - the rules SHA-256 in `scan.yml` equals `rules-bundle.json` `sha256`, and the asset URL names `rules-bundle.json` `asset`;
    - `RULES_VERIFIX_VERSION` and `RULES_GITLAB_VERSION` in `scan.yml` equal `rules-bundle.json` `ruleSetVersions`, and the Verifix `ruleset.json`;
    - the engine version `1.33.1` in `scan.yml` (fetch step, scan step and report job) equals `engines.json` `engines.opengrep.version`.
-3. Confirm that the Verifix API on `main` accepts what this release sends. RC1 sends callback body version 2, `kind: "scan"` (ADR-0032 §1), and accepts dispatch payload `schema_version` `"1"`. **Do not tag RC1 until body v2 handling and caller-file detection (#202) are on Verifix `main`.**
-4. Tag the commit, for example `git tag -s v0.2.0-rc1 <commit>`, and push the tag.
-5. Record the full commit SHA: `git rev-parse 'v0.2.0-rc1^{commit}'`.
-6. Add the allow-list entry in the Verifix repository (owner-approved). Record:
+3. Confirm that the Verifix API on `main` accepts what this release sends. RC1 sends callback body version 2, `kind: "scan"` (ADR-0032 §1), and accepts dispatch payload `schema_version` `"1"`. For RC1 that means body v2 handling (Verifix #35 slice 3) and caller-file detection (Verifix #202) are on Verifix `main`. The next step proves it.
+4. **Tag gate: no tag until a real run is accepted.** One real `scan.yml` run on `Protevix-Infosec/verifix-demo-flask`, at the commit to be tagged, must post a v2 callback that the Verifix API accepts. This can only happen after Verifix #35 slice 3 is merged. The tests in this repository do not replace it: they do not send a callback or run on the `repository_dispatch` path. Keep the evidence for the release notes: the run URL or id, the commit, and the API's acceptance.
+5. Tag the commit, for example `git tag -s v0.2.0-rc1 <commit>`, and push the tag.
+6. Record the full commit SHA: `git rev-parse 'v0.2.0-rc1^{commit}'`.
+7. Add the allow-list entry in the Verifix repository (owner-approved). Record:
    - `sha` and `release`;
    - `environments: [local]` while the callback host is the local demo tunnel;
    - the dispatch payload and callback body versions;
    - `engines.opengrep: 1.33.1`;
    - `rule_set_versions` from `rules-bundle.json`.
-7. Release notes record both SHA-256 values and the rule-set versions.
+8. Release notes record both SHA-256 values, the rule-set versions, and the tag gate's run evidence (step 4).
 
 ## Withdrawing a release
 

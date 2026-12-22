@@ -239,25 +239,27 @@ scan_with env-probe.sh; check "engine runs with a clean environment, empty HOME,
 echo "# Target files over Opengrep's size limit fail closed (owner decision 1)"
 limit=1000000
 over=$((limit + 1))
-# size_case <name> <wanted output> <setup function>: check_target_sizes on a
-# fresh tree. Wanted "fail" means a non-zero exit and nothing printed.
+# tree_case <check function> <name> <wanted output> <setup function>: runs the
+# check on a fresh tree. Wanted "fail" means a non-zero exit, nothing printed.
 n_sz=0
-size_case() {
+tree_case() {
   n_sz=$((n_sz + 1))
   local d="${T}/z${n_sz}" got
   mkdir -p "${d}/rt" "${d}/src"
-  "$3" "${d}/src"
-  got="$(RUNNER_TEMP="${d}/rt" bash -c 'source "$1"; check_target_sizes "$2"' _ "${T}/scan-lib.sh" "${d}/src" 2> /dev/null)" \
+  "$4" "${d}/src"
+  got="$(RUNNER_TEMP="${d}/rt" bash -c 'source "$1"; "$3" "$2"' _ "${T}/scan-lib.sh" "${d}/src" "$1" 2> /dev/null)" \
     || got="fail${got}"
-  if [[ "${got}" == "$2" ]]; then pass "$1"; else flunk "$1: got ${got}, want $2"; fi
+  if [[ "${got}" == "$3" ]]; then pass "$2"; else flunk "$2: got ${got}, want $3"; fi
 }
+size_case() { tree_case check_target_sizes "$@"; }
+content_case() { tree_case check_target_contents "$@"; }
 # script_file <file> <first line> [mode]: an oversized file with that first line.
 script_file() {
   printf '%b\n' "$2" > "$1"
   truncate -s "${over}" "$1"
   chmod "${3:-755}" "$1"
 }
-z_at_limit() { truncate -s "${limit}" "$1/app.py"; }
+z_at_limit() { head -c "${limit}" /dev/zero | tr '\0' '#' > "$1/app.py"; }
 z_over() { truncate -s "${over}" "$1/VFXPATH_CANARY.py"; }
 z_non_target() {
   local n
@@ -322,7 +324,154 @@ as_user=()
 if [[ "$(id -u)" == "0" ]]; then as_user=(setpriv --reuid=65534 --regid=65534 --clear-groups); fi
 got="$(cd / && RUNNER_TEMP="${UD}/rt" "${as_user[@]}" bash -c 'source "$1"; check_target_sizes "$2" || echo fail' _ "${UD}/lib.sh" "${UD}/src" 2> /dev/null)"
 check "an unreadable directory fails the check" test "${got}" == "fail"
-chmod 755 "${UD}/src/closed"; rm -rf "${UD}"
+# content_as_user: check_target_contents on that tree, as that user.
+content_as_user() {
+  (cd / && RUNNER_TEMP="${UD}/rt" "${as_user[@]}" bash -c 'source "$1"; check_target_contents "$2" || echo fail' _ "${UD}/lib.sh" "${UD}/src" 2> /dev/null)
+}
+check "contents: an unreadable directory fails the check" test "$(content_as_user)" == "fail"
+chmod 755 "${UD}/src/closed"; rm -rf "${UD}/src/closed"
+echo 'x = 1' > "${UD}/src/a.py"
+check "contents: readable tree (control)" test "$(content_as_user)" == "ok"
+chmod 000 "${UD}/src/a.py"
+check "contents: an unreadable target file fails the check" test "$(content_as_user)" == "fail"
+rm -rf "${UD}"
+
+echo "# Target files the engine would misread fail closed: NUL bytes"
+z_plain() { mkdir "$1/pkg"; echo 'x = 1' | tee "$1/app.py" "$1/pkg/a.js" "$1/pkg/b.ts" > "$1/pkg/C.java"; : > "$1/empty.py"; }
+content_case "an ordinary tree is allowed" ok z_plain
+for sfx in .py .pyi .js .jsx .cjs .mjs .ts .tsx .java .min.js .d.ts; do
+  z_nul() { printf 'x = 1\n// \0\ny = 2\n' > "$1/f${sfx}"; }
+  content_case "a NUL byte in *${sfx} is incomplete" incomplete z_nul
+done
+z_nul_first() { printf '\0x = 1\n' > "$1/a.py"; }
+content_case "a NUL as the first byte" incomplete z_nul_first
+z_nul_last() { printf 'x = 1\n\0' > "$1/a.py"; }
+content_case "a NUL as the last byte" incomplete z_nul_last
+z_nul_only() { printf '\0' > "$1/a.py"; }
+content_case "a file that is one NUL byte" incomplete z_nul_only
+z_nul_deep() { { head -c 999999 /dev/zero | tr '\0' '#'; printf '\0'; } > "$1/a.py"; }
+content_case "a NUL as the last byte of a file at the size limit" incomplete z_nul_deep
+z_nul_big() { { head -c 1048576 /dev/zero | tr '\0' '#'; printf '\0'; } > "$1/a.py"; }
+content_case "a NUL as the first byte of the second read" incomplete z_nul_big
+z_nul_late() { z_plain "$1"; printf 'x\0' > "$1/zz.py"; }
+content_case "one bad file among good ones" incomplete z_nul_late
+z_nul_utf16() { printf '\377\376x\0=\0' > "$1/a.py"; }
+content_case "a UTF-16 source file" incomplete z_nul_utf16
+z_nul_name() { mkdir -p "$1/ a  b/.hidden"; printf '\0' > "$1/ a  b/.hidden/-n"$'\n'"x.py"; }
+content_case "a NUL in a file with a hostile name" incomplete z_nul_name
+z_nul_pipe() { printf '\0' > "$1/echo x |.py"; }
+content_case "a NUL in a file named like a shell command" incomplete z_nul_pipe
+z_nul_dash() { printf '#!/usr/bin/env python3\n\0' > "$1/-e"; chmod 755 "$1/-e"; }
+content_case "a NUL in a script with a leading dash" incomplete z_nul_dash
+for word in python python2 python3 node nodejs js ts-node; do
+  z_word() { printf '#!/usr/bin/env %s\n\0' "${word}" > "$1/tool"; chmod 755 "$1/tool"; }
+  content_case "a NUL in an extensionless ${word} script" incomplete z_word
+done
+# script_nul <printf format of the file, with a NUL in it>: an executable file.
+script_nul() {
+  script_fmt="$1"
+}
+# shellcheck disable=SC2059
+z_fmt() { printf "${script_fmt}" > "$1/tool.sh"; chmod "${mode:-755}" "$1/tool.sh"; }
+unset mode
+cut="$(printf '\\303\\251%.0s' $(seq 1 249))"
+script_nul '#!/usr/bin/env node\r\n\0'; content_case "NUL: a CRLF shebang line" incomplete z_fmt
+script_nul '#!/usr/bin/env node\rjunk\0'; content_case "NUL: a line ending in a bare CR" incomplete z_fmt
+script_nul '#!/usr/bin/env node \t\302\240\n\0'; content_case "NUL: spaces and a no-break space after the word" incomplete z_fmt
+script_nul "${cut}"'pythonX\n\0'; content_case "NUL: a word ending at character 255" incomplete z_fmt
+script_nul "${cut}"'xpythonX\n\0'; content_case "NUL: a word ending at character 256 is not a target" ok z_fmt
+script_nul '\0 python\n'; content_case "NUL: before the word in the first line" incomplete z_fmt
+script_nul '#!/usr/bin/env -S node --x\n\0'; content_case "NUL: a word that does not end the line is not a target" ok z_fmt
+for mode in 500 700; do
+  script_nul '#!/usr/bin/env python\n\0'; content_case "NUL: a script with mode ${mode} is a target" incomplete z_fmt
+done
+for mode in 644 655; do
+  script_nul '#!/usr/bin/env python\n\0'; content_case "NUL: a file with mode ${mode} is not a target" ok z_fmt
+done
+unset mode
+z_binary() {
+  printf '\177ELF\002\001\001\0\0\377/usr/lib/node js python\n\0\0' > "$1/tool"
+  printf '\177ELF\002\001\001\0\0\377 python\n\0\0' > "$1/tool2"
+  cp /bin/true "$1/true"
+  chmod 755 "$1"/t*
+}
+content_case "mode 755 binaries with NULs and shebang words are allowed" ok z_binary
+z_nul_other() { printf '\0' | tee "$1/logo.png" "$1/APP.PY" "$1/data.bin" > "$1/Main.class"; }
+content_case "NULs in files that are not targets are allowed" ok z_nul_other
+z_nul_git() { mkdir -p "$1/.git"; printf '\0' > "$1/.git/x.py"; }
+content_case "NULs under .git are allowed" ok z_nul_git
+
+echo "# Target files the engine would misread fail closed: paths"
+z_u_file() { echo 1 > "$1/a"$'\xff'".py"; }
+content_case "a target name that is not valid UTF-8" incomplete z_u_file
+z_u_dir() { mkdir "$1/d"$'\xc3'; echo 1 > "$1/d"$'\xc3'"/a.js"; }
+content_case "a directory name that is not valid UTF-8" incomplete z_u_dir
+z_u_script() { printf '#!/usr/bin/env python3\n' > "$1/t"$'\xff'; chmod 755 "$1/t"$'\xff'; }
+content_case "a script name that is not valid UTF-8" incomplete z_u_script
+for bytes in $'\xc0\xaf' $'\xed\xa0\x80' $'\xf4\x90\x80\x80' $'\xe2\x82' $'\x80'; do
+  z_u_bytes() { echo 1 > "$1/a${bytes}.py"; }
+  content_case "invalid UTF-8 bytes $(printf '%s' "${bytes}" | xxd -p) in a target name" incomplete z_u_bytes
+done
+# As bytes, whatever the locale: e acute, two CJK characters, an emoji, a
+# combining accent, and the last code points before and after the surrogates.
+z_u_ok() {
+  mkdir "$1/caf"$'\xc3\xa9'
+  echo 1 | tee "$1/caf"$'\xc3\xa9/\xe6\x97\xa5\xe6\x9c\xac.py' "$1/"$'\xf0\x9f\x98\x80.js' \
+    "$1/e"$'\xcc\x81.ts' "$1/"$'\xed\x9f\xbf.ts' > "$1/"$'\xee\x80\x80.java'
+}
+content_case "valid non-ASCII names are allowed" ok z_u_ok
+z_u_other() { echo 1 > "$1/a"$'\xff'".txt"; mkdir "$1/d"$'\xff'; }
+content_case "an invalid name on a file that is not a target is allowed" ok z_u_other
+
+echo "# Target files the engine would misread fail closed: symlinks"
+# link_case <name> <wanted> <link name> <link target>: in a tree with a target
+# file, other files, a directory, .git and a chain of links.
+link_case() {
+  local link="$3" to="$4"
+  z_link() {
+    mkdir -p "$1/pkg" "$1/.git" "$1/sub/.git" "$1/../out" "$1/../srcx"
+    echo 'x = 1' | tee "$1/app.py" "$1/pkg/a.js" "$1/payload.txt" "$1/.git/x.py" "$1/sub/.git/x.py" "$1/../out/o.py" > "$1/../o.py"
+    printf '#!/usr/bin/env python3\n' | tee "$1/tool" > "$1/tool-noexec"; chmod 755 "$1/tool"
+    printf '#!/usr/bin/env python3 -u\n' > "$1/tool-args"; chmod 755 "$1/tool-args"
+    ln -s app.py "$1/hop1"; ln -s hop1 "$1/hop2"
+    ln -s payload.txt "$1/bad1"; ln -s bad1 "$1/bad2"
+    ln -s ../out "$1/outdir"; ln -s pkg "$1/pkglink"
+    ln -s loopb "$1/loopa"; ln -s loopa "$1/loopb"
+    mkfifo "$1/pipe"
+    ln -s "${to//@SRC@/$1}" "$1/${link}"
+  }
+  content_case "$1" "$2" z_link
+}
+link_case "link to a target file is allowed" ok l.py app.py
+link_case "link to a target of another language is allowed" ok l.py pkg/a.js
+link_case "link to a script the engine selects is allowed" ok l.py tool
+link_case "chain of links to a target is allowed" ok l.py hop2
+link_case "link through a linked directory is allowed" ok l.js pkglink/a.js
+link_case "absolute link into the checkout is allowed" ok l.py @SRC@/app.py
+link_case "link to a directory is allowed" ok l.py pkg
+link_case "link to the checkout itself is allowed" ok l.py .
+link_case "link without a target suffix is not checked" ok readme ../o.py
+link_case "link to a file that is not a target" incomplete l.py payload.txt
+link_case "link with a newline in its name" incomplete $'l\n.py' payload.txt
+link_case "link to a script that is not executable" incomplete l.py tool-noexec
+link_case "link to a script the engine does not select" incomplete l.py tool-args
+link_case "chain of links to a file that is not a target" incomplete l.js bad2
+link_case "dangling link" incomplete l.ts nowhere.ts
+link_case "dangling link in a missing directory" incomplete l.ts no/where.ts
+link_case "link through a file" incomplete l.ts app.py/x.ts
+link_case "link to itself" incomplete l.py l.py
+link_case "loop of links" incomplete l.py loopa
+link_case "relative link out of the checkout" incomplete l.py ../o.py
+link_case "absolute link out of the checkout" incomplete l.py /etc/passwd
+link_case "link to a directory out of the checkout" incomplete l.py ../out
+link_case "link out through a linked directory" incomplete l.py outdir/o.py
+link_case "link to a sibling whose path starts like the checkout" incomplete l.py @SRC@/../srcx
+link_case "link to the parent directory" incomplete l.py ..
+link_case "link into .git" incomplete l.py .git/x.py
+link_case "link to .git itself" incomplete l.py .git
+link_case "link into a nested .git" incomplete l.py sub/.git/x.py
+link_case "link to a FIFO" incomplete l.py pipe
+content_case "contents: a missing target directory fails the check" fail z_gone
 
 # The whole step. The ok-findings stub would give ok with two findings, so
 # anything else shows the check stopped the scan.
@@ -334,12 +483,29 @@ scan_with ok-findings.sh 900 z_at_limit
 check "step: a target at the limit is scanned" jq -e '.scan_status == "ok" and (.findings | length) == 2' "${SC_OUT}"
 scan_with ok-findings.sh 900 z_non_target
 check "step: oversized non-target files do not stop the scan" jq -e '.scan_status == "ok" and (.findings | length) == 2' "${SC_OUT}"
-mkdir -p "${T}/shim-find" "${T}/shim-head"
-printf '#!/bin/bash\nexit 1\n' | tee "${T}/shim-find/find" > "${T}/shim-head/head"
-chmod 755 "${T}/shim-find/find" "${T}/shim-head/head"
-scan_with ok-findings.sh 900 z_none "${T}/shim-find"; expect_status "step: a failing file listing is engine_error/error" error
-z_script() { script_file "$1/tool" '#!/bin/bash'; }
-scan_with ok-findings.sh 900 z_script "${T}/shim-head"; expect_status "step: a failing file read is engine_error/error" error
+mkdir -p "${T}/shim-find" "${T}/shim-perl" "${T}/shim-links" "${T}/shim-contents"
+printf '#!/bin/bash\nexit 1\n' | tee "${T}/shim-find/find" > "${T}/shim-perl/perl"
+# These two fail only in the contents check, the second after printing ok.
+printf '#!/bin/bash\nif [[ " $* " == *" -type l "* ]]; then exit 1; fi\nexec /usr/bin/find "$@"\n' > "${T}/shim-links/find"
+printf '#!/bin/bash\nif [[ "$*" == *realpath* ]]; then printf ok; exit 1; fi\nexec /usr/bin/perl "$@"\n' > "${T}/shim-contents/perl"
+chmod 755 "${T}"/shim-{find,links}/find "${T}"/shim-{perl,contents}/perl
+scan_with argv.sh 900 z_none "${T}/shim-find"; expect_status "step: a failing file listing is engine_error/error" error
+scan_with argv.sh 900 z_none "${T}/shim-perl"; expect_status "step: a failing script check is engine_error/error" error
+scan_with argv.sh 900 z_none "${T}/shim-links"; expect_status "step: a failing link listing is engine_error/error" error
+scan_with argv.sh 900 z_none "${T}/shim-contents"; expect_status "step: a failing contents check is engine_error/error" error
+check "step: opengrep is not run after a failed check" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
+z_s_nul() { printf '\0' > "$1/VFXPATH_CANARY.js"; }
+z_s_name() { echo 1 > "$1/VFXPATH_CANARY"$'\xff'".py"; }
+z_s_link() { echo 1 > "$1/VFXPATH_CANARY.txt"; ln -s VFXPATH_CANARY.txt "$1/VFXPATH_CANARY.py"; }
+for blind in z_s_nul z_s_name z_s_link; do
+  scan_with argv.sh 900 "${blind}"; expect_status "step: ${blind#z_s_} case is engine_error/incomplete" incomplete
+  check "step: ${blind#z_s_} case: opengrep is not run" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
+  check "step: ${blind#z_s_} case: no file name in the log or results" \
+    bash -c '! grep -q VFXPATH_CANARY "$1" "$2"' _ "${SC_LOG}" "${SC_OUT}"
+done
+z_s_fine() { z_binary "$1"; z_u_ok "$1"; ln -s app.py "$1/link.py"; }
+scan_with ok-findings.sh 900 z_s_fine
+check "step: binaries, non-ASCII names and a good link are scanned" jq -e '.scan_status == "ok"' "${SC_OUT}"
 
 echo "# AC-6, D2: the exact engine arguments, with the rules from the verified bundle"
 # The engines.json arguments and nothing else: no --metrics (Opengrep 1.33.1

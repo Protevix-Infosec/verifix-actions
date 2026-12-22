@@ -35,6 +35,12 @@ scan_repo() {
   RESULTS="${d}/rt/verifix-out/verifix-results-1.json"
   RT="${d}/rt"
 }
+# engine_on <dir> <raw out>: the engine alone, with the fetched binary and
+# rules and none of the step's checks. Prints its status.
+engine_on() {
+  RUNNER_TEMP="${RT}" bash -c 'source "$1"; run_opengrep "$2/verifix-engine/opengrep" "$2/verifix-rules/rules" "$3" "$4"' \
+    _ "${T}/scan-lib.sh" "${RT}" "$1" "$2"
+}
 
 echo "# Real fetch and scan of tests/fixtures/repo"
 scan_repo "${here}/fixtures/repo" fixture
@@ -85,7 +91,7 @@ check "body is v2, kind scan, 7 findings" jq -e \
   '.version == 2 and .kind == "scan" and .scan_status == "ok" and (.findings | length) == 7' "${T}/b/verifix-callback-body.json"
 check "snippet canary absent from the body" bash -c '! grep -q VFXCANARY "$1"' _ "${T}/b/verifix-callback-body.json"
 
-echo "# Target selection: the size check's lists against the real engine"
+echo "# Target selection: the checks' lists against the real engine"
 # Small files in every shape the engine may select by, plus two around the
 # size limit. If an engine or rules bump changes what is selected, one of
 # these fails: update the constants in scan.yml (docs/RELEASING.md).
@@ -93,7 +99,7 @@ check "the bundle's rule languages are the ones the size check covers" test \
   "$(find "${RT}/verifix-rules/rules" -name '*.yml' -exec yq -N '.rules[].languages[]' {} + | sort -u | paste -sd,)" \
   == "java,javascript,python,typescript"
 zoo="${T}/zoo"
-mkdir -p "${zoo}/.hidden" "${zoo}/node_modules" "${zoo}/dir.py" "${zoo}/.git"
+mkdir -p "${zoo}/.hidden" "${zoo}/node_modules" "${zoo}/dir.py" "${zoo}/.git" "${zoo}/sub/.git"
 # Every extension in Opengrep 1.33.1's lang.json, then other likely ones.
 for ext in C Dockerfile R bash c c++ cairo cc circom cjs cl clj cljc cljs cls cpp cr cs cxx d.ts dart dockerfile \
   edn el ex exs go h hack hck hcl hh hpp htm html hxx inl ipp ipynb java jl js json jsonnet jsx kt ktm kts \
@@ -102,7 +108,7 @@ for ext in C Dockerfile R bash c c++ cairo cc circom cjs cl clj cljc cljs cls cp
   PY Py JS TS Java pyw pyx pyz mts cts d.mts es6 es jsm jse json5 js.map jsp astro svelte png txt; do
   echo 'x = 1' > "${zoo}/f.${ext}"
 done
-for f in .py .hidden/a.py node_modules/n.js dir.py/in.js "a b.py" $'new\nline.py' -dash.py .git/h.py; do
+for f in .py .hidden/a.py node_modules/n.js dir.py/in.js "a b.py" $'new\nline.py' -dash.py .git/h.py sub/.git/h.py $'caf\xc3\xa9.py'; do
   echo 'x = 1' > "${zoo}/${f}"
 done
 ln -s f.py "${zoo}/link.py"
@@ -114,28 +120,86 @@ done
 printf '#!/usr/bin/python -u\nx = 1\n' > "${zoo}/sb-args"
 printf '#!/usr/bin/env python\nx = 1\n' > "${zoo}/sb-named.txt"
 printf 'see index.js\nx = 1\n' > "${zoo}/sb-no-hashbang"
+printf '#!/usr/bin/env python\rfoo\n' > "${zoo}/sb-cr"
+printf '#!/usr/bin/env python \t\302\240\r\nfoo\n' > "${zoo}/sb-spaces"
+printf '#!/usr/bin/env\0 python\n' > "${zoo}/sb-nul"
+cut="$(printf '\303\251%.0s' $(seq 1 249))"
+printf '%spythonX\n' "${cut}" > "${zoo}/sb-char255"
+printf '%sxpythonX\n' "${cut}" > "${zoo}/sb-char256"
+# Not valid UTF-8: in the first 8192 bytes, just after them, and a character
+# that straddles that boundary.
+pad="$(head -c 8175 /dev/zero | tr '\0' '#')"
+printf '\177ELF\002\001\377 python\n' > "${zoo}/sb-binary"
+printf 'env python\n%s12345\377' "${pad}" > "${zoo}/sb-byte8192"
+printf 'env python\n%s123456\377' "${pad}" > "${zoo}/sb-byte8193"
+printf 'env python\n%s12345\303\251' "${pad}" > "${zoo}/sb-straddle"
+cp /bin/true "${zoo}/sb-true"
 chmod 755 "${zoo}"/sb-*
+printf '#!/usr/bin/env python\nx = 1\n' | tee "${zoo}/sb-mode500" "${zoo}/sb-mode654" > "${zoo}/sb-mode700"
+chmod 500 "${zoo}/sb-mode500"
+chmod 654 "${zoo}/sb-mode654"
+chmod 700 "${zoo}/sb-mode700"
 printf '#!/usr/bin/env python\nx = 1\n' > "${zoo}/noexec"
 head -c 1000000 /dev/zero | tr '\0' '#' > "${zoo}/limit-at.py"
 head -c 1000001 /dev/zero | tr '\0' '#' > "${zoo}/limit-over.py"
-zoo_status="$(RUNNER_TEMP="${RT}" bash -c 'source "$1"; run_opengrep "$2/verifix-engine/opengrep" "$2/verifix-rules/rules" "$3" "$4"' \
-  _ "${T}/scan-lib.sh" "${RT}" "${zoo}" "${T}/zoo-raw.json")"
-check "the engine runs on the selection tree" test "${zoo_status}" == "ok"
-# The check's own selection, with the limit at 0 so that size plays no part.
-RUNNER_TEMP="${RT}" bash -c 'source "$1"; OPENGREP_MAX_TARGET_BYTES=0; list_oversized_targets "$2" "$3"' \
-  _ "${T}/scan-lib.sh" "${zoo}" "${T}/zoo-list"
-check "the check lists the selection tree" test $? -eq 0
-jq -Rs 'split("\u0000") | map(select(. != "") | ltrimstr("./")) | sort' "${T}/zoo-list" > "${T}/zoo-ours.json"
+check "the engine runs on the selection tree" test "$(engine_on "${zoo}" "${T}/zoo-raw.json")" == "ok"
+# The size check's own selection, with the limit at 0 so that size plays no
+# part, and the exact selection of the contents check.
+RUNNER_TEMP="${RT}" bash -c 'source "$1"; OPENGREP_MAX_TARGET_BYTES=0; list_oversized_targets "$2" "$3" && list_targets "$2" "$4" exact' \
+  _ "${T}/scan-lib.sh" "${zoo}" "${T}/zoo-list" "${T}/zoo-list-exact"
+check "the checks list the selection tree" test $? -eq 0
+names='split("\u0000") | map(select(. != "") | ltrimstr("./")) | sort'
+jq -Rs "${names}" "${T}/zoo-list" > "${T}/zoo-ours.json"
+jq -Rs "${names}" "${T}/zoo-list-exact" > "${T}/zoo-exact.json"
 jq --arg root "${zoo}/" '[.paths.scanned[] | ltrimstr($root)] | sort' "${T}/zoo-raw.json" > "${T}/zoo-engine.json"
 check "the engine scans a target at the limit and drops one over it" jq -e \
   'index("limit-at.py") != null and index("limit-over.py") == null and length > 20' "${T}/zoo-engine.json"
 check "every file the engine selects is on the check's list" jq -n -e \
   --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-ours.json" '$e[0] - $o[0] == []'
 # Beyond the engine's own selection: the file it dropped for its size, and
-# scripts whose first line has a shebang word but does not end with it.
-check "the check's list adds only the known doubtful scripts" jq -n -e \
+# executables with a shebang word in the first line that it does not select.
+check "the size check's list adds only the known doubtful files" jq -n -e \
   --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-ours.json" \
-  '$o[0] - $e[0] == ["limit-over.py", "sb-args", "sb-python3.12"]'
+  '$o[0] - $e[0] == ["limit-over.py", "sb-args", "sb-binary", "sb-byte8192", "sb-char256", "sb-mode654", "sb-python3.12"]'
+check "the exact list is the engine's selection plus the file over the limit" jq -n -e \
+  --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-exact.json" \
+  '$o[0] == ($e[0] + ["limit-over.py"] | sort)'
+
+echo "# Files the engine misreads without an error"
+# blind_spot <label> <dir>: the engine alone reports no result and no error,
+# and the step gives engine_error. If the first check fails after an engine
+# bump, the engine may have been fixed: see docs/RELEASING.md.
+blind_spot() {
+  local raw="${T}/blind-$1.json" d="${T}/blind-step-$1" st
+  st="$(engine_on "$2" "${raw}")"
+  check "$1: the engine alone finds nothing and reports no error" jq -e --arg st "${st}" \
+    '$st == "ok" and .results == [] and .errors == [] and ((.paths.skipped // []) == [])' "${raw}"
+  mkdir -p "${d}/rt" "${d}/ws"
+  cp -a "$2" "${d}/ws/src"
+  cp -a "${RT}/verifix-engine" "${RT}/verifix-rules" "${d}/rt/"
+  RUNNER_TEMP="${d}/rt" GITHUB_WORKSPACE="${d}/ws" GITHUB_OUTPUT="${d}/out" bash "${T}/scan.sh" > "${d}/scan.log" 2>&1
+  check "$1: the step gives engine_error, incomplete, no findings" jq -e \
+    '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' \
+    "${d}/rt/verifix-out/verifix-results-1.json"
+}
+sink_js="${here}/fixtures/repo/server.js"
+sink_py="${here}/fixtures/repo/app.py"
+mkdir -p "${T}/blind-ctl" "${T}/blind-nul-js" "${T}/blind-nul-ts" "${T}/blind-nul-java" "${T}/blind-nul-py" "${T}/blind-link" "${T}/blind-name"
+printf 'import java.sql.*;\nclass A { void f(Statement s, String q) throws Exception { s.executeQuery("SELECT " + q); } }\n' > "${T}/blind-ctl/A.java"
+cp "${sink_js}" "${T}/blind-ctl/server.js"
+cp "${sink_js}" "${T}/blind-ctl/server.ts"
+cp "${sink_py}" "${T}/blind-ctl/app.py"
+check "control: the engine finds each sink in the unchanged files" test "$(engine_on "${T}/blind-ctl" "${T}/blind-ctl.json")" == "ok"
+check "control: a result in all four files" jq -e \
+  '[.results[].path | split("/") | last] | unique == ["A.java", "app.py", "server.js", "server.ts"]' "${T}/blind-ctl.json"
+{ printf '// \0\n'; cat "${T}/blind-ctl/server.js"; } > "${T}/blind-nul-js/server.js"
+{ printf '// \0\n'; cat "${T}/blind-ctl/server.ts"; } > "${T}/blind-nul-ts/server.ts"
+{ printf '// \0\n'; cat "${T}/blind-ctl/A.java"; } > "${T}/blind-nul-java/A.java"
+{ printf '\0'; cat "${T}/blind-ctl/app.py"; } > "${T}/blind-nul-py/app.py"
+cp "${sink_py}" "${T}/blind-link/payload.txt"
+ln -s payload.txt "${T}/blind-link/app.py"
+cp "${sink_py}" "${T}/blind-name/a"$'\xff'".py"
+for blind in nul-js nul-ts nul-java nul-py link name; do blind_spot "${blind}" "${T}/blind-${blind}"; done
 
 echo "# A target just over the limit fails the scan; other large files do not"
 cp -a "${here}/fixtures/repo" "${T}/large"

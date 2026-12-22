@@ -336,40 +336,68 @@ jobs:
           # Reporting skipped files by name is verifix #221.
           OPENGREP_MAX_TARGET_BYTES=1000000
           OPENGREP_TARGET_SUFFIXES=(.py .pyi .js .jsx .cjs .mjs .ts .tsx .java)
-          # Covers python, python2, python3, node, nodejs, js and ts-node.
-          OPENGREP_SHEBANG_RE='python|node|js'
+          OPENGREP_SHEBANG_RE='python|python2|python3|node|nodejs|js|ts-node'
+          # One valid UTF-8 character, as bytes (RFC 3629).
+          UTF8_CHAR_RE='(?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})'
+          target_suffix_test=()
+          for suffix in "${OPENGREP_TARGET_SUFFIXES[@]}"; do
+            target_suffix_test+=(-o -name "*${suffix}")
+          done
+          target_suffix_test=("${target_suffix_test[@]:1}")
 
-          # list_oversized_targets <target> <out>: writes the NUL-terminated
-          # names of the files over the limit that Opengrep would select.
-          # Fails if any part of the tree or a file cannot be read. Like
-          # Opengrep, it ignores .git and does not follow symlinks. Opengrep
-          # also selects an executable file, whatever its name, when its first
-          # line (255 characters, so at most 1020 bytes) ends with a shebang
-          # word. Here the word may be anywhere in that line: when in doubt, a
-          # file counts as a target. LC_ALL=C makes names plain bytes.
-          list_oversized_targets() {
-            local target="$1" out="$2" LC_ALL=C
-            local work suffix name first
-            local -a by_suffix=()
-            for suffix in "${OPENGREP_TARGET_SUFFIXES[@]}"; do
-              by_suffix+=(-o -name "*${suffix}")
-            done
-            by_suffix=("${by_suffix[@]:1}")
-            work="$(mktemp "${RUNNER_TEMP}/verifix-sizes.XXXXXXXX")" || return 1
-            (cd "${target}" && LC_ALL=C find . -path ./.git -prune -o -type f \
-              -size "+${OPENGREP_MAX_TARGET_BYTES}c" \( "${by_suffix[@]}" \) -print0) \
-              > "${out}" 2> /dev/null || return 1
-            (cd "${target}" && LC_ALL=C find . -path ./.git -prune -o -type f \
-              -size "+${OPENGREP_MAX_TARGET_BYTES}c" ! \( "${by_suffix[@]}" \) -perm /111 -print0) \
-              > "${work}" 2> /dev/null || return 1
-            while IFS= read -r -d '' name; do
-              first="$(head -c 1020 -- "${target}/${name}" 2> /dev/null | tr '\000' ' ')" || return 1
-              first="${first%%$'\n'*}"
-              if [[ "${first}" =~ ${OPENGREP_SHEBANG_RE} ]]; then
-                printf '%s\0' "${name}" >> "${out}" || return 1
-              fi
-            done < "${work}"
+          # list_targets <target> <out> <exact|wide> [find test...]: writes the
+          # NUL-terminated names (./path) of the regular files Opengrep would
+          # select and that pass the find tests. Like Opengrep, it ignores .git
+          # and does not follow symlinks. Fails if any part of the tree or a
+          # file cannot be read. LC_ALL=C makes names plain bytes.
+          # Opengrep also selects an executable file, whatever its name, when
+          # its first line ends with a shebang word. It reads the line as
+          # Python text: strict UTF-8 over the first 8192 bytes, lines ending
+          # at CR or LF, 255 characters at most, trailing space dropped.
+          #   exact  that rule, so a compiled binary is not a target.
+          #   wide   the word anywhere in the line: when in doubt, a target.
+          list_targets() {
+            local target="$1" out="$2" match="$3" work
+            shift 3
+            local -a executable=(-perm -0500)
+            if [[ "${match}" == "wide" ]]; then executable=(-perm /111); fi
+            work="$(mktemp "${RUNNER_TEMP}/verifix-scripts.XXXXXXXX")" || return 1
+            (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type f "$@" \
+              \( "${target_suffix_test[@]}" \) -print0) > "${out}" 2> /dev/null || return 1
+            (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type f "$@" \
+              ! \( "${target_suffix_test[@]}" \) "${executable[@]}" -print0) > "${work}" 2> /dev/null || return 1
+            (cd "${target}" && LC_ALL=C perl -e '
+              use strict; use warnings;
+              my ($match, $words, $char) = @ARGV;
+              $/ = "\0";
+              while (defined(my $name = <STDIN>)) {
+                chomp $name;
+                open(my $fh, "<:raw", $name) or die "open";
+                defined(read($fh, my $head, 8192)) or die "read";
+                close($fh);
+                if ($match eq "wide") {
+                  my ($line) = substr($head, 0, 1020) =~ /\A([^\n]*)/;
+                  next unless $line =~ /$words/;
+                } else {
+                  (my $whole = $head) =~ s/[\xC2-\xF4][\x80-\xBF]{0,2}\z//;
+                  next unless $whole =~ /\A(?:$char)*+\z/;
+                  my ($line) = $head =~ /\A([^\r\n]*)/;
+                  ($line) = $line =~ /\A((?:$char){0,255})/;
+                  utf8::decode($line);
+                  $line =~ s/[\t\x0B\x0C\x1C-\x20\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+\z//;
+                  next unless $line =~ /(?:$words)\z/;
+                }
+                print "$name\0" or die "write";
+              }
+              close(STDOUT) or die "write";
+            ' "${match}" "${OPENGREP_SHEBANG_RE}" "${UTF8_CHAR_RE}") \
+              < "${work}" >> "${out}" 2> /dev/null || return 1
             rm -f "${work}"
+          }
+
+          # list_oversized_targets <target> <out>: targets over the size limit.
+          list_oversized_targets() {
+            list_targets "$1" "$2" wide -size "+${OPENGREP_MAX_TARGET_BYTES}c"
           }
 
           # check_target_sizes <target>: prints ok, or incomplete when a file
@@ -381,6 +409,62 @@ jobs:
             list_oversized_targets "$1" "${list}" || return 1
             if [[ -s "${list}" ]]; then echo incomplete; else echo ok; fi
             rm -f "${list}"
+          }
+
+          # check_target_contents <target>: prints ok, or incomplete when the
+          # tree has something Opengrep 1.33.1 would miss without an error:
+          #   - a target file with a NUL byte;
+          #   - a target file whose path is not valid UTF-8;
+          #   - a symlink named like a target, unless it resolves to a target
+          #     file or a directory inside the checkout and outside .git.
+          # Fails if it cannot tell. A link is resolved but never opened, and
+          # no file name is printed.
+          check_target_contents() {
+            local target="$1" list links verdict
+            list="$(mktemp "${RUNNER_TEMP}/verifix-targets.XXXXXXXX")" || return 1
+            links="$(mktemp "${RUNNER_TEMP}/verifix-links.XXXXXXXX")" || return 1
+            list_targets "${target}" "${list}" exact || return 1
+            (cd "${target}" && LC_ALL=C find . -name .git -prune -o -type l \
+              \( "${target_suffix_test[@]}" \) -print0) > "${links}" 2> /dev/null || return 1
+            verdict="$(cd "${target}" && LC_ALL=C perl -e '
+              use strict; use warnings; use Cwd (); use Errno ();
+              my ($list, $links, $char) = @ARGV;
+              sub incomplete { print "incomplete"; exit 0 }
+              $/ = "\0";
+              my %is_target;
+              open(my $names, "<:raw", $list) or die "list";
+              while (defined(my $name = <$names>)) {
+                chomp $name;
+                $is_target{$name} = 1;
+                incomplete() unless $name =~ /\A(?:$char)*+\z/;
+                open(my $fh, "<:raw", $name) or die "open";
+                my $n;
+                while ($n = sysread($fh, my $data, 1048576)) {
+                  incomplete() if index($data, "\0") >= 0;
+                }
+                defined($n) or die "read";
+                close($fh);
+              }
+              my $root = Cwd::realpath(".");
+              defined($root) or die "root";
+              open($names, "<:raw", $links) or die "links";
+              while (defined(my $link = <$names>)) {
+                chomp $link;
+                my $to = Cwd::realpath($link);
+                if (!defined($to) || !lstat($to)) {
+                  incomplete() if $!{ENOENT} || $!{ELOOP} || $!{ENOTDIR} || $!{ENAMETOOLONG};
+                  die "resolve";
+                }
+                next if $to eq $root;
+                incomplete() unless index($to, "$root/") == 0;
+                my $path = "." . substr($to, length($root));
+                incomplete() if $path =~ m{/\.git(?:/|\z)};
+                incomplete() unless -d _ || $is_target{$path};
+              }
+              print "ok";
+            ' "${list}" "${links}" "${UTF8_CHAR_RE}" 2> /dev/null)" || return 1
+            rm -f "${list}" "${links}"
+            echo "${verdict}"
           }
 
           # run_opengrep <bin> <rules_dir> <target> <out>: prints ok, error or
@@ -522,8 +606,11 @@ jobs:
           raw="$(mktemp "${RUNNER_TEMP}/verifix-opengrep.XXXXXXXX")"
           findings="$(mktemp "${RUNNER_TEMP}/verifix-findings.XXXXXXXX")"
           # Fail closed before the engine runs: a file it would silently skip
-          # for its size must not end up in an ok scan.
+          # or misread must not end up in an ok scan.
           status="$(check_target_sizes "${target}")" || status="error"
+          if [[ "${status}" == "ok" ]]; then
+            status="$(check_target_contents "${target}")" || status="error"
+          fi
           if [[ "${status}" == "ok" ]]; then
             status="$(run_opengrep "${RUNNER_TEMP}/verifix-engine/opengrep" \
               "${RUNNER_TEMP}/verifix-rules/rules" "${target}" "${raw}")"
