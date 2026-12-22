@@ -505,6 +505,28 @@ for bad in '\300\257' '\370\210\200\200\200' '\374\204\200\200\200\200' '\376\20
   utf8_case "out-of-range bytes ${bad//\\/ } are not UTF-8" incomplete a.py "# ${bad}\n"
 done
 
+# When the start is not UTF-8, the word counts anywhere in a #! line.
+nonutf8() { script_nul "$3"; content_case "a non-UTF-8 script: $1" "$2" z_fmt; }
+nonutf8 "invalid byte right after the word" incomplete '#!/usr/bin/env python\377\nx\n'
+nonutf8 "invalid byte before the word" incomplete '#!/opt/\377/node\nx\n'
+nonutf8 "version suffix and arguments" incomplete '#!/usr/bin/python3.12 -u\n# \351\n'
+nonutf8 "word after 300 characters" incomplete '#!/opt/'"${long}${long}${long}"'/python\n# \351\n'
+nonutf8 "word at the end of the block" incomplete '#!'"$(printf '%8183s' '' | tr ' ' a)"'\377python\nx\n'
+nonutf8 "CRLF line end" incomplete '#!/usr/bin/env ts-node\r\n// \351\r\n'
+nonutf8 "no line end" incomplete '#!/usr/bin/env python\377'
+nonutf8 "cut-off character at the end of the file" incomplete '#!/usr/bin/python3 -u\nx = 1\n# \342\202'
+nonutf8 "encoded surrogate across byte 8192" incomplete '#!/usr/bin/python3 -u\n'"$(printf '%8168s' '' | tr ' ' '#')"'\355\240\200\n'
+nonutf8 "valid character across byte 8192 is allowed" ok '#!/usr/bin/python3 -u\n'"$(printf '%8168s' '' | tr ' ' '#')"'\342\202\254\n'
+nonutf8 "byte order mark before #!" incomplete '\357\273\277#!/usr/bin/env python\n# \351\n'
+nonutf8 "word only on the second line is not a target" ok '#!/bin/sh\npython \351\n'
+nonutf8 "word only after a CR is not a target" ok '#!/bin/sh\rpython \351\n'
+nonutf8 "no #! is not a target" ok 'env python\n\351\n'
+nonutf8 "#! not at the start is not a target" ok ' #!/usr/bin/env python\n\351\n'
+nonutf8 "encoded surrogate at the end, without #!, is not a target" ok 'env python\n\355\240\200'
+mode=644
+nonutf8 "not executable is not a target" ok '#!/usr/bin/env python\n# \351\n'
+unset mode
+
 # Without #!, so only the retry on the cut block can list it: a valid character
 # straddles byte 8192.
 z_straddle() { { printf 'env python\n\0'; head -c 8179 /dev/zero | tr '\0' '#'; printf '\303\251\n'; } > "$1/tool"; chmod 755 "$1/tool"; }

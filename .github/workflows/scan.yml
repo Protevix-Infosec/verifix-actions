@@ -365,9 +365,10 @@ jobs:
           # its first line ends with a shebang word. It reads the line as
           # Python text: strict UTF-8 over the first 8192 bytes, lines ending
           # at CR or LF, 255 characters at most, trailing space dropped.
-          #   exact  that rule, so a compiled binary is not a target. A file
-          #          that starts with #! is listed even if it is not UTF-8:
-          #          Opengrep skips such a script without an error.
+          #   exact  that rule, so a compiled binary is not a target. Opengrep
+          #          skips a script whose start is not UTF-8 without an error,
+          #          so a file that starts with #! is then listed if the word
+          #          is anywhere in its first line.
           #   wide   the word anywhere in the line: when in doubt, a target.
           list_targets() {
             local target="$1" out="$2" match="$3" work
@@ -397,12 +398,17 @@ jobs:
                     $languages{any} = 1 if grep { index($line, $_) >= 0 } keys %by_word;
                   } else {
                     # The block may end inside a character.
-                    (my $cut = $head) =~ s/[\xC2-\xF4][\x80-\xBF]{0,2}\z//;
-                    my $text = text($head) // text($cut);
-                    $text = $head if !defined($text) && $head =~ /\A#!/;
-                    my ($line) = ($text // "") =~ /\A([^\r\n]{0,255})/;
-                    $line =~ s/[\t\x0B\x0C\x1C-\x20\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+\z//;
-                    $line =~ /\Q$_\E\z/ and $languages{$by_word{$_}} = 1 for keys %by_word;
+                    (my $cut = $head) =~ s/(?:[\xC2-\xDF]|[\xE0-\xEF][\x80-\xBF]?|[\xF0-\xF4][\x80-\xBF]{0,2})\z//;
+                    my $whole = text($head);
+                    if (defined(my $text = $whole // text($cut))) {
+                      my ($line) = $text =~ /\A([^\r\n]{0,255})/;
+                      $line =~ s/[\t\x0B\x0C\x1C-\x20\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+\z//;
+                      $line =~ /\Q$_\E\z/ and $languages{$by_word{$_}} = 1 for keys %by_word;
+                    }
+                    if (!defined($whole) && $head =~ /\A(?:\xEF\xBB\xBF)?#!([^\r\n]*)/) {
+                      my $line = $1;
+                      $languages{any} = 1 if grep { index($line, $_) >= 0 } keys %by_word;
+                    }
                   }
                 }
                 next unless %languages;

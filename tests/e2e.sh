@@ -205,10 +205,8 @@ done
 for mode in 500 501 700 400 100 455 644; do
   first 'env python\n' "${mode}"
 done
-# One known difference, on the safe side: an invalid sequence that looks like
-# a cut-off character at the very end (here an encoded surrogate) is dropped
-# before the check's UTF-8 test, so the check selects a file the engine skips.
-# It is listed as python, so since D8 it fails the scan by itself.
+# A complete but invalid sequence at the very end (here an encoded surrogate)
+# is not a cut-off character: the engine skips the file.
 printf 'env python\n\xed\xa0\x80' > "${zoo2}/surrogate-end"
 chmod 755 "${zoo2}/surrogate-end"
 check "the engine runs on the first-line tree" test "$(engine_on "${zoo2}" "${T}/zoo2-raw.json")" == "ok"
@@ -222,8 +220,57 @@ jq -n -r --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.js
   '"# engine only: \($e[0] - $o[0] | join(" "))", "# check only: \($o[0] - $e[0] | join(" "))"'
 check "no file the engine selects is missing from the exact list" jq -n -e \
   --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" '$e[0] - $o[0] == []'
-check "the exact list adds only the known file" jq -n -e \
-  --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" '$o[0] - $e[0] == ["surrogate-end"]'
+check "the exact list adds no file" jq -n -e \
+  --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" '$o[0] - $e[0] == []'
+
+echo "# Scripts whose start is not UTF-8: the engine skips them, the check does not"
+# Each one alone would hide a sink, so each must be on the exact list.
+zoo3="${T}/zoo3"
+mkdir -p "${zoo3}"
+n=0
+long="$(printf '\\xc3\\xa9%.0s' $(seq 1 300))"
+sink_line='import subprocess; h = input(); subprocess.run("ping " + h, shell=True)'
+# hidden <printf format of the first line, with its line break>
+hidden() {
+  n=$((n + 1))
+  # shellcheck disable=SC2059
+  { printf "$1"; printf '%s\n# \351\n' "${sink_line}"; } > "${zoo3}/h${n}"
+  chmod 755 "${zoo3}/h${n}"
+}
+hidden '#!/usr/bin/env python\n'
+hidden '#!/usr/bin/env python\r\n'
+hidden '#!/usr/bin/env python\xe3\x80\x80\n'
+hidden '#!/usr/bin/env python \xc2\xa0\xe2\x80\xa8\t\n'
+hidden '#!/usr/bin/env python\xff\n'
+hidden '#!/opt/\xff/python\n'
+hidden '#!/opt/\xff/python3 -u \xff\n'
+hidden "#!/opt/${long}/python\n"
+hidden "#!/opt/python/${long}\n"
+hidden "#!/opt/${long}\xff/python3.12 -u\n"
+hidden '\xef\xbb\xbf#!/usr/bin/env python\n'
+hidden '\xef\xbb\xbf#!/opt/\xe9/python\n'
+# The block ends in the middle of an invalid sequence that starts like a character.
+{ printf '#!/usr/bin/python3 -u\n%s\n' "${sink_line}"; printf "%$((8192 - 22 - ${#sink_line} - 1 - 2))s" '' | tr ' ' '#'; printf '\355\240\200\n'; } > "${zoo3}/h-cut"
+chmod 755 "${zoo3}/h-cut"
+n=$((n + 1))
+# Not hidden: the invalid byte is after the block, so the engine selects these.
+{ printf '#!/usr/bin/env python\n%s\n' "${sink_line}"; head -c 8192 /dev/zero | tr '\0' '#'; printf '\351\n'; } > "${zoo3}/late"
+printf '#!/usr/bin/env python\n%s\n' "${sink_line}" > "${zoo3}/valid"
+chmod 755 "${zoo3}/late" "${zoo3}/valid"
+engine_on "${zoo3}" "${T}/zoo3-raw.json" > /dev/null
+check "the engine scans only the scripts whose start is UTF-8, and reports no error" jq -e --arg root "${zoo3}/" \
+  '([.paths.scanned[] | ltrimstr($root)] | sort) == ["late", "valid"] and .errors == []' "${T}/zoo3-raw.json"
+RUNNER_TEMP="${RT}" bash -c 'source "$1"; list_targets "$2" "$3" exact' _ "${T}/scan-lib.sh" "${zoo3}" "${T}/zoo3-list"
+check "the check lists every script" jq -Rs -e --argjson n "${n}" "${names}"' | length == $n + 2' "${T}/zoo3-list"
+alone=0
+for f in "${zoo3}"/h* "${zoo3}/late"; do
+  rm -rf "${T}/alone"
+  mkdir "${T}/alone"
+  cp -p "${f}" "${T}/alone/tool"
+  st="$(RUNNER_TEMP="${RT}" bash -c 'source "$1"; check_target_contents "$2"' _ "${T}/scan-lib.sh" "${T}/alone")"
+  if [[ "${st}" == "incomplete" ]]; then alone=$((alone + 1)); else echo "# $(basename "${f}"): ${st}"; fi
+done
+check "each of them alone is incomplete" test "${alone}" -eq "$((n + 1))"
 
 echo "# An empty repository"
 mkdir -p "${T}/nothing"
