@@ -1,0 +1,2 @@
+# Test scripts, stubs and fixtures run on Linux: keep LF on every checkout.
+tests/** text eol=lf
