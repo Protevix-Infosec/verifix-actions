@@ -341,6 +341,128 @@ scan_with ok-findings.sh 900 z_none "${T}/shim-find"; expect_status "step: a fai
 z_script() { script_file "$1/tool" '#!/bin/bash'; }
 scan_with ok-findings.sh 900 z_script "${T}/shim-head"; expect_status "step: a failing file read is engine_error/error" error
 
+echo "# AC-6, D2: the exact engine arguments, with the rules from the verified bundle"
+# The engines.json arguments and nothing else: no --metrics (Opengrep 1.33.1
+# rejects it) and no --config from the checkout.
+scan_with argv.sh
+s_dir="${T}/s${n_sc}"
+printf '%s\n' scan --json --quiet --disable-version-check --disable-nosem --no-git-ignore \
+  --x-ignore-semgrepignore-files --config "${s_dir}/rt/verifix-rules/rules" "${s_dir}/ws/src" > "${T}/argv.want"
+check "opengrep gets exactly the engines.json arguments" \
+  cmp "${T}/argv.want" "${s_dir}/rt/verifix-engine/opengrep.argv"
+
+echo "# D1: the size check stops the scan before the engine is started"
+scan_with argv.sh 900 z_over
+expect_status "oversized target: engine_error/incomplete with the recording stub" incomplete
+check "oversized target: opengrep was never run" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
+for mode in 601 610 700; do
+  z_mode() { script_file "$1/tool" '#!/usr/bin/env python3' "${mode}"; }
+  size_case "an oversized script with mode ${mode} counts as a target" incomplete z_mode
+done
+
+echo "# AC-8: output over the size cap, and a finding of the wrong shape"
+printf '{"version":"1.33.1","results":[],"errors":[]}\n' > "${T}/cap.json"
+cap_size="$(stat -c %s "${T}/cap.json")"
+# output_cap <cap>: check_output on cap.json with that output limit.
+output_cap() {
+  bash -c 'source "$1"; OPENGREP_MAX_OUTPUT_BYTES="$3"; check_output "$2"' _ "${T}/scan-lib.sh" "${T}/cap.json" "$1"
+}
+check "output exactly at the cap is read" test "$(output_cap "${cap_size}")" == "ok"
+output_cap "$((cap_size - 1))" > /dev/null 2>&1
+check "output one byte over the cap is refused" test $? -ne 0
+# project_refuses <name> <jq change to one good result>
+mkdir -p "${T}/shape-rt"
+project_refuses() {
+  jq -n '{results: [{check_id: "r.verifix-python-sql-format", path: "/r/a.py", start: {line: 1}, end: {line: 1}, extra: {}}]}' \
+    | jq -c ".results[0] |= (${2})" > "${T}/shape.json"
+  RUNNER_TEMP="${T}/shape-rt" bash -c 'source "$1"; project_findings "$2" /r "$3" "$4"' _ "${T}/scan-lib.sh" \
+    "${T}/shape.json" "${base}/meta/rule-index.json" "${T}/shape-out.json" > /dev/null 2>&1
+  local rc=$?
+  check "projection refuses $1" test "${rc}" -ne 0
+}
+RUNNER_TEMP="${T}/shape-rt" bash -c 'source "$1"; project_findings "$2" /r "$3" "$4"' _ "${T}/scan-lib.sh" \
+  <(echo '{"results":[{"check_id":"r.verifix-python-sql-format","path":"/r/a.py","start":{"line":1},"end":{"line":1},"extra":{}}]}') \
+  "${base}/meta/rule-index.json" "${T}/shape-out.json" > /dev/null 2>&1
+check "projection accepts the unchanged result (control)" test $? -eq 0
+project_refuses "a missing check_id" 'del(.check_id)'
+project_refuses "a known id that is not the last segment" '.check_id = "verifix-python-sql-format.other"'
+project_refuses "a missing start line" 'del(.start)'
+project_refuses "a fractional line" '.start.line = 1.5'
+project_refuses "an extra that is not an object" '.extra = "x"'
+
+echo "# AC-2, AC-3: the whole fetch step with a tampered download"
+# A curl stand-in that "downloads" a program which would leave a marker if run.
+mkdir -p "${T}/shim-curl" "${T}/tamper-rt"
+cat > "${T}/shim-curl/curl" << 'EOF'
+#!/bin/bash
+while (( $# )); do if [[ "$1" == "--output" ]]; then out="$2"; fi; shift; done
+printf '#!/bin/bash\ntouch "%s"\necho 1.33.1\n' "${VFX_MARKER}" > "${out}"
+EOF
+chmod 755 "${T}/shim-curl/curl"
+PATH="${T}/shim-curl:${PATH}" VFX_MARKER="${T}/tamper-ran" RUNNER_TEMP="${T}/tamper-rt" \
+  bash "${T}/fetch.sh" > "${T}/tamper.log" 2>&1
+expect_code "tampered opengrep download fails the fetch step" opengrep_hash_mismatch "${T}/tamper.log" $?
+check "tampered opengrep is never run" test ! -e "${T}/tamper-ran"
+check "tampered opengrep is never installed or made executable" \
+  test -z "$(find "${T}/tamper-rt" -path '*/verifix-engine/*' -print -quit)$(find "${T}/tamper-rt" -type f -perm /111 -print -quit)"
+check "rules are not fetched after a failed engine check" test ! -e "${T}/tamper-rt/verifix-rules.tar"
+
+echo "# AC-2: the installed engine must report the pinned version"
+# version_case <name> <stub body>: install_opengrep on a stub binary.
+version_case() {
+  local d
+  d="$(mktemp -d "${T}/ver.XXXXXX")"
+  printf '#!/bin/bash\n%s\n' "$2" > "${d}/opengrep"
+  RUNNER_TEMP="${d}" bash -c 'source "$1"; install_opengrep "$2"' _ "${T}/fetch-lib.sh" "${d}/opengrep" > "${d}/log" 2>&1
+  VER_RC=$?
+  VER_LOG="${d}/log"
+}
+version_case good 'echo 1.33.1'
+check "version 1.33.1 accepted (control)" test "${VER_RC}" -eq 0
+version_case other 'echo 1.33.2'
+expect_code "version 1.33.2 refused" opengrep_version_mismatch "${VER_LOG}" "${VER_RC}"
+version_case suffix 'echo 1.33.1-dev'
+expect_code "version with a suffix refused" opengrep_version_mismatch "${VER_LOG}" "${VER_RC}"
+version_case failing 'echo 1.33.1; exit 1'
+expect_code "failing --version refused" opengrep_version_failed "${VER_LOG}" "${VER_RC}"
+mkdir -p "${T}/exists" && : > "${T}/exists/out.tar"
+run_fetch "${T}/f8" rules "${rules_url}" "${rules_sha}" "${T}/exists/out.tar" 2097152
+expect_code "an existing destination is refused" rules_dest_exists "${T}/f8.log" $?
+
+echo "# AC-5: the exact entry and size limits"
+# pad_to_entries <count>: a consistent bundle with exactly that many entries.
+entries="$(tar -tf "${T}/rebuilt.tar" | wc -l)"
+pad_to_entries() {
+  local v i
+  v="$(variant "n$1")"
+  mkdir -p "${v}/fixtures/pad"
+  for ((i = entries; i < $1; i++)); do : > "${v}/fixtures/pad/f${i}"; done
+  make_bundle "${v}" "${T}/n$1.tar"
+  run_extract "${T}/n$1.tar"
+}
+pad_to_entries 500
+check "exactly 500 entries accepted" test "${EX_RC}" -eq 0
+pad_to_entries 501
+expect_code "501 entries refused" rules_archive_too_many_entries "${EX_LOG}" "${EX_RC}"
+# One padding file, sized so that all entries add up to the wanted total.
+v="$(variant total)"
+: > "${v}/fixtures/pad.bin"
+make_bundle "${v}" "${T}/total0.tar"
+total0="$(tar -tvf "${T}/total0.tar" | awk '{ s += $3 } END { print s }')"
+for want_total in 4194304 4194305; do
+  truncate -s "$((want_total - total0))" "${v}/fixtures/pad.bin"
+  make_bundle "${v}" "${T}/total.tar"
+  run_extract "${T}/total.tar"
+  if [[ "${want_total}" == 4194304 ]]; then
+    check "exactly 4194304 bytes accepted" test "${EX_RC}" -eq 0
+  else
+    expect_code "4194305 bytes refused" rules_archive_too_large "${EX_LOG}" "${EX_RC}"
+  fi
+done
+v="$(variant idxdup)"; jq '.rules += [.rules[0]]' "${base}/meta/rule-index.json" > "${v}/meta/rule-index.json"
+make_bundle "${v}" "${T}/idxdup.tar"
+run_extract "${T}/idxdup.tar"; expect_code "duplicate rule id in the index refused" rules_index_invalid "${EX_LOG}" "${EX_RC}"
+
 echo "# AC-7: the results file has only the ADR-0032 closed fields"
 scan_with ok-findings.sh
 check "ok-findings: scan_status ok, exit 1 accepted" jq -e '.scan_status == "ok" and .engines[0].status == "ok"' "${SC_OUT}"
@@ -474,5 +596,8 @@ bad "an engine version off the pin" '.engines[0].version = "1.33.2"'
 bad "two engine entries" '.engines += [.engines[0]]'
 bad "another scan job id" '.scan_job_id = "11111111-2222-4333-8444-000000000000"'
 bad "another commit" '.commit_sha = "ffffffffffffffffffffffffffffffffffffffff"'
+bad "an extra field in the engine entry" '.engines[0].message = "x"'
+bad "an unknown engine status" '.scan_status = "engine_error" | .findings = [] | .engines[0].status = "skipped"'
+bad "a fractional line" '.findings[0].end_line = 9.5'
 
 finish

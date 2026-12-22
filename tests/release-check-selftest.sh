@@ -76,4 +76,17 @@ mutate "a checkout in the report job" "never check out code" \
   "sed -i 's/^      - name: Download results artifact$/      - name: Sneaky checkout\n        uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n&/' ${scan}"
 mutate "a fixtures job with write permission" "permissions must be exactly" \
   "sed -i '0,/^      contents: read$/s//      contents: write/' .github/workflows/fixtures.yml"
+mutate "a third-party action" "uses must be actions/" \
+  "sed -i '0,/uses: actions\/checkout@/s//uses: someone\/checkout@/' ${scan}"
+mutate "an action pinned by tag" "uses must be actions/" \
+  "sed -i '0,/uses: actions\/checkout@[0-9a-f]*/s//uses: actions\/checkout@v7/' ${scan}"
+mutate "contents write in the scan job" "permissions must be exactly" \
+  "sed -i '0,/^      contents: read$/s//      contents: write/' ${scan}"
+mutate "report concurrency changed" "concurrency must stay" \
+  "sed -i 's/^      group: verifix-report-.*/      group: verifix-report/' ${scan}"
+# AC-3: a failed fetch must stop the job, so no step may carry on past it.
+mutate "a fetch step that may fail" "a step has an unexpected key" \
+  "sed -i 's/^        id: fetch$/&\n        continue-on-error: true/' ${scan}"
+mutate "a scan step that runs after a failure" "a step has an unexpected key" \
+  "sed -i 's/^        id: scan$/&\n        if: always()/' ${scan}"
 finish

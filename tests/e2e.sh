@@ -148,6 +148,29 @@ scan_repo "${T}/large" large-target
 check "1000001-byte big.py: engine_error, incomplete, no findings" jq -e \
   '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' "${RESULTS}"
 
+echo "# D3: a file the real engine can only partly parse"
+cp -a "${here}/fixtures/repo" "${T}/syntax"
+printf 'def broken(:\n  )))\nx = 1\n' > "${T}/syntax/broken.py"
+printf 'import subprocess\n\ndef f(h):\n    subprocess.run("ping " + h, shell=True)\n' >> "${T}/syntax/broken.py"
+scan_repo "${T}/syntax" partial
+check "partly parsed file: engine_error, incomplete, no findings" jq -e \
+  '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' "${RESULTS}"
+
+echo "# AC-3: the real engine with a tampered rules download"
+mkdir -p "${T}/shim"
+cat > "${T}/shim/curl" << 'EOF'
+#!/bin/bash
+for url in "$@"; do :; done
+if [[ "${url}" != *.tar ]]; then exec /usr/bin/curl "$@"; fi
+while (( $# )); do if [[ "$1" == "--output" ]]; then echo tampered > "$2"; fi; shift; done
+EOF
+chmod 755 "${T}/shim/curl"
+mkdir -p "${T}/badrules"
+PATH="${T}/shim:${PATH}" RUNNER_TEMP="${T}/badrules" bash "${T}/fetch.sh" > "${T}/badrules.log" 2>&1
+expect_code "tampered rules fail the fetch step" rules_hash_mismatch "${T}/badrules.log" $?
+check "tampered rules are neither kept nor extracted" \
+  test ! -e "${T}/badrules/verifix-rules.tar" -a ! -e "${T}/badrules/verifix-rules"
+
 if [[ -n "${VERIFIX_DEMO_FLASK:-}" ]]; then
   echo "# Verifix fixtures/demo-flask"
   scan_repo "${VERIFIX_DEMO_FLASK}" demo
