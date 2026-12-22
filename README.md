@@ -37,6 +37,17 @@ The callback URL and the audience are constants baked into each release. They ar
 - Verifix grades results only after it confirms, through the GitHub API, that the run completed successfully.
 - No patch is ever merged automatically.
 
+## Bandit for verify jobs (not in use yet)
+
+`verify/bandit/bandit.sh` runs Bandit 1.9.4, the second engine for Python findings (Verifix ADR-0011, ADR-0020 and ADR-0030 §7). **It is dormant:** no workflow calls it, and scan jobs never run Bandit. Verifix RC2-b0 decides where the verify job lives and what its callback carries.
+
+- `bandit.sh install` checks for CPython 3.12 on x86_64. It then installs `requirements/bandit-1.9.4.lock.txt` from PyPI into a new virtual environment under `RUNNER_TEMP`, with `--require-hashes` and wheels only. If PyPI is unreachable or a hash differs, it fails.
+- `bandit.sh run <target> <covered.json> <out.json>` scans the target with the Verifix `engines.json` arguments and `verify/bandit/bandit.ini`. `# nosec` comments, `.bandit` files and other configuration in the repository have no effect.
+
+The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. A crash, a timeout, malformed output, a file Bandit skipped anywhere in the target, a check that failed inside Bandit, or a covered file that was not scanned makes the whole run an error, never a run with no results. Bandit does not scan paths that contain `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, so a covered file under `.github/`, for example, is an error.
+
+Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
+
 ## Releasing
 
 The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes the **manual cross-repo pin check**: the Opengrep and rules SHA-256 pins and the rule-set versions in `scan.yml` must equal Verifix `packages/scanners/engines.json` and `rules-bundle.json`. Verifix issue #203 tracks automating that check. In short:
@@ -96,6 +107,8 @@ Required repository settings:
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
+- `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
+- `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `docs/RELEASING.md`: the owner's release checklist, including the manual cross-repo pin check.
 - `.github/CODEOWNERS`: code owners for every file.
 - `SECURITY.md`: how to report a vulnerability.
