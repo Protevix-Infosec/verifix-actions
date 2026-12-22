@@ -31,7 +31,7 @@ flunk() { TESTS_FAILED=$((TESTS_FAILED + 1)); echo "not ok - $1"; }
 check() {
   local name="$1"
   shift
-  if "$@"; then pass "${name}"; else flunk "${name}"; fi
+  if "$@" > /dev/null; then pass "${name}"; else flunk "${name}"; fi
 }
 finish() {
   echo "# passed ${TESTS_PASSED}, failed ${TESTS_FAILED}"
@@ -50,18 +50,28 @@ expect_code() {
   fi
 }
 
-# make_bundle <src dir> <tar out>: a bundle in the published layout. Writes
-# MANIFEST.sha256 over every other regular file, then a tar of regular files
-# only, sorted, owner 0/0, mtime 0.
-make_bundle() {
-  local src="$1" out="$2"
+# write_manifest <dir>: MANIFEST.sha256 over every other regular file.
+write_manifest() {
   (
-    cd "${src}" || exit 1
+    cd "$1" || exit 1
     rm -f MANIFEST.sha256
-    find . -type f -print | sed 's|^\./||' | LC_ALL=C sort | xargs -r sha256sum > "${TMPDIR:-/tmp}/manifest.$$"
-    mv "${TMPDIR:-/tmp}/manifest.$$" MANIFEST.sha256
-    find . -type f -print | sed 's|^\./||' | LC_ALL=C sort \
-      | tar --create --file "${out}" --no-recursion --owner=0 --group=0 --numeric-owner \
-          --mtime='1970-01-01 00:00:00Z' --format=ustar --files-from=-
+    find . -type f -print0 | sed -z "s|^\./||" | LC_ALL=C sort -z | xargs -r -0 sha256sum > ../.manifest.$$ || exit 1
+    mv ../.manifest.$$ MANIFEST.sha256
   )
+}
+
+# tar_tree <dir> <tar out>: regular files only, sorted, owner 0/0, mtime 0.
+# Never rewrites the manifest, so a test can build an inconsistent bundle.
+tar_tree() {
+  (
+    cd "$1" || exit 1
+    find . -type f -print0 | sed -z "s|^\./||" | LC_ALL=C sort -z \
+      | tar --create --file "$2" --no-recursion --owner=0 --group=0 --numeric-owner \
+          --mtime="1970-01-01 00:00:00Z" --null --no-unquote --verbatim-files-from --files-from=-
+  )
+}
+
+# make_bundle <dir> <tar out>: a consistent bundle in the published layout.
+make_bundle() {
+  write_manifest "$1" && tar_tree "$1" "$2"
 }
