@@ -37,6 +37,7 @@ mkdir "${work}/home"
 clean=(env -i PATH=/usr/bin:/bin "HOME=${work}/home" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null)
 "${clean[@]}" /usr/bin/python3 -I -m venv "${work}/venv"
 : > "${work}/held"
+[[ "${ALLOW_RECENT:-}" != *$'\n'* ]] || fail "ALLOW_RECENT: must be one line"
 read -r -a allow_recent <<< "${ALLOW_RECENT:-}"
 for entry in "${allow_recent[@]}"; do
   [[ "${entry}" =~ ^[a-z0-9]+(-[a-z0-9]+)*==[0-9][0-9a-z.]*$ ]] || fail "ALLOW_RECENT: '${entry}' is not name==version"
