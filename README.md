@@ -70,7 +70,7 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 `fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml`:
 - unit tests (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
 - a real Opengrep scan of `tests/fixtures/repo`;
-- a self-test that each new release-check rule fails on a mutated copy.
+- a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -79,7 +79,7 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 
 Required repository settings:
 
-- branch protection on `main` with required review, **including required review from code owners**. `CODEOWNERS` covers `/.github/` and `/templates/`;
+- branch protection on `main` with required review, **including required review from code owners**. `.github/CODEOWNERS` covers every file (`*`);
 - `policy`, `g4-no-id-token`, `unit`, `e2e` and `release-check-selftest` as required checks;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
@@ -97,5 +97,5 @@ Required repository settings:
 - `templates/caller-verifix.yml`: the caller file customers commit.
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
 - `docs/RELEASING.md`: the owner's release checklist, including the manual cross-repo pin check.
-- `CODEOWNERS`: code owners for `/.github/` and `/templates/`.
+- `.github/CODEOWNERS`: code owners for every file.
 - `SECURITY.md`: how to report a vulnerability.

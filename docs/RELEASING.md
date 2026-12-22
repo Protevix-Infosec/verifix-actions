@@ -43,7 +43,7 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 2. Create a release named `rules-<version>` on its own commit. The tag must not match `v*`, so that release-check's tag trigger does not run.
 3. Upload that exact file as `verifix-rules-<version>.tar`.
 4. Never overwrite an asset. A fix is a new version, with a new release and a new pin.
-5. If the bundle adds a rule language, extend the file-selection constants in `scan.yml` (step 7 above) before pinning it. `e2e` fails until its language list is updated. `e2e` also fails if a new Java rule loses findings in files that are not UTF-8; then drop the Java exception in `check_target_contents`.
+5. If the bundle adds a rule language, extend the file-selection constants in `scan.yml` (step 7 above) before pinning it. `e2e` fails until its language list is updated. `e2e` also fails if a new Java rule loses findings in files that are not UTF-8; then drop the Java exception in `check_target_contents`. That check sees only what the fixtures exercise, so each regular-expression branch of a new Java rule needs a fixture in the bundle.
 
 ## Release checklist
 
@@ -58,7 +58,8 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
    - `sha`: the full SHA from step 2;
    - `release`: the planned tag, for example `v0.2.0-rc1`;
    - `environments: [local]` only;
-   - the dispatch payload and callback body versions;
+   - `dispatch_payload_versions` and `callback_body_versions`, for RC1 `[1]` and `[2]` (step 3);
+   - `kinds: [scan]`;
    - `engines.opengrep: 1.33.1`;
    - `rule_set_versions` from `rules-bundle.json`.
 5. Pin that SHA in the caller file of `Protevix-Infosec/verifix-demo-flask`. Leave every other caller file alone until the release is tagged.

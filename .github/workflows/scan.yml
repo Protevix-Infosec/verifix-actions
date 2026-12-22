@@ -369,7 +369,11 @@ jobs:
           #          skips a script whose start is not UTF-8 without an error,
           #          so a file that starts with #! is then listed if the word
           #          is anywhere in its first line.
-          #   wide   the word anywhere in the line: when in doubt, a target.
+          #   wide   the word anywhere in the first 1020 bytes of the line (255
+          #          characters of at most 4 bytes): when in doubt, a target.
+          # The language "any" means that a word was found but Opengrep may not
+          # use it. It is no real language, so it satisfies no link and is not
+          # exempt from the UTF-8 check as Java is.
           list_targets() {
             local target="$1" out="$2" match="$3" work
             shift 3
@@ -440,9 +444,10 @@ jobs:
           # tree has something Opengrep 1.33.1 would miss without an error:
           #   - a target file with a NUL byte;
           #   - a Python, JavaScript or TypeScript target that is not valid
-          #     UTF-8. Opengrep then drops every rule that needs a regular
-          #     expression match. The bundle's Java rules are not affected
-          #     (e2e checks this on every Java fixture in the bundle);
+          #     UTF-8. Opengrep then loses findings of some rules that use
+          #     regular expressions. Java is exempt because a test shows that
+          #     the bundled Java rules lose nothing (e2e, on every Java fixture
+          #     in the bundle), not because of how Opengrep works;
           #   - a target with a line break Opengrep does not see, so that a
           #     comment hides the code after it: a CR without an LF in any
           #     language, or U+2028 or U+2029 in JavaScript or TypeScript;
