@@ -473,6 +473,75 @@ link_case "link into a nested .git" incomplete l.py sub/.git/x.py
 link_case "link to a FIFO" incomplete l.py pipe
 content_case "contents: a missing target directory fails the check" fail z_gone
 
+echo "# D5-D7: special files, empty trees, boundaries and hostile trees"
+z_none() { :; }
+content_case "contents: an empty repository is allowed" ok z_none
+size_case "sizes: an empty repository is allowed" ok z_none
+z_nul_edge() { { head -c 1048575 /dev/zero | tr '\0' '#'; printf '\0'; } > "$1/a.py"; }
+content_case "a NUL as the last byte of the first read" incomplete z_nul_edge
+# quick_case <name> <wanted> <setup>: both checks, which must not block on a
+# FIFO or socket. Wanted is "<sizes output> <contents output>".
+quick_case() {
+  local d="${T}/q-${1// /-}" got
+  mkdir -p "${d}/rt" "${d}/src"
+  "$3" "${d}/src"
+  got="$(RUNNER_TEMP="${d}/rt" timeout 20 bash -c 'source "$1"; echo "$(check_target_sizes "$2") $(check_target_contents "$2")"' \
+    _ "${T}/scan-lib.sh" "${d}/src" 2> /dev/null)" || got="fail ${got}"
+  if [[ "${got}" == "$2" ]]; then pass "$1"; else flunk "$1: got ${got}, want $2"; fi
+}
+# socket <dir> <name>: a UNIX socket (the path is relative: its limit is short).
+socket() {
+  (cd "$1" && perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => shift, Listen => 1) or die' "$2")
+}
+z_special() { mkfifo "$1/a.py"; mkfifo -m 755 "$1/tool"; socket "$1" s.js; socket "$1" t; chmod 755 "$1/t"; }
+quick_case "FIFOs and sockets named like targets do not hang or count" "ok ok" z_special
+z_socklink() { socket "$1" s; ln -s s "$1/l.py"; }
+quick_case "link to a socket" "ok incomplete" z_socklink
+# Only a path component that is exactly .git is excluded.
+z_gitlike() {
+  mkdir "$1/.github" "$1/x.git"
+  echo 'x = 1' | tee "$1/.github/a.py" "$1/x.git/a.py" > "$1/.gitx.py"
+  ln -s .github/a.py "$1/l1.py"; ln -s x.git/a.py "$1/l2.py"; ln -s .gitx.py "$1/l3.py"
+}
+content_case "links to names that only resemble .git are allowed" ok z_gitlike
+z_gitchain() { mkdir "$1/.git"; echo 1 > "$1/.git/x.py"; ln -s .git "$1/g"; ln -s g/x.py "$1/l.py"; }
+content_case "link into .git through another link" incomplete z_gitchain
+z_github_nul() { mkdir "$1/.github"; printf '\0' > "$1/.github/a.py"; }
+content_case "a NUL under .github is a hit" incomplete z_github_nul
+z_nul_subgit() { mkdir -p "$1/sub/.git"; printf '\0' > "$1/sub/.git/x.py"; }
+content_case "NULs under a nested .git are allowed" ok z_nul_subgit
+# The engine skips an executable whose first 8192 bytes are not UTF-8.
+z_not_text() { printf 'env python\n\0\377\n' > "$1/tool"; chmod 755 "$1/tool"; }
+content_case "an executable that is not UTF-8 after its first line is not a target" ok z_not_text
+# Modules planted at the repository root must never be loaded by the checks.
+z_modules() {
+  local m
+  for m in strict warnings Cwd Errno; do
+    printf 'BEGIN { open my $f, ">", "%s/planted-ran"; } 1;\n' "${T}" > "$1/${m}.pm"
+  done
+  cp "$1/strict.pm" "$1/sitecustomize.pl"
+  printf '#!/usr/bin/env python3\n\0' > "$1/tool"; chmod 755 "$1/tool"
+}
+content_case "planted perl modules do not change the result" incomplete z_modules
+check "planted perl modules are never run" test ! -e "${T}/planted-ran"
+# An unreadable target: the check fails and names nothing.
+CD="$(mktemp -d)"
+mkdir -p "${CD}/rt" "${CD}/src"
+cp "${T}/scan-lib.sh" "${CD}/lib.sh"
+printf '#!/usr/bin/env python3\n' > "${CD}/src/VFXPATH_CANARY"
+echo 1 > "${CD}/src/VFXPATH_CANARY.py"
+chmod 111 "${CD}/src/VFXPATH_CANARY"; chmod 000 "${CD}/src/VFXPATH_CANARY.py"
+chmod 755 "${CD}"; chmod 777 "${CD}/rt"
+got="$(cd / && RUNNER_TEMP="${CD}/rt" "${as_user[@]}" bash -c 'source "$1"; check_target_contents "$2" || echo fail' _ "${CD}/lib.sh" "${CD}/src" 2>&1)"
+check "contents: an unreadable target prints no file name" test "${got}" == "fail"
+rm -rf "${CD}"
+# The exact listing inside the contents check fails, and nothing else does.
+mkdir -p "${T}/shim-exact"
+printf '#!/bin/bash\nif [[ "$3" == "exact" ]]; then exit 1; fi\nexec /usr/bin/perl "$@"\n' > "${T}/shim-exact/perl"
+chmod 755 "${T}/shim-exact/perl"
+scan_with argv.sh 900 z_none "${T}/shim-exact"; expect_status "step: a failing exact listing is engine_error/error" error
+check "step: failing exact listing: opengrep is not run" test ! -e "${T}/s${n_sc}/rt/verifix-engine/opengrep.argv"
+
 # The whole step. The ok-findings stub would give ok with two findings, so
 # anything else shows the check stopped the scan.
 z_none() { :; }

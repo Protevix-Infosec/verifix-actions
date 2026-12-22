@@ -165,6 +165,69 @@ check "the exact list is the engine's selection plus the file over the limit" jq
   --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-exact.json" \
   '$o[0] == ($e[0] + ["limit-over.py"] | sort)'
 
+echo "# The exact selection against the engine: awkward first lines and modes"
+# Each file is an executable without a suffix, unless a mode says otherwise.
+zoo2="${T}/zoo2"
+mkdir -p "${zoo2}"
+n=0
+# first <printf format> [mode]: one file with exactly those bytes.
+first() {
+  n=$((n + 1))
+  # shellcheck disable=SC2059
+  printf "$1" > "${zoo2}/c${n}"
+  chmod "${2:-755}" "${zoo2}/c${n}"
+}
+# Trailing characters: whitespace to Python (dropped) and not (kept).
+for tail in '\f' '\v' '\x1c' '\x1f' '\x1b' '\x7f' '\xc2\x85' '\xe2\x80\x80' '\xe2\x80\x8a' '\xe2\x80\x8b' \
+  '\xe2\x80\xa8' '\xe2\x80\xa9' '\xe2\x80\xaf' '\xe2\x81\x9f' '\xe3\x80\x80' '\xe1\x9a\x80' '\xe1\xa0\x8e' \
+  '\xef\xbb\xbf' '\\0' '.' 'x'; do
+  first "#!/usr/bin/env python${tail}\nx = 1\n"
+done
+for line in 'python' 'python\n' 'python\r\n' 'python\r' '\npython\n' '\rpython\n' '\xef\xbb\xbfenv python\n' \
+  '  env python\n' 'PYTHON\n' 'env Node\n' 'env nodejs\n' 'env ts-node\n' 'xjs\n' 'python2.7\n' '' '\n'; do
+  first "${line}"
+done
+# Character 255, counted in characters of one to four bytes.
+for unit in 'a' '\xc3\xa9' '\xe6\x97\xa5' '\xf0\x9f\x98\x80'; do
+  run="$(for ((i = 0; i < 249; i++)); do printf '%s' "${unit}"; done)"
+  first "${run}python\n"
+  first "${run}pythonzz\n"
+  first "${run}xpython\n"
+  first "${run}python\r\n"
+done
+# Undecodable or cut-off bytes after the first line, in a short file.
+for rest in '\xff' '\xc3' '\xe2\x82' '\xf0\x9f\x98' '\xc0\xaf' '\x80' '\xc3\xa9' '\xf0\x9f\x98\x80' '\\0'; do
+  first "env python\n${rest}"
+done
+for mode in 500 501 700 400 100 455 644; do
+  first 'env python\n' "${mode}"
+done
+# One known difference, on the safe side: an invalid sequence that looks like
+# a cut-off character at the very end (here an encoded surrogate) is dropped
+# before the check's UTF-8 test, so the check selects a file the engine skips.
+printf 'env python\n\xed\xa0\x80' > "${zoo2}/surrogate-end"
+chmod 755 "${zoo2}/surrogate-end"
+check "the engine runs on the first-line tree" test "$(engine_on "${zoo2}" "${T}/zoo2-raw.json")" == "ok"
+RUNNER_TEMP="${RT}" bash -c 'source "$1"; list_targets "$2" "$3" exact' _ "${T}/scan-lib.sh" "${zoo2}" "${T}/zoo2-list"
+check "the exact list of the first-line tree is built" test $? -eq 0
+jq -Rs "${names}" "${T}/zoo2-list" > "${T}/zoo2-exact.json"
+jq --arg root "${zoo2}/" '[.paths.scanned[] | ltrimstr($root)] | sort' "${T}/zoo2-raw.json" > "${T}/zoo2-engine.json"
+check "the first-line tree has targets and non-targets" jq -e --argjson all "${n}" \
+  'length > 20 and length < $all - 10' "${T}/zoo2-engine.json"
+jq -n -r --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" \
+  '"# engine only: \($e[0] - $o[0] | join(" "))", "# check only: \($o[0] - $e[0] | join(" "))"'
+check "no file the engine selects is missing from the exact list" jq -n -e \
+  --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" '$e[0] - $o[0] == []'
+check "the exact list adds only the known file" jq -n -e \
+  --slurpfile e "${T}/zoo2-engine.json" --slurpfile o "${T}/zoo2-exact.json" '$o[0] - $e[0] == ["surrogate-end"]'
+
+echo "# An empty repository"
+mkdir -p "${T}/nothing"
+scan_repo "${T}/nothing" empty
+check "empty repository: ok with no findings" jq -e \
+  '.scan_status == "ok" and .engines[0].status == "ok" and .findings == []' "${RESULTS}"
+scan_repo "${here}/fixtures/repo" after-empty
+
 echo "# Files the engine misreads without an error"
 # blind_spot <label> <dir>: the engine alone reports no result and no error,
 # and the step gives engine_error. If the first check fails after an engine
