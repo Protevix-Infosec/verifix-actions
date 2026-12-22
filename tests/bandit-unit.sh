@@ -146,6 +146,20 @@ fresh
 run_stub limits
 check "the engine runs with 8 GiB of address space and files of at most 256 MiB" test \
   "${RC}:$(cat "${RT}/verifix-bandit/bin/limits")" == "0:8388608 262144"
+# A limit that cannot be set stops the engine: it never runs without one. Root
+# may raise a hard limit, so this needs another user.
+if [[ "$(id -u)" -ne 0 ]]; then
+  for low in "ulimit -v 4000000" "ulimit -f 100000"; do
+    fresh
+    echo clean > "${RT}/verifix-bandit/bin/mode"
+    mkdir -p "${D}/w/home"
+    got="$(LIMIT="${low}" fn run_bandit "${RT}/verifix-bandit" /dev/null "${D}/w" 2> /dev/null)"
+    check "under '${low}' the engine is not started" test \
+      "${got}" == "bandit_crashed" -a ! -e "${RT}/verifix-bandit/bin/argv"
+  done
+else
+  echo "# skipped as root: a limit that cannot be set"
+fi
 # flood <mode>: that much output against a limit of 1 MiB. Sets RC and W.
 flood() {
   fresh
@@ -180,7 +194,7 @@ check "a whole document at the limit is not" test \
   "$(LIMIT="BANDIT_MAX_OUTPUT_BYTES=${size}" fn check_output "${D}/raw" /x "${D}/covered.json" 0)" == "bandit_output_invalid"
 
 echo "# Files that Bandit did not list"
-for d in .github .tox/x/lib __pycache__ .gitlab CVS; do
+for d in .github .tox/x/lib __pycache__ .gitlab CVS .svn .bzr .hg .eggs; do
   fresh
   mkdir -p "${D}/src/${d}"
   echo 'x = 1' > "${D}/src/${d}/tool.py"
@@ -223,6 +237,12 @@ s_zerow() { ln -s /dev/zero "${D}/src/z.pyw"; }
 special "a .pyw link to a device" s_zerow
 s_stdin() { ln -s /dev/stdin "${D}/src/z.py"; }
 special "a link to standard input" s_stdin
+# The engine's standard input is /dev/null, so the search must see it that way
+# too, whatever the caller's standard input is.
+fresh
+s_stdin
+run_stub clean < "${D}/covered.json"
+expect_code "a link to standard input, when the caller's is a regular file" bandit_special_file "${D}/log" "${RC}"
 s_twice() { mkfifo "${D}/pipe"; ln -s ../pipe "${D}/src/one"; ln -s one "${D}/src/z.py"; }
 special "a link to a link to a FIFO outside the target" s_twice
 s_socket() {
