@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Unit tests for verify/bandit/bandit.sh with a stub in place of Bandit, and
-# format checks of the lock file. Needs bash, jq and coreutils; no network.
+# format checks of the lock file. Needs bash, jq, coreutils and /usr/bin/python3;
+# no network.
 #
 # Usage: bash tests/bandit-unit.sh   (from the repository root)
 set -uo pipefail
@@ -97,7 +98,8 @@ while read -r mode code; do
 done << 'MODES'
 exit-2 bandit_crashed
 segfault bandit_crashed
-killed bandit_timeout
+killed bandit_killed
+uncovered-not-scanned bandit_file_not_scanned
 traceback bandit_internal_error
 empty bandit_output_invalid
 garbage bandit_output_invalid
@@ -140,6 +142,79 @@ echo '{"errors":[],"results":[],"metrics":{}}' > "${D}/raw"
 check "output over the size limit is invalid" test \
   "$(LIMIT='BANDIT_MAX_OUTPUT_BYTES=20' fn check_output "${D}/raw" /x "${D}/covered.json" 0)" == "bandit_output_invalid"
 check "the limits are 600 seconds and 256 MiB" test "$(fn eval 'echo "${BANDIT_TIMEOUT_S} ${BANDIT_MAX_OUTPUT_BYTES}"')" == "600 268435456"
+fresh
+run_stub limits
+check "the engine runs with 8 GiB of address space and files of at most 256 MiB" test \
+  "${RC}:$(cat "${RT}/verifix-bandit/bin/limits")" == "0:8388608 262144"
+# flood <mode>: that much output against a limit of 1 MiB. Sets RC and W.
+flood() {
+  fresh
+  echo "$1" > "${RT}/verifix-bandit/bin/mode"
+  W="${D}/w"
+  mkdir -p "${W}/home"
+  RC="$(LIMIT='BANDIT_MAX_OUTPUT_BYTES=1048576' fn run_bandit "${RT}/verifix-bandit" /dev/null "${W}" 2> /dev/null)"
+}
+flood flood-stdout
+check "standard output is cut at the limit" test "${RC}:$(stat -c %s "${W}/raw.json")" == "0:1048576"
+check "and is invalid" test \
+  "$(LIMIT='BANDIT_MAX_OUTPUT_BYTES=1048576' fn check_output "${W}/raw.json" /x "${D}/covered.json" 0)" == "bandit_output_invalid"
+flood flood-stderr
+check "standard error is cut at the limit, and the engine's error line is lost" test \
+  "${RC}:$(stat -c %s "${W}/stderr"):$(grep -c ERROR "${W}/stderr")" == "0:1048576:0"
+LIMIT='BANDIT_MAX_OUTPUT_BYTES=1048576' fn check_stderr "${W}/stderr" > /dev/null 2>&1
+check "so standard error at the limit is not clean" test $? -ne 0
+
+echo "# Files that Bandit did not list"
+for d in .github .tox/x/lib __pycache__ .gitlab CVS; do
+  fresh
+  mkdir -p "${D}/src/${d}"
+  echo 'x = 1' > "${D}/src/${d}/tool.py"
+  run_stub clean
+  check "an uncovered file under ${d}, which Bandit excludes, does not fail the run" test "${RC}" -eq 0
+done
+for f in new.py new.pyw .py pkg/git.py $'\xff.py' $'a\nb.py' ' .py'; do
+  fresh
+  echo 'x = 1' > "${D}/src/${f}"
+  run_stub clean
+  expect_code "an uncovered $(printf '%q' "${f}") that is not listed" bandit_file_not_scanned "${D}/log" "${RC}"
+done
+fresh
+mkdir "${D}/src/dir.py"
+ln -s pkg "${D}/src/dirlink.py"
+echo x | tee "${D}/src/README.md" > "${D}/src/a.PY"
+run_stub clean
+check "directories and other files need not be listed" test "${RC}" -eq 0
+
+echo "# Files that may never end"
+# special <name> <setup function>
+special() {
+  fresh
+  "$2"
+  run_stub clean
+  expect_code "$1" bandit_special_file "${D}/log" "${RC}"
+  check "$1: the engine did not run, and the document says error" bash -c \
+    '[[ ! -e "$1" ]] && jq -e ".run_status == \"error\" and all(.files[]; .status == \"error\" and .results == [])" "$2"' \
+    _ "${RT}/verifix-bandit/bin/argv" "${D}/out.json"
+}
+s_fifo2() { mkfifo "${D}/src/pkg/f.py"; }
+special "a FIFO" s_fifo2
+s_zero() { ln -s /dev/zero "${D}/src/z.py"; }
+special "a link to a device" s_zero
+s_zerow() { ln -s /dev/zero "${D}/src/z.pyw"; }
+special "a .pyw link to a device" s_zerow
+s_stdin() { ln -s /dev/stdin "${D}/src/z.py"; }
+special "a link to standard input" s_stdin
+s_twice() { mkfifo "${D}/pipe"; ln -s ../pipe "${D}/src/one"; ln -s one "${D}/src/z.py"; }
+special "a link to a link to a FIFO outside the target" s_twice
+s_socket() {
+  /usr/bin/python3 -I -c 'import os, socket, sys; os.chdir(sys.argv[1]); socket.socket(socket.AF_UNIX).bind("s.py")' "${D}/src"
+}
+special "a socket" s_socket
+fresh
+mkfifo "${D}/src/pipe"
+ln -s /dev/null "${D}/src/null.txt"
+run_stub clean
+check "a FIFO or device that is not named like Python does not matter" test "${RC}" -eq 0
 
 echo "# AC-3: versions"
 for mode in old-bandit longer-version old-python next-python version-fails; do

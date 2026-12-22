@@ -24,7 +24,8 @@ t="${*: -1}"
 { readlink /proc/$$/fd/0; [[ -L "${t}" ]] && echo link; stat -c %a "$(dirname "${t}")"; } > "${here}/facts"
 
 # doc <errors> <results> [metrics]: one Bandit JSON document.
-metrics="{\"_totals\":{},\"${t}/a.py\":{\"loc\":1},\"${t}/pkg/b.py\":{\"loc\":1}}"
+covered="\"_totals\":{},\"${t}/a.py\":{\"loc\":1},\"${t}/pkg/b.py\":{\"loc\":1}"
+metrics="{${covered},\"${t}/VFXCANARY.py\":{\"loc\":1}}"
 doc() { printf '{"errors":%s,"results":%s,"metrics":%s,"generated_at":"x"}' "$1" "$2" "${3:-${metrics}}"; }
 # hit <file> <check id> <line> [cwe object]
 hit() {
@@ -61,6 +62,15 @@ case "${mode}" in
     doc "[{\"filename\":\"${t}/a.py\",\"reason\":\"exception while scanning file\"}]" "[${one}]"
     exit 1 ;;
   not-scanned) doc '[]' '[]' "{\"_totals\":{},\"${t}/a.py\":{}}" ;;
+  uncovered-not-scanned) doc '[]' '[]' "{${covered}}" ;;
+  limits) echo "$(ulimit -v) $(ulimit -f)" > "${here}/limits"; doc '[]' '[]' ;;
+  # Like Python, these ignore the signal for a file over the size limit.
+  flood-stdout) trap '' XFSZ; yes VFXCANARY | head -c 3000000; exit 0 ;;
+  flood-stderr)
+    trap '' XFSZ
+    doc '[]' '[]'
+    { yes $'[warnings]\tWARNING\tinvalid decimal literal' | head -c 3000000; printf '[tester]\tERROR\tx\n'; } >&2
+    exit 0 ;;
   nothing-scanned) doc '[]' '[]' '{"_totals":{}}' ;;
   findings-exit-0) doc '[]' "[${one}]" ;;
   clean-exit-1) doc '[]' '[]'; exit 1 ;;

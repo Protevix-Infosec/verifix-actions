@@ -12,9 +12,11 @@
 # Run both before any repository code runs. Neither one executes repository
 # code or reads its configuration.
 #
-# Exit 0 means that Bandit read the whole target without an error and scanned
-# every covered file. On any other exit there is no usable result. A refused
-# input writes no file; an engine problem writes one with run_status "error".
+# Exit 0 means that Bandit reported no error and scanned every covered file and
+# every other .py and .pyw file, except those that are not covered and whose
+# path it excludes by default (see EXCLUDED). On any other exit there is no
+# usable result. A refused input writes no file; a target or engine problem
+# writes one with run_status "error".
 #
 # <out.json> is a local, interim format, NOT the callback contract:
 #   {engine, engine_version, run_status: "ok" | "error",
@@ -31,7 +33,14 @@ fail() { echo "::error::verifix: $1"; exit 1; }
 BANDIT_VERSION="1.9.4"
 BANDIT_TIMEOUT_S=600
 BANDIT_INSTALL_TIMEOUT_S=300
+# Each file the engine writes, standard error included, stays below this.
 BANDIT_MAX_OUTPUT_BYTES=268435456
+# The engine's address space. A runner has 16 GiB of memory.
+BANDIT_MAX_MEMORY_KIB=8388608
+# Bandit 1.9.4 skips, without an error, every path that has one of these
+# strings anywhere (its core/constants.py; "*.egg" cannot match a .py file).
+EXCLUDED=(.svn CVS .bzr .hg .git __pycache__ .tox .eggs)
+SYSTEM_PYTHON=/usr/bin/python3
 
 # clean_env <home> <command...>: nothing from the runner's environment, so no
 # PIP_*, PYTHON* or proxy variable. PIP_CONFIG_FILE=/dev/null makes pip read no
@@ -116,27 +125,37 @@ check_covered() {
 
 # run_bandit <venv> <ini> <work>: the engines.json arguments, on <work>/target.
 # Prints Bandit's exit code if it is one Verifix accepts, or an error code.
+# timeout gives 137 both when it had to kill the engine and when something else
+# did, such as the kernel when memory runs out. Only the first takes at least
+# the whole time limit.
 run_bandit() {
-  local venv="$1" ini="$2" work="$3" rc=0
+  local venv="$1" ini="$2" work="$3" rc=0 start
   mkdir "${work}/cwd"
+  start=${SECONDS}
   (
     cd "${work}/cwd" || exit 125
+    ulimit -v "${BANDIT_MAX_MEMORY_KIB}" || exit 125
+    ulimit -f "$((BANDIT_MAX_OUTPUT_BYTES / 1024))" || exit 125
     clean_env "${work}/home" timeout --kill-after=10 "${BANDIT_TIMEOUT_S}" \
       "${venv}/bin/python" -I "${venv}/bin/bandit" \
       -r -f json -q --ignore-nosec --ini "${ini}" "${work}/target"
   ) < /dev/null > "${work}/raw.json" 2> "${work}/stderr" || rc=$?
   case "${rc}" in
     0 | 1) echo "${rc}" ;;
-    124 | 137) echo bandit_timeout ;;
+    124) echo bandit_timeout ;;
+    137) if (( SECONDS - start >= BANDIT_TIMEOUT_S )); then echo bandit_timeout; else echo bandit_killed; fi ;;
     *) echo bandit_crashed ;;
   esac
 }
 
 # check_stderr <file>: Bandit reports a check that raised only here, with exit
 # 0 or 1 and nothing in errors. So any line is an error, except Python's own
-# warnings about odd literals in the scanned source.
+# warnings about odd literals in the scanned source. A file at the size limit
+# may have lost lines, so it is an error too.
 check_stderr() {
-  local rc=0
+  local rc=0 size
+  size="$(stat -c %s "$1")" || return 1
+  (( size < BANDIT_MAX_OUTPUT_BYTES )) || return 1
   LC_ALL=C grep -a -q -v -E \
     $'^(\\[warnings\\]\tWARNING\tinvalid (escape sequence|octal escape sequence|[a-z]+ literal).*)?$' "$1" || rc=$?
   [[ "${rc}" -eq 1 ]]
@@ -148,7 +167,7 @@ check_stderr() {
 check_output() {
   local raw="$1" root="$2" covered="$3" rc="$4" size
   size="$(stat -c %s "${raw}")" || return 1
-  if (( size == 0 || size > BANDIT_MAX_OUTPUT_BYTES )); then
+  if (( size == 0 || size >= BANDIT_MAX_OUTPUT_BYTES )); then
     echo bandit_output_invalid
     return
   fi
@@ -173,6 +192,25 @@ check_output() {
   ' "${raw}" 2> /dev/null || echo bandit_output_invalid
 }
 
+# check_listed <raw> <root> <home>: fails unless Bandit listed every .py and
+# .pyw file whose path it does not exclude. It says nothing about a file it
+# could not reach, for example below a path that is too long. find walks with
+# relative names, so it has no such limit. Names are compared as bytes. The
+# excluded ones are left alone: .github holds Python files in many ordinary
+# repositories, and check_output refuses a covered one.
+check_listed() {
+  (cd "$2" && find . \( -name '*.py' -o -name '*.pyw' \) ! -xtype d -print0) 2> /dev/null \
+    | (cd "$3" && clean_env "$3" "${SYSTEM_PYTHON}" -I -c '
+import json, os, sys
+with open(sys.argv[1], "rb") as raw:
+    listed = {os.fsencode(name) for name in json.load(raw)["metrics"]}
+root, excluded = os.fsencode(sys.argv[2]), [os.fsencode(s) for s in sys.argv[3:]]
+for name in sys.stdin.buffer.read().split(b"\0"):
+    if name and root + name[1:] not in listed and not any(s in name for s in excluded):
+        sys.exit(1)
+' "$1" "$2" "${EXCLUDED[@]}") 2> /dev/null
+}
+
 # write_result <raw or ""> <root> <covered> <out>: the interim document. With
 # no raw file, the run and every covered file have status error.
 write_result() {
@@ -193,7 +231,7 @@ write_result() {
 
 # verify_target <venv> <ini> <target> <covered.json> <out.json> <work>
 verify_target() {
-  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real code rc
+  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc
   [[ ! -e "${out}" && ! -L "${out}" ]] || fail "bandit_output_exists"
   real="$(realpath -e -- "${target}" 2> /dev/null)" || fail "bandit_target_invalid"
   [[ -d "${real}" && "${work}/" != "${real%/}/"* ]] || fail "bandit_target_invalid"
@@ -201,20 +239,29 @@ verify_target() {
   check_bandit "${venv}" "${work}/home"
   # Bandit skips a directory it cannot list without an error.
   find "${real}" -print0 > /dev/null 2>&1 || fail "bandit_target_unreadable"
-  # Bandit skips, without an error, every path that contains .git, .hg, .svn,
-  # .bzr, .tox, .eggs, CVS or __pycache__ anywhere, even in the part above the
-  # target: all of /work/user.github.io, for example. This link gives it a
+  # A device, FIFO or socket, or a link to one, may never end when read.
+  special="$(find "${real}" \( -name '*.py' -o -name '*.pyw' \) -xtype b,c,p,s -printf x -quit < /dev/null 2> /dev/null)" \
+    || fail "bandit_target_unreadable"
+  # Bandit applies its excluded strings to the part of the path above the
+  # target too: all of /work/user.github.io, for example. This link gives it a
   # path without them. A covered file whose own path has one is not scanned,
   # which is an error.
   ln -s -- "${real}" "${work}/target"
 
-  rc="$(run_bandit "${venv}" "${ini}" "${work}")"
-  if [[ "${rc}" != "0" && "${rc}" != "1" ]]; then
-    code="${rc}"
-  elif ! check_stderr "${work}/stderr"; then
-    code=bandit_internal_error
+  if [[ -n "${special}" ]]; then
+    code=bandit_special_file
   else
-    code="$(check_output "${work}/raw.json" "${work}/target" "${work}/covered.json" "${rc}")" || code=bandit_output_invalid
+    rc="$(run_bandit "${venv}" "${ini}" "${work}")"
+    if [[ "${rc}" != "0" && "${rc}" != "1" ]]; then
+      code="${rc}"
+    elif ! check_stderr "${work}/stderr"; then
+      code=bandit_internal_error
+    else
+      code="$(check_output "${work}/raw.json" "${work}/target" "${work}/covered.json" "${rc}")" || code=bandit_output_invalid
+      if [[ "${code}" == "ok" ]] && ! check_listed "${work}/raw.json" "${work}/target" "${work}/home"; then
+        code=bandit_file_not_scanned
+      fi
+    fi
   fi
   if [[ "${code}" == "ok" ]]; then
     write_result "${work}/raw.json" "${work}/target" "${work}/covered.json" "${work}/result.json" || fail "bandit_result_failed"
@@ -241,7 +288,7 @@ case "${1:-} $#" in
     [[ ! -e "${venv}" && ! -L "${venv}" ]] || fail "bandit_venv_exists"
     # A failed install leaves nothing behind for a later run to pick up.
     trap 'rm -rf -- "${work}" "${venv}"' EXIT
-    install_bandit /usr/bin/python3 "${here}/../../requirements/bandit-1.9.4.lock.txt" "${venv}" "${work}/home"
+    install_bandit "${SYSTEM_PYTHON}" "${here}/../../requirements/bandit-1.9.4.lock.txt" "${venv}" "${work}/home"
     trap 'rm -rf -- "${work}"' EXIT
     echo "verifix: bandit ${BANDIT_VERSION} installed from the hash-locked file"
     ;;

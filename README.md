@@ -44,7 +44,9 @@ The callback URL and the audience are constants baked into each release. They ar
 - `bandit.sh install` checks for CPython 3.12 on x86_64. It then installs `requirements/bandit-1.9.4.lock.txt` from PyPI into a new virtual environment under `RUNNER_TEMP`, with `--require-hashes` and wheels only. If PyPI is unreachable or a hash differs, it fails.
 - `bandit.sh run <target> <covered.json> <out.json>` scans the target with the Verifix `engines.json` arguments and `verify/bandit/bandit.ini`. `# nosec` comments, `.bandit` files and other configuration in the repository have no effect.
 
-The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. A crash, a timeout, malformed output, a file Bandit skipped anywhere in the target, a check that failed inside Bandit, or a covered file that was not scanned makes the whole run an error, never a run with no results. Bandit does not scan paths that contain `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, so a covered file under `.github/`, for example, is an error.
+The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. These make the whole run an error, never a run with no results: a crash, a timeout, too much memory or output, malformed output, a file Bandit could not read or parse, a check that failed inside Bandit, or a `.py` or `.pyw` file that Bandit did not scan.
+
+There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is not scanned, and the run does not fail or say so, because many ordinary repositories have such files.
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 

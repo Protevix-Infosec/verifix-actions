@@ -195,14 +195,29 @@ expect_code "a dangling link named .py is an error" bandit_file_skipped "${LOG}"
 fresh
 printf '%b' "${sink}" > "${SRC}/a.py"
 ln -s /dev/zero "${SRC}/zero.py"
-# A memory limit, so that reading the endless file fails at once and does not
-# take the machine's memory with it.
-limit="$(ulimit -v)"
-ulimit -S -v 1000000
 scan "${SRC}" a.py
-ulimit -S -v "${limit}"
-check "a link to an endless device named .py is an error" bash -c \
-  '[[ "$1" -ne 0 ]] && jq -e ".run_status == \"error\" and .files[0].results == []" "$2"' _ "${RC}" "${OUT}"
+expect_code "a link to an endless device named .py is an error" bandit_special_file "${LOG}" "${RC}"
+check "and its document says error, with no results" jq -e '.run_status == "error" and .files[0].results == []' "${OUT}"
+rm "${SRC}/zero.py"
+truncate -s 20G "${SRC}/huge.py"
+scan "${SRC}" a.py
+expect_code "a file larger than the memory limit is an error" bandit_internal_error "${LOG}" "${RC}"
+rm "${SRC}/huge.py"
+mkdir -p "${SRC}/.github/scripts"
+printf '%b' "${sink}" > "${SRC}/.github/scripts/tool.py"
+scan "${SRC}" a.py
+check "an uncovered Python file under .github does not fail the run" test "${RC}" -eq 0
+# Bandit gives up on a path over 4096 bytes without saying so.
+(
+  cd "${SRC}" || exit 1
+  name="$(printf 'd%.0s' $(seq 200))"
+  for _ in $(seq 25); do mkdir "${name}" && cd "${name}" || exit 1; done
+  printf '%b' "${sink}" > deep.py
+)
+engine_on "${SRC}"
+check "a file below a path that is too long: the engine alone does not mention it" test "${ENGINE}" == "1 0 1 1"
+scan "${SRC}" a.py
+expect_code "the script makes it an error" bandit_file_not_scanned "${LOG}" "${RC}"
 
 echo "# Hostile file names"
 fresh
