@@ -119,6 +119,9 @@ bad-check-id bandit_output_invalid
 line-0 bandit_output_invalid
 line-text bandit_output_invalid
 bad-cwe bandit_output_invalid
+results-object bandit_output_invalid
+line-fraction bandit_output_invalid
+line-huge bandit_output_invalid
 internal-error bandit_internal_error
 internal-error-after-warnings bandit_internal_error
 internal-error-with-findings bandit_internal_error
@@ -194,6 +197,10 @@ escape character	["\u001b[2Ja.py"]
 C1 control character	["a\u0085.py"]
 bidirectional override	["a\u202e.py"]
 zero-width space	["a\u200b.py"]
+line separator	["a\u2028.py"]
+paragraph separator	["a\u2029.py"]
+noncharacter U+FDD0	["a\ufdd0.py"]
+noncharacter U+FFFE	["a\ufffe.py"]
 replacement character	["a\ufffd.py"]
 not Python	["a.py","README.md"]
 upper-case suffix	["a.PY"]
@@ -252,4 +259,102 @@ expect_code "RUNNER_TEMP inside the workspace" bandit_temp_invalid "${D}/log" $?
 RUNNER_TEMP="${RT}" bash "${script}" install > "${D}/log" 2>&1
 expect_code "install refuses to reuse an environment" bandit_venv_exists "${D}/log" $?
 check "and leaves it alone" test -x "${RT}/verifix-bandit/bin/python"
+fresh
+rm -rf "${RT}/verifix-bandit"
+ln -s nowhere "${RT}/verifix-bandit"
+RUNNER_TEMP="${RT}" bash "${script}" install > "${D}/log" 2>&1
+expect_code "install refuses a dangling link as the environment" bandit_venv_exists "${D}/log" $?
+
+echo "# The private directory and the engine process"
+fresh
+run_stub clean < "${D}/covered.json"
+check "stdin is empty, the target is a link and the private directory is 0700" test \
+  "$(cat "${RT}/verifix-bandit/bin/facts")" == "$(printf '%s\n' /dev/null link 700)"
+fresh
+echo '["pkg/b.py","a.py"]' > "${D}/covered.json"
+run_stub clean
+check "files are listed in sorted order" jq -e '[.files[].path] == ["a.py", "pkg/b.py"]' "${D}/out.json"
+fresh
+mkdir "${D}/src/rt"
+mv "${RT}/verifix-bandit" "${D}/src/rt/"
+rmdir "${RT}"
+ln -s src/rt "${RT}"
+run_stub clean
+expect_code "RUNNER_TEMP that is a link into the target is refused" bandit_target_invalid "${D}/log" "${RC}"
+for mode in hang-ignoring-term hang-with-child; do
+  fresh
+  echo "${mode}" > "${RT}/verifix-bandit/bin/mode"
+  mkdir -p "${D}/w/home"
+  start=${SECONDS}
+  got="$(LIMIT='BANDIT_TIMEOUT_S=1' fn run_bandit "${RT}/verifix-bandit" /dev/null "${D}/w")"
+  check "${mode}: a timeout, ended before the engine would end by itself" test \
+    "${got}" == "bandit_timeout" -a $((SECONDS - start)) -lt 25
+done
+# A killed child may stay a zombie until it is reaped.
+sleep 1
+check "the timeout also kills the engine's child processes" bash -c \
+  'pid="$(cat "$1")"; [[ -n "${pid}" ]] && ! grep -q "^State:[[:space:]]*[RSD]" "/proc/${pid}/status" 2> /dev/null' \
+  _ "${RT}/verifix-bandit/bin/child"
+fn check_stderr "${T}/no-such-file" > /dev/null 2>&1
+check "a standard error file that cannot be read is not clean" test $? -ne 0
+
+echo "# AC-2: the install commands, with a stub in place of Python and pip"
+# fake <mode>: D/python stands in for the system Python and, copied by its own
+# "-m venv", for the environment's python. Every call is appended to D/calls.
+fake() {
+  fresh
+  cat > "${D}/python" << 'PY'
+#!/bin/bash
+d="$(dirname "$0")"
+[[ -f "$d/root" ]] && d="$(cat "$d/root")"
+echo "$*" >> "$d/calls"
+case "$*" in
+  "-I -c "*) echo "cpython 3.12 linux x86_64" ;;
+  "-I -m venv "*) mkdir -p "$4/bin" && cp "$0" "$4/bin/python" && echo "$d" > "$4/bin/root" ;;
+  *" -m pip install "*) case "$(cat "$d/mode")" in pip-fails) exit 1 ;; pip-hangs) exec sleep 30 ;; esac ;;
+  *" -m pip check "*) [[ "$(cat "$d/mode")" != check-fails ]] ;;
+  *" --version") printf 'bandit %s\n  python version = 3.12.3 (main)\n' "$(cat "$d/version")" ;;
+esac
+PY
+  chmod 755 "${D}/python"
+  echo "$1" > "${D}/mode"
+  echo 1.9.4 > "${D}/version"
+  mkdir "${D}/home"
+}
+# install_fake: install_bandit with the fake, sets RC.
+install_fake() {
+  LIMIT="${LIMIT:-}" fn install_bandit "${D}/python" "${D}/lock" "${D}/venv" "${D}/home" > "${D}/log" 2>&1
+  RC=$?
+}
+fake ok
+install_fake
+check "install: succeeds with the fake" test "${RC}" -eq 0
+check "install: exactly these calls after the version probe, with these arguments" test \
+  "$(sed -n '/^-I -m venv /,$p' "${D}/calls")" == "$(printf '%s\n' \
+  "-I -m venv ${D}/venv" \
+  "-I -m pip install --require-hashes --only-binary=:all: --no-deps --isolated --index-url https://pypi.org/simple/ --no-input --no-cache-dir --disable-pip-version-check -r ${D}/lock" \
+  "-I -m pip check --isolated --disable-pip-version-check" \
+  "-I ${D}/venv/bin/bandit --version")"
+for case in "pip-fails bandit_install_failed" "check-fails bandit_lock_incomplete"; do
+  fake "${case% *}"
+  install_fake
+  expect_code "install: ${case% *}" "${case#* }" "${D}/log" "${RC}"
+done
+fake ok
+echo 1.9.3 > "${D}/version"
+install_fake
+expect_code "install: another Bandit version" bandit_version "${D}/log" "${RC}"
+fake pip-hangs
+start=${SECONDS}
+LIMIT='BANDIT_INSTALL_TIMEOUT_S=1' install_fake
+expect_code "install: pip over the time limit" bandit_install_failed "${D}/log" "${RC}"
+check "install: and pip was stopped" test $((SECONDS - start)) -lt 25
+fake ok
+mkdir "${D}/venv"
+install_fake
+expect_code "install_bandit refuses an existing environment" bandit_venv_exists "${D}/log" "${RC}"
+fake ok
+ln -s nowhere "${D}/venv"
+install_fake
+expect_code "install_bandit refuses a dangling link" bandit_venv_exists "${D}/log" "${RC}"
 finish

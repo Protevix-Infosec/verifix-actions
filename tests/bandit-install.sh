@@ -30,6 +30,7 @@ start() {
 start wrong-hash "sed -i '/^mdurl==/s/sha256:84/sha256:85/' \"\${lock}\""
 start missing-dependency "sed -i '/^mdurl==/d' \"\${lock}\""
 start unhashed-line "sed -i '/^mdurl==/s/ --hash=.*//' \"\${lock}\""
+start no-hashes-at-all "sed -i 's/ --hash=.*//' \"\${lock}\""
 start no-such-version "sed -i 's/^mdurl==0.1.2/mdurl==99.1.2/' \"\${lock}\""
 # mdurl 0.1.2's source distribution: a true hash, but not a wheel.
 start source-distribution "sed -i '/^mdurl==/s/sha256:.*/sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba/' \"\${lock}\""
@@ -65,6 +66,27 @@ check "the environment holds exactly the locked versions, and pip" test \
 check "system packages are not visible in it" grep -qx 'include-system-site-packages = false' "${venv}/pyvenv.cfg"
 check "only the environment is left behind" test "$(ls "${RT}")" == "verifix-bandit"
 
+echo "# AC-1: each pin is the wheel PyPI publishes, and nothing is yanked"
+# published <name> <version> <wheel> <sha256>
+published() {
+  curl --silent --fail --proto '=https' --max-time 60 "https://pypi.org/pypi/$1/$2/json" \
+    | jq -e --arg wheel "$3" --arg sha "$4" '.info.yanked == false
+      and ([.urls[] | select(.filename == $wheel)] | length == 1 and .[0].digests.sha256 == $sha
+        and .[0].yanked == false and .[0].packagetype == "bdist_wheel")'
+}
+wheel=""
+pins=0
+while read -r first second _; do
+  if [[ "${first}" == "#" && "${second}" == *.whl, ]]; then
+    wheel="${second%,}"
+  elif [[ "${first}" == *==* ]]; then
+    pins=$((pins + 1))
+    check "PyPI publishes ${wheel} with the pinned hash" published "${first%%==*}" "${first##*==}" "${wheel}" \
+      "${second#--hash=sha256:}"
+  fi
+done < "${repo}/requirements/bandit-1.9.4.lock.txt"
+check "all seven pins were compared" test "${pins}" -eq 7
+
 echo "# Refused installs"
 wait
 while read -r name code; do
@@ -76,6 +98,7 @@ done << 'CASES'
 wrong-hash bandit_install_failed
 missing-dependency bandit_lock_incomplete
 unhashed-line bandit_install_failed
+no-hashes-at-all bandit_install_failed
 no-such-version bandit_install_failed
 source-distribution bandit_install_failed
 other-bandit bandit_version

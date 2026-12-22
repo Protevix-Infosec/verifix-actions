@@ -192,5 +192,32 @@ check "links to files and directories do not disturb the run or its document" jq
 ln -s nowhere "${SRC}/dangling.py"
 scan "${SRC}" a.py
 expect_code "a dangling link named .py is an error" bandit_file_skipped "${LOG}" "${RC}"
+fresh
+printf '%b' "${sink}" > "${SRC}/a.py"
+ln -s /dev/zero "${SRC}/zero.py"
+# A memory limit, so that reading the endless file fails at once and does not
+# take the machine's memory with it.
+limit="$(ulimit -v)"
+ulimit -S -v 1000000
+scan "${SRC}" a.py
+ulimit -S -v "${limit}"
+check "a link to an endless device named .py is an error" bash -c \
+  '[[ "$1" -ne 0 ]] && jq -e ".run_status == \"error\" and .files[0].results == []" "$2"' _ "${RC}" "${OUT}"
+
+echo "# Hostile file names"
+fresh
+mkdir "${SRC}/--help"
+names=('-rf.py' '--help/-v.py' 'a*?[1].py' ' sp .py' '$(id).py')
+for f in "${names[@]}"; do printf '%b' "${sink}" > "${SRC}/${f}"; done
+# Not covered, and names that the covered list cannot express.
+printf '%b' "${sink}" > "${SRC}/"$'\xff.py'
+printf '%b' "${sink}" > "${SRC}/"$'x\ny.py'
+jq -n '$ARGS.positional' --args -- "${names[@]}" > "${T}/names.json"
+OUT="${T}/names-out.json"
+bash "${script}" run "${SRC}" "${T}/names.json" "${OUT}" > "${T}/names.log" 2>&1
+check "leading dashes, globs and spaces are scanned as names" jq -e --slurpfile want "${T}/names.json" \
+  '[.files[].path] == ($want[0] | sort) and all(.files[]; [.results[].check_id] == ["B605"])' "${OUT}"
+check "and the log holds counts only" test "$(cat "${T}/names.log")" \
+  == "verifix: bandit 1.9.4 ok, 5 covered files, 5 results"
 check "only the environment is left in RUNNER_TEMP" test "$(ls -A "${RUNNER_TEMP}")" == "verifix-bandit"
 finish

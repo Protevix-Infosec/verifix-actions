@@ -20,6 +20,8 @@ printf '%s\n' "$@" > "${here}/argv"
 env > "${here}/env"
 { pwd; ls -A; } > "${here}/cwd"
 t="${*: -1}"
+# stdin, whether the target is a link, and the mode of the private directory.
+{ readlink /proc/$$/fd/0; [[ -L "${t}" ]] && echo link; stat -c %a "$(dirname "${t}")"; } > "${here}/facts"
 
 # doc <errors> <results> [metrics]: one Bandit JSON document.
 metrics="{\"_totals\":{},\"${t}/a.py\":{\"loc\":1},\"${t}/pkg/b.py\":{\"loc\":1}}"
@@ -49,6 +51,11 @@ case "${mode}" in
   no-results) echo '{"errors":[],"metrics":{}}' ;;
   no-errors) echo '{"results":[],"metrics":{}}' ;;
   no-metrics) echo '{"results":[],"errors":[]}' ;;
+  results-object) doc '[]' '{}' ;;
+  line-fraction) doc '[]' "[$(hit "${t}/a.py" B608 1.5)]"; exit 1 ;;
+  line-huge) doc '[]' "[$(hit "${t}/a.py" B608 3000000000)]"; exit 1 ;;
+  hang-ignoring-term) trap '' TERM; exec sleep 30 ;;
+  hang-with-child) sleep 30 & echo $! > "${here}/child"; wait ;;
   skipped) doc "[{\"filename\":\"${t}/zz.py\",\"reason\":\"syntax error while parsing AST from file\"}]" '[]' ;;
   skipped-with-findings)
     doc "[{\"filename\":\"${t}/a.py\",\"reason\":\"exception while scanning file\"}]" "[${one}]"
