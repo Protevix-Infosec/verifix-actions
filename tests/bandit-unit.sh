@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# Unit tests for verify/bandit/bandit.sh with a stub in place of Bandit, and
+# format checks of the lock file. Needs bash, jq and coreutils; no network.
+#
+# Usage: bash tests/bandit-unit.sh   (from the repository root)
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(dirname "${here}")"
+# shellcheck source=tests/lib.sh
+source "${here}/lib.sh"
+script="${repo}/verify/bandit/bandit.sh"
+lock="${repo}/requirements/bandit-1.9.4.lock.txt"
+T="$(mktemp -d)"
+trap 'chmod -R u+w "${T}" 2> /dev/null; rm -rf "${T}"' EXIT
+split_step "${script}" "${T}/lib.sh" "${T}/main.sh" || exit 1
+unset GITHUB_WORKSPACE
+
+n=0
+# fresh: a new RUNNER_TEMP with a stub venv, and a target with three files.
+fresh() {
+  n=$((n + 1))
+  D="${T}/$n"
+  RT="${D}/rt"
+  mkdir -p "${RT}/verifix-bandit/bin" "${D}/src/pkg"
+  cp "${here}/fixtures/bandit/stub-python.sh" "${RT}/verifix-bandit/bin/python"
+  chmod 755 "${RT}/verifix-bandit/bin/python"
+  echo 'VFXCANARY = 1' | tee "${D}/src/a.py" "${D}/src/pkg/b.py" > "${D}/src/VFXCANARY.py"
+  echo '["a.py","pkg/b.py"]' > "${D}/covered.json"
+}
+# run_stub <mode> [target]: the whole script, as a workflow would call it.
+run_stub() {
+  echo "$1" > "${RT}/verifix-bandit/bin/mode"
+  RUNNER_TEMP="${RT}" VFX_PROBE_SECRET=x PYTHONPATH="${D}/src" bash "${script}" run "${2:-${D}/src}" \
+    "${D}/covered.json" "${D}/out.json" > "${D}/log" 2>&1
+  RC=$?
+}
+no_canary() { ! grep -qF -e VFXCANARY -e "${D}" "${D}/log"; }
+
+echo "# Pinned files"
+check "bandit.ini is byte-identical to the Verifix one (SHA-256 of its LF bytes)" test \
+  "$(sha256sum < "${repo}/verify/bandit/bandit.ini")" == "ba6e0a0ffd9d4c1db682913872fcd0c4550398ae9f680f59a0b519ffd4095a50  -"
+check "every lock line is one name==version with one SHA-256, a comment or blank" bash -c \
+  '! grep -qvE "^([a-z0-9-]+==[0-9][0-9.]* --hash=sha256:[0-9a-f]{64}|#.*|)$" "$1"' _ "${lock}"
+check "the lock holds Bandit 1.9.4 and its six dependencies, once each" test \
+  "$(grep -oE '^[a-z0-9-]+==' "${lock}" | sort | tr -d '=' | paste -sd ' ')" \
+  == "bandit markdown-it-py mdurl pygments pyyaml rich stevedore"
+check "the lock pins the Bandit version the script expects" test \
+  "$(sed -n 's/^bandit==\([^ ]*\) .*/\1/p' "${lock}")" == "$(sed -n 's/^BANDIT_VERSION="\(.*\)"$/\1/p' "${script}")"
+check "every pin names its wheel" test "$(grep -cE '^# [A-Za-z0-9_.-]+\.whl, uploaded 20[0-9-]+$' "${lock}")" \
+  -eq "$(grep -c -- --hash= "${lock}")"
+check "neither scan.yml nor the caller template mentions the script" bash -c '! grep -rq "verify/bandit" "$1/.github/workflows/scan.yml" "$1/templates"' _ "${repo}"
+
+echo "# A clean run and a run with results"
+fresh
+run_stub clean
+check "clean: exit 0" test "${RC}" -eq 0
+check "clean: exact document" jq -e '. == {engine: "bandit", engine_version: "1.9.4", run_status: "ok", files: [
+  {path: "a.py", status: "scanned", results: []}, {path: "pkg/b.py", status: "scanned", results: []}]}' "${D}/out.json"
+check "clean: one log line" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results"
+check "the arguments are exactly those of engines.json" test "$(cat "${RT}/verifix-bandit/bin/argv")" \
+  == "$(printf '%s\n' -I "${RT}/verifix-bandit/bin/bandit" -r -f json -q --ignore-nosec --ini "${repo}/verify/bandit/bandit.ini" \
+    "$(tail -n 1 "${RT}/verifix-bandit/bin/argv")")"
+check "the target is a link in the private directory" bash -c '[[ "$(tail -n 1 "$1/argv")" == */verifix-bandit-work.*/target ]]' \
+  _ "${RT}/verifix-bandit/bin"
+check "the environment holds only the four fixed variables" test \
+  "$(grep -vE '^(PWD|SHLVL|_|OLDPWD)=' "${RT}/verifix-bandit/bin/env" | cut -d = -f 1 | LC_ALL=C sort | paste -sd ' ')" \
+  == "HOME LANG PATH PIP_CONFIG_FILE"
+check "the working directory is private and empty" bash -c \
+  '[[ "$(wc -l < "$1")" -eq 1 && "$(cat "$1")" == */verifix-bandit-work.*/cwd ]]' _ "${RT}/verifix-bandit/bin/cwd"
+check "the private directory is removed" test "$(ls "${RT}")" == "verifix-bandit"
+
+fresh
+run_stub findings
+check "findings: exit 0" test "${RC}" -eq 0
+check "findings: only id, CWE and line, duplicates merged, unknown CWE null" jq -e '.run_status == "ok" and (.files == [
+  {path: "a.py", status: "scanned", results: [{check_id: "B101", cwe: null, line: 1}, {check_id: "B608", cwe: 89, line: 3}]},
+  {path: "pkg/b.py", status: "scanned", results: [{check_id: "B602", cwe: 78, line: 9}]}])' "${D}/out.json"
+check "findings: no source or message in the document" bash -c '! grep -q VFXCANARY "$1"' _ "${D}/out.json"
+check "findings: counts only in the log" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 3 results"
+fresh
+echo '["a.py"]' > "${D}/covered.json"
+run_stub uncovered-finding
+check "a result in a file that is not covered is not reported" jq -e \
+  '.files == [{path: "a.py", status: "scanned", results: []}]' "${D}/out.json"
+fresh
+run_stub literal-warnings
+check "Python warnings about odd literals are not an engine error" test "${RC}" -eq 0
+
+echo "# AC-5: an engine problem is never zero findings"
+while read -r mode code; do
+  fresh
+  run_stub "${mode}"
+  expect_code "${mode} is ${code}" "${code}" "${D}/log" "${RC}"
+  check "${mode}: the document says error, with no results" jq -e '.run_status == "error" and .files == [
+    {path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}]' "${D}/out.json"
+  check "${mode}: no name, path or source in the log" no_canary
+done << 'MODES'
+exit-2 bandit_crashed
+segfault bandit_crashed
+killed bandit_timeout
+traceback bandit_internal_error
+empty bandit_output_invalid
+garbage bandit_output_invalid
+truncated bandit_output_invalid
+two-documents bandit_output_invalid
+not-object bandit_output_invalid
+no-results bandit_output_invalid
+no-errors bandit_output_invalid
+no-metrics bandit_output_invalid
+skipped bandit_file_skipped
+skipped-with-findings bandit_file_skipped
+not-scanned bandit_file_not_scanned
+nothing-scanned bandit_file_not_scanned
+findings-exit-0 bandit_exit_mismatch
+clean-exit-1 bandit_exit_mismatch
+outside-path bandit_output_invalid
+unlisted-path bandit_output_invalid
+bad-check-id bandit_output_invalid
+line-0 bandit_output_invalid
+line-text bandit_output_invalid
+bad-cwe bandit_output_invalid
+internal-error bandit_internal_error
+internal-error-after-warnings bandit_internal_error
+internal-error-with-findings bandit_internal_error
+other-warning bandit_internal_error
+other-python-warning bandit_internal_error
+MODES
+
+# fn <function> [args...]: one function of the script, in its own shell.
+fn() { RUNNER_TEMP="${RT}" bash -c 'source "$1"; [[ -z "${LIMIT:-}" ]] || eval "${LIMIT}"; shift; "$@"' _ "${T}/lib.sh" "$@"; }
+fresh
+echo hang > "${RT}/verifix-bandit/bin/mode"
+mkdir -p "${D}/w/home"
+check "a run over the time limit is a timeout" test \
+  "$(LIMIT='BANDIT_TIMEOUT_S=1' fn run_bandit "${RT}/verifix-bandit" /dev/null "${D}/w")" == "bandit_timeout"
+echo '{"errors":[],"results":[],"metrics":{}}' > "${D}/raw"
+check "output over the size limit is invalid" test \
+  "$(LIMIT='BANDIT_MAX_OUTPUT_BYTES=20' fn check_output "${D}/raw" /x "${D}/covered.json" 0)" == "bandit_output_invalid"
+check "the limits are 600 seconds and 256 MiB" test "$(fn eval 'echo "${BANDIT_TIMEOUT_S} ${BANDIT_MAX_OUTPUT_BYTES}"')" == "600 268435456"
+
+echo "# AC-3: versions"
+for mode in old-bandit longer-version old-python next-python version-fails; do
+  fresh
+  run_stub "${mode}"
+  expect_code "run refuses ${mode}" bandit_version "${D}/log" "${RC}"
+  check "${mode}: no document" test ! -e "${D}/out.json"
+done
+for out in "cpython 3.11 linux x86_64" "cpython 3.13 linux x86_64" "pypy 3.12 linux x86_64" "cpython 3.12 linux aarch64" ""; do
+  printf '#!/bin/bash\necho "%s"\n' "${out}" > "${D}/py"
+  chmod 755 "${D}/py"
+  fn check_python "${D}/py" "${D}" > "${D}/log" 2>&1
+  expect_code "install refuses Python '${out}'" bandit_python_version "${D}/log" $?
+done
+fn check_python "${D}/none" "${D}" > "${D}/log" 2>&1
+expect_code "install refuses a missing Python" bandit_python_version "${D}/log" $?
+
+echo "# Refused input"
+# refuse <name> <code> <setup function>: setup runs with D and RT set.
+refuse() {
+  fresh
+  TARGET="${D}/src"
+  "$3"
+  run_stub clean "${TARGET}"
+  expect_code "$1" "$2" "${D}/log" "${RC}"
+  check "$1: engine not run, no name in the log" bash -c '[[ ! -e "$1" ]]' _ "${RT}/verifix-bandit/bin/argv"
+  check "$1: nothing written" test "$(jq -c . "${D}/out.json" 2> /dev/null)" == "${OUT:-}"
+  no_canary || flunk "$1: a name or path in the log"
+}
+while IFS=$'\t' read -r name list; do
+  s_list() { printf '%s' "${list}" > "${D}/covered.json"; }
+  refuse "covered list: ${name}" bandit_covered_list_invalid s_list
+done << 'LISTS'
+empty array	[]
+empty file	
+not an array	{"a.py":1}
+a string	"a.py"
+two documents	["a.py"]["pkg/b.py"]
+truncated	["a.py"
+not a string	["a.py",1]
+null	[null]
+empty path	[""]
+duplicate	["a.py","a.py"]
+absolute	["/etc/VFXCANARY.py"]
+parent	["../src/a.py"]
+inner parent	["pkg/../a.py"]
+dot	["./a.py"]
+double slash	["pkg//b.py"]
+trailing slash	["a.py/"]
+backslash	["pkg\\b.py"]
+drive letter	["C:a.py"]
+newline	["a.py\npkg/b.py"]
+NUL	["a.py\u0000.py"]
+escape character	["\u001b[2Ja.py"]
+C1 control character	["a\u0085.py"]
+bidirectional override	["a\u202e.py"]
+zero-width space	["a\u200b.py"]
+replacement character	["a\ufffd.py"]
+not Python	["a.py","README.md"]
+upper-case suffix	["a.PY"]
+LISTS
+s_long() { jq -n '["\("a" * 1022).py"]' > "${D}/covered.json"; }
+refuse "covered list: over 1024 bytes" bandit_covered_list_invalid s_long
+s_latin1() { printf '["\351.py"]' > "${D}/covered.json"; }
+refuse "covered list: not UTF-8" bandit_covered_list_invalid s_latin1
+s_nolist() { rm "${D}/covered.json"; }
+refuse "covered list: missing" bandit_covered_list_invalid s_nolist
+
+s_missing() { echo '["a.py","VFXCANARY_gone.py"]' > "${D}/covered.json"; }
+refuse "covered file: missing" bandit_covered_file_invalid s_missing
+s_link() { ln -s a.py "${D}/src/l.py"; echo '["l.py"]' > "${D}/covered.json"; }
+refuse "covered file: a symlink" bandit_covered_file_invalid s_link
+s_linkdir() { ln -s pkg "${D}/src/ld"; echo '["ld/b.py"]' > "${D}/covered.json"; }
+refuse "covered file: below a symlinked directory" bandit_covered_file_invalid s_linkdir
+s_linkout() { mkdir "${D}/o"; cp "${D}/src/a.py" "${D}/o"; ln -s ../o "${D}/src/o"; echo '["o/a.py"]' > "${D}/covered.json"; }
+refuse "covered file: below a link that leaves the target" bandit_covered_file_invalid s_linkout
+s_dir() { mkdir "${D}/src/d.py"; echo '["d.py"]' > "${D}/covered.json"; }
+refuse "covered file: a directory" bandit_covered_file_invalid s_dir
+s_fifo() { mkfifo "${D}/src/f.py"; echo '["f.py"]' > "${D}/covered.json"; }
+refuse "covered file: a FIFO" bandit_covered_file_invalid s_fifo
+
+s_notarget() { TARGET="${D}/none"; }
+refuse "target: missing" bandit_target_invalid s_notarget
+s_filetarget() { TARGET="${D}/src/a.py"; }
+refuse "target: a file" bandit_target_invalid s_filetarget
+s_overtemp() { TARGET="${D}"; echo '["src/a.py"]' > "${D}/covered.json"; }
+refuse "target: contains the runner's temp directory" bandit_target_invalid s_overtemp
+s_root() { TARGET=/; }
+refuse "target: the root directory" bandit_target_invalid s_root
+if [[ "$(id -u)" -ne 0 ]]; then
+  s_unreadable() { mkdir -m 000 "${D}/src/no"; }
+  refuse "target: a directory that cannot be listed" bandit_target_unreadable s_unreadable
+else
+  echo "# skipped as root: a directory that cannot be listed"
+fi
+s_out() { echo '{"old":1}' > "${D}/out.json"; }
+OUT='{"old":1}' refuse "output file exists" bandit_output_exists s_out
+s_outlink() { ln -s nowhere "${D}/out.json"; }
+refuse "output path is a dangling link" bandit_output_exists s_outlink
+
+echo "# Usage and the temp directory"
+for args in "" "scan" "install x" "run a b" "run a b c d"; do
+  fresh
+  # shellcheck disable=SC2086
+  RUNNER_TEMP="${RT}" bash "${script}" ${args} > "${D}/log" 2>&1
+  expect_code "usage: '${args}'" bandit_usage "${D}/log" $?
+done
+fresh
+env -u RUNNER_TEMP bash "${script}" install > "${D}/log" 2>&1
+expect_code "no RUNNER_TEMP" bandit_temp_invalid "${D}/log" $?
+RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${D}" bash "${script}" install > "${D}/log" 2>&1
+expect_code "RUNNER_TEMP inside the workspace" bandit_temp_invalid "${D}/log" $?
+RUNNER_TEMP="${RT}" bash "${script}" install > "${D}/log" 2>&1
+expect_code "install refuses to reuse an environment" bandit_venv_exists "${D}/log" $?
+check "and leaves it alone" test -x "${RT}/verifix-bandit/bin/python"
+finish
