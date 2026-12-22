@@ -15,8 +15,11 @@
 # Exit 0 means that Bandit reported no error and scanned every covered file and
 # every other .py and .pyw file, except those that are not covered and whose
 # path it excludes by default (see EXCLUDED). On any other exit there is no
-# usable result. A refused input writes no file; a target or engine problem
-# writes one with run_status "error".
+# usable result. No file is written if the arguments, the covered list or the
+# target are refused, if the target cannot be read, if the installed version is
+# wrong, or if the document itself cannot be made. A special file named like
+# Python, a problem with the engine's run or output, and a file it did not scan
+# write a document with run_status "error".
 #
 # <out.json> is a local, interim format, NOT the callback contract:
 #   {engine, engine_version, run_status: "ok" | "error",
@@ -38,7 +41,9 @@ BANDIT_MAX_OUTPUT_BYTES=268435456
 # The engine's address space. A runner has 16 GiB of memory.
 BANDIT_MAX_MEMORY_KIB=8388608
 # Bandit 1.9.4 skips, without an error, every path that has one of these
-# strings anywhere (its core/constants.py; "*.egg" cannot match a .py file).
+# strings anywhere (its core/constants.py). It also skips a path that holds the
+# literal text "*.egg". That is not ordinary, so it is not listed here, and a
+# Python file there is an error.
 EXCLUDED=(.svn CVS .bzr .hg .git __pycache__ .tox .eggs)
 SYSTEM_PYTHON=/usr/bin/python3
 
