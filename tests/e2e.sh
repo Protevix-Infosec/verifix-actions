@@ -20,6 +20,7 @@ export GITHUB_RUN_ATTEMPT=1
 extract_step "${wf}" scan fetch "${T}/fetch.sh" || exit 1
 extract_step "${wf}" scan scan "${T}/scan.sh" || exit 1
 extract_step "${wf}" report body "${T}/body.sh" || exit 1
+split_step "${T}/scan.sh" "${T}/scan-lib.sh" "${T}/scan-main.sh" || exit 1
 
 # scan_repo <dir> <label>: fetch, then scan, in a fresh RUNNER_TEMP.
 scan_repo() {
@@ -83,6 +84,69 @@ check "report body step accepts the real results" test $? -eq 0
 check "body is v2, kind scan, 7 findings" jq -e \
   '.version == 2 and .kind == "scan" and .scan_status == "ok" and (.findings | length) == 7' "${T}/b/verifix-callback-body.json"
 check "snippet canary absent from the body" bash -c '! grep -q VFXCANARY "$1"' _ "${T}/b/verifix-callback-body.json"
+
+echo "# Target selection: the size check's lists against the real engine"
+# Small files in every shape the engine may select by, plus two around the
+# size limit. If an engine or rules bump changes what is selected, one of
+# these fails: update the constants in scan.yml (docs/RELEASING.md).
+check "the bundle's rule languages are the ones the size check covers" test \
+  "$(find "${RT}/verifix-rules/rules" -name '*.yml' -exec yq -N '.rules[].languages[]' {} + | sort -u | paste -sd,)" \
+  == "java,javascript,python,typescript"
+zoo="${T}/zoo"
+mkdir -p "${zoo}/.hidden" "${zoo}/node_modules" "${zoo}/dir.py" "${zoo}/.git"
+# Every extension in Opengrep 1.33.1's lang.json, then other likely ones.
+for ext in C Dockerfile R bash c c++ cairo cc circom cjs cl clj cljc cljs cls cpp cr cs cxx d.ts dart dockerfile \
+  edn el ex exs go h hack hck hcl hh hpp htm html hxx inl ipp ipynb java jl js json jsonnet jsx kt ktm kts \
+  libsonnet lisp lua min.js mjs ml mli move pcc php phtml plist promql proto py pyi ql qll r rb rs scala scm sh \
+  sol ss swift tf tfvars tpl tpp trigger ts tsx vb vue xml yaml yml \
+  PY Py JS TS Java pyw pyx pyz mts cts d.mts es6 es jsm jse json5 js.map jsp astro svelte png txt; do
+  echo 'x = 1' > "${zoo}/f.${ext}"
+done
+for f in .py .hidden/a.py node_modules/n.js dir.py/in.js "a b.py" $'new\nline.py' -dash.py .git/h.py; do
+  echo 'x = 1' > "${zoo}/${f}"
+done
+ln -s f.py "${zoo}/link.py"
+ln -s f.txt "${zoo}/link-txt.py"
+ln -s .hidden "${zoo}/linkdir"
+for w in python python2 python3 python3.12 pypy node nodejs js ts-node tsx deno bun bash sh ruby php java; do
+  printf '#!/usr/bin/env %s\nx = 1\n' "${w}" > "${zoo}/sb-${w}"
+done
+printf '#!/usr/bin/python -u\nx = 1\n' > "${zoo}/sb-args"
+printf '#!/usr/bin/env python\nx = 1\n' > "${zoo}/sb-named.txt"
+printf 'see index.js\nx = 1\n' > "${zoo}/sb-no-hashbang"
+chmod 755 "${zoo}"/sb-*
+printf '#!/usr/bin/env python\nx = 1\n' > "${zoo}/noexec"
+head -c 1000000 /dev/zero | tr '\0' '#' > "${zoo}/limit-at.py"
+head -c 1000001 /dev/zero | tr '\0' '#' > "${zoo}/limit-over.py"
+zoo_status="$(RUNNER_TEMP="${RT}" bash -c 'source "$1"; run_opengrep "$2/verifix-engine/opengrep" "$2/verifix-rules/rules" "$3" "$4"' \
+  _ "${T}/scan-lib.sh" "${RT}" "${zoo}" "${T}/zoo-raw.json")"
+check "the engine runs on the selection tree" test "${zoo_status}" == "ok"
+# The check's own selection, with the limit at 0 so that size plays no part.
+RUNNER_TEMP="${RT}" bash -c 'source "$1"; OPENGREP_MAX_TARGET_BYTES=0; list_oversized_targets "$2" "$3"' \
+  _ "${T}/scan-lib.sh" "${zoo}" "${T}/zoo-list"
+check "the check lists the selection tree" test $? -eq 0
+jq -Rs 'split("\u0000") | map(select(. != "") | ltrimstr("./")) | sort' "${T}/zoo-list" > "${T}/zoo-ours.json"
+jq --arg root "${zoo}/" '[.paths.scanned[] | ltrimstr($root)] | sort' "${T}/zoo-raw.json" > "${T}/zoo-engine.json"
+check "the engine scans a target at the limit and drops one over it" jq -e \
+  'index("limit-at.py") != null and index("limit-over.py") == null and length > 20' "${T}/zoo-engine.json"
+check "every file the engine selects is on the check's list" jq -n -e \
+  --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-ours.json" '$e[0] - $o[0] == []'
+# Beyond the engine's own selection: the file it dropped for its size, and
+# scripts whose first line has a shebang word but does not end with it.
+check "the check's list adds only the known doubtful scripts" jq -n -e \
+  --slurpfile e "${T}/zoo-engine.json" --slurpfile o "${T}/zoo-ours.json" \
+  '$o[0] - $e[0] == ["limit-over.py", "sb-args", "sb-python3.12"]'
+
+echo "# A target just over the limit fails the scan; other large files do not"
+cp -a "${here}/fixtures/repo" "${T}/large"
+truncate -s 1000001 "${T}/large/package-lock.json" "${T}/large/logo.png"
+scan_repo "${T}/large" large-other
+check "oversized lockfile and image: still ok with 7 findings" jq -e \
+  '.scan_status == "ok" and (.findings | length) == 7' "${RESULTS}"
+head -c 1000001 /dev/zero | tr '\0' '#' > "${T}/large/big.py"
+scan_repo "${T}/large" large-target
+check "1000001-byte big.py: engine_error, incomplete, no findings" jq -e \
+  '.scan_status == "engine_error" and .engines[0].status == "incomplete" and .findings == []' "${RESULTS}"
 
 if [[ -n "${VERIFIX_DEMO_FLASK:-}" ]]; then
   echo "# Verifix fixtures/demo-flask"

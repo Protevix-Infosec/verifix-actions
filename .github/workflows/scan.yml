@@ -326,6 +326,62 @@ jobs:
           OPENGREP_TIMEOUT_S=900
           OPENGREP_MAX_OUTPUT_BYTES=268435456
           MAX_FINDINGS=50000
+          # Opengrep 1.33.1 silently skips a target file larger than its
+          # default --max-target-bytes (cli/src/semgrep/constants.py; a file
+          # of exactly this size is scanned). The two lists are how it selects
+          # files for the bundle's languages: python, javascript, typescript
+          # and java (filter_by_language in target_manager.py, with lang.json
+          # of semgrep-interfaces 5e705660). Suffixes are case-sensitive.
+          # Re-check all three on an engine or rules bump (docs/RELEASING.md).
+          # Reporting skipped files by name is verifix #221.
+          OPENGREP_MAX_TARGET_BYTES=1000000
+          OPENGREP_TARGET_SUFFIXES=(.py .pyi .js .jsx .cjs .mjs .ts .tsx .java)
+          # Covers python, python2, python3, node, nodejs, js and ts-node.
+          OPENGREP_SHEBANG_RE='python|node|js'
+
+          # list_oversized_targets <target> <out>: writes the NUL-terminated
+          # names of the files over the limit that Opengrep would select.
+          # Fails if any part of the tree or a file cannot be read. Like
+          # Opengrep, it ignores .git and does not follow symlinks. Opengrep
+          # also selects an executable file, whatever its name, when its first
+          # line (255 characters, so at most 1020 bytes) ends with a shebang
+          # word. Here the word may be anywhere in that line: when in doubt, a
+          # file counts as a target. LC_ALL=C makes names plain bytes.
+          list_oversized_targets() {
+            local target="$1" out="$2" LC_ALL=C
+            local work suffix name first
+            local -a by_suffix=()
+            for suffix in "${OPENGREP_TARGET_SUFFIXES[@]}"; do
+              by_suffix+=(-o -name "*${suffix}")
+            done
+            by_suffix=("${by_suffix[@]:1}")
+            work="$(mktemp "${RUNNER_TEMP}/verifix-sizes.XXXXXXXX")" || return 1
+            (cd "${target}" && LC_ALL=C find . -path ./.git -prune -o -type f \
+              -size "+${OPENGREP_MAX_TARGET_BYTES}c" \( "${by_suffix[@]}" \) -print0) \
+              > "${out}" 2> /dev/null || return 1
+            (cd "${target}" && LC_ALL=C find . -path ./.git -prune -o -type f \
+              -size "+${OPENGREP_MAX_TARGET_BYTES}c" ! \( "${by_suffix[@]}" \) -perm /111 -print0) \
+              > "${work}" 2> /dev/null || return 1
+            while IFS= read -r -d '' name; do
+              first="$(head -c 1020 -- "${target}/${name}" 2> /dev/null | tr '\000' ' ')" || return 1
+              first="${first%%$'\n'*}"
+              if [[ "${first}" =~ ${OPENGREP_SHEBANG_RE} ]]; then
+                printf '%s\0' "${name}" >> "${out}" || return 1
+              fi
+            done < "${work}"
+            rm -f "${work}"
+          }
+
+          # check_target_sizes <target>: prints ok, or incomplete when a file
+          # Opengrep would select is over its limit. Fails if it cannot tell.
+          # No file name is printed.
+          check_target_sizes() {
+            local list
+            list="$(mktemp "${RUNNER_TEMP}/verifix-oversized.XXXXXXXX")" || return 1
+            list_oversized_targets "$1" "${list}" || return 1
+            if [[ -s "${list}" ]]; then echo incomplete; else echo ok; fi
+            rm -f "${list}"
+          }
 
           # run_opengrep <bin> <rules_dir> <target> <out>: prints ok, error or
           # timeout. Runs in an empty working directory with an empty HOME and
@@ -465,8 +521,13 @@ jobs:
           target="$(realpath -e "${GITHUB_WORKSPACE}/src")"
           raw="$(mktemp "${RUNNER_TEMP}/verifix-opengrep.XXXXXXXX")"
           findings="$(mktemp "${RUNNER_TEMP}/verifix-findings.XXXXXXXX")"
-          status="$(run_opengrep "${RUNNER_TEMP}/verifix-engine/opengrep" \
-            "${RUNNER_TEMP}/verifix-rules/rules" "${target}" "${raw}")"
+          # Fail closed before the engine runs: a file it would silently skip
+          # for its size must not end up in an ok scan.
+          status="$(check_target_sizes "${target}")" || status="error"
+          if [[ "${status}" == "ok" ]]; then
+            status="$(run_opengrep "${RUNNER_TEMP}/verifix-engine/opengrep" \
+              "${RUNNER_TEMP}/verifix-rules/rules" "${target}" "${raw}")"
+          fi
           if [[ "${status}" == "ok" ]]; then
             status="$(check_output "${raw}")" || status="error"
           fi

@@ -23,6 +23,10 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
 4. Run `cosign verify-blob` in a Linux container with `--certificate-identity`, `--certificate-oidc-issuer` and `--certificate-github-workflow-sha` set to the commit the release tag points to.
 5. Record the commands and their output in the pull request.
 6. At run time the guarantee is the SHA-256 pin, not cosign.
+7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step:
+   - `OPENGREP_MAX_TARGET_BYTES`: the default `--max-target-bytes` in `cli/src/semgrep/constants.py`, and that a file of exactly that size is still scanned;
+   - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANG_RE`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
+8. Repeat the network/telemetry check with the exact scan arguments.
 
 For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a release branch, not a tag. It is bound to the tagged commit:
 
@@ -37,6 +41,7 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 2. Create a release named `rules-<version>` on its own commit. The tag must not match `v*`, so that release-check's tag trigger does not run.
 3. Upload that exact file as `verifix-rules-<version>.tar`.
 4. Never overwrite an asset. A fix is a new version, with a new release and a new pin.
+5. If the bundle adds a rule language, extend the file-selection constants in `scan.yml` (step 7 above) before pinning it. `e2e` fails until its language list is updated.
 
 ## Release checklist
 

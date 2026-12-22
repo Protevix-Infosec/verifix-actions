@@ -177,20 +177,22 @@ head -c 4096 /dev/urandom > "${T}/junk.tar"; run_extract "${T}/junk.tar"
 check "non-tar archive refused" test "${EX_RC}" -ne 0
 
 echo "# AC-8: engine failures give engine_error with no findings"
-# scan_with <stub> [timeout seconds]: runs the whole scan step (functions,
-# then main) with the stub as the engine and the published rules bundle.
+# scan_with <stub> [timeout seconds] [setup function] [dir put first on PATH]:
+# runs the whole scan step (functions, then main) with the stub as the engine
+# and the published rules bundle. The setup function gets the checkout dir.
 # Sets SC_RC, SC_LOG, SC_OUT (the results file).
 n_sc=0
 scan_with() {
   n_sc=$((n_sc + 1))
-  local d="${T}/s${n_sc}" to="${2:-900}"
+  local d="${T}/s${n_sc}" to="${2:-900}" setup="${3:-:}" shim="${4:-}"
   mkdir -p "${d}/rt/verifix-engine" "${d}/ws/src"
   cp "${fx}/stubs/$1" "${d}/rt/verifix-engine/opengrep"
   chmod 0555 "${d}/rt/verifix-engine/opengrep"
   cp -a "${base}" "${d}/rt/verifix-rules"
   printf 'print("hello")\n' > "${d}/ws/src/app.py"
+  "${setup}" "${d}/ws/src"
   : > "${d}/github_output"
-  RUNNER_TEMP="${d}/rt" GITHUB_WORKSPACE="${d}/ws" GITHUB_OUTPUT="${d}/github_output" \
+  PATH="${shim:+${shim}:}${PATH}" RUNNER_TEMP="${d}/rt" GITHUB_WORKSPACE="${d}/ws" GITHUB_OUTPUT="${d}/github_output" \
     VFX_PROBE_SECRET="probe" GITHUB_TOKEN="probe" \
     bash -c 'source "$1"; OPENGREP_TIMEOUT_S="$3"; source "$2"' _ "${T}/scan-lib.sh" "${T}/scan-main.sh" "${to}" \
     > "${d}.log" 2>&1
@@ -234,6 +236,111 @@ scan_with hang.sh 2; expect_status "hang past the timeout is engine_error/timeou
 scan_with env-probe.sh; check "engine runs with a clean environment, empty HOME, outside src" \
   jq -e '.scan_status == "ok"' "${SC_OUT}"
 
+echo "# Target files over Opengrep's size limit fail closed (owner decision 1)"
+limit=1000000
+over=$((limit + 1))
+# size_case <name> <wanted output> <setup function>: check_target_sizes on a
+# fresh tree. Wanted "fail" means a non-zero exit and nothing printed.
+n_sz=0
+size_case() {
+  n_sz=$((n_sz + 1))
+  local d="${T}/z${n_sz}" got
+  mkdir -p "${d}/rt" "${d}/src"
+  "$3" "${d}/src"
+  got="$(RUNNER_TEMP="${d}/rt" bash -c 'source "$1"; check_target_sizes "$2"' _ "${T}/scan-lib.sh" "${d}/src" 2> /dev/null)" \
+    || got="fail${got}"
+  if [[ "${got}" == "$2" ]]; then pass "$1"; else flunk "$1: got ${got}, want $2"; fi
+}
+# script_file <file> <first line> [mode]: an oversized file with that first line.
+script_file() {
+  printf '%b\n' "$2" > "$1"
+  truncate -s "${over}" "$1"
+  chmod "${3:-755}" "$1"
+}
+z_at_limit() { truncate -s "${limit}" "$1/app.py"; }
+z_over() { truncate -s "${over}" "$1/VFXPATH_CANARY.py"; }
+z_non_target() {
+  local n
+  for n in package-lock.json logo.png dist.js.map notes.txt APP.PY Main.Java page.vue js python; do
+    truncate -s "${over}" "$1/${n}"
+  done
+}
+size_case "a target of exactly 1000000 bytes is allowed" ok z_at_limit
+size_case "a target of 1000001 bytes is incomplete" incomplete z_over
+size_case "oversized files Opengrep never selects are allowed" ok z_non_target
+for sfx in .py .pyi .js .jsx .cjs .mjs .ts .tsx .java .min.js .d.ts; do
+  z_sfx() { truncate -s "${over}" "$1/f${sfx}"; }
+  size_case "oversized *${sfx} is incomplete" incomplete z_sfx
+done
+for word in python python2 python3 node nodejs js ts-node; do
+  z_word() { script_file "$1/tool" "#!/usr/bin/env ${word}"; }
+  size_case "oversized extensionless ${word} script is incomplete" incomplete z_word
+done
+z_sb_ext() { script_file "$1/tool.sh" '#!/usr/bin/python3'; }
+size_case "oversized python script named .sh is incomplete" incomplete z_sb_ext
+z_sb_crlf() { script_file "$1/tool" '#!/usr/bin/env node\r'; }
+size_case "oversized script with a CRLF shebang is incomplete" incomplete z_sb_crlf
+z_sb_args() { script_file "$1/tool" '#!/usr/bin/env -S node --no-warnings'; }
+size_case "oversized script with shebang arguments counts as a target" incomplete z_sb_args
+z_sb_cut() { script_file "$1/tool" "$(printf '\\0303\\0251%.0s' $(seq 1 249))pythonX"; }
+size_case "a shebang word ending at character 255 of a long line counts" incomplete z_sb_cut
+z_sb_other() { script_file "$1/tool" '#!/bin/bash\necho python node'; }
+size_case "oversized bash script is allowed" ok z_sb_other
+z_sb_noexec() { script_file "$1/tool" '#!/usr/bin/env python3' 644; }
+size_case "oversized non-executable file with a shebang is allowed" ok z_sb_noexec
+z_sb_small() { printf '#!/usr/bin/env python3\n' > "$1/tool"; chmod 755 "$1/tool"; }
+size_case "a small script is allowed" ok z_sb_small
+z_nl() { truncate -s "${over}" "$1/a"$'\n'"b.py"; }
+size_case "newline in an oversized target's name" incomplete z_nl
+z_nl_sb() { script_file "$1/a"$'\n'"b" '#!/usr/bin/env python3'; }
+size_case "newline in an oversized script's name" incomplete z_nl_sb
+z_dash() { script_file "$1/-n" '#!/usr/bin/env python3'; }
+size_case "leading dash in an oversized script's name" incomplete z_dash
+z_space() { mkdir -p "$1/ a  b/.hidden"; script_file "$1/ a  b/.hidden/ tool " '#!/usr/bin/env node'; }
+size_case "spaces and a hidden directory in the path" incomplete z_space
+z_bytes() { truncate -s "${over}" "$1/bad"$'\xff'".py"; }
+size_case "a name that is not valid UTF-8" incomplete z_bytes
+z_links() {
+  truncate -s "${over}" "$1/data.bin" "$1/../outside.py"
+  mkdir "$1/../outdir"; truncate -s "${over}" "$1/../outdir/x.py"
+  ln -s data.bin "$1/link.py"; ln -s ../outside.py "$1/out.py"; ln -s ../outdir "$1/dir"
+  ln -s . "$1/loop"; ln -s nowhere "$1/dangling.py"
+}
+size_case "symlinks are not followed, as in Opengrep" ok z_links
+z_git() { mkdir "$1/.git"; truncate -s "${over}" "$1/.git/x.py"; }
+size_case ".git is not a target, as in Opengrep" ok z_git
+z_gone() { rmdir "$1"; }
+size_case "a missing target directory fails the check" fail z_gone
+# A directory the runner user cannot read. Root can read everything, so under
+# root the check runs as another user, in a tree that user can reach.
+UD="$(mktemp -d)"
+mkdir -p "${UD}/rt" "${UD}/src/closed"
+cp "${T}/scan-lib.sh" "${UD}/lib.sh"
+truncate -s "${over}" "${UD}/src/closed/x.py"
+chmod 755 "${UD}"; chmod 777 "${UD}/rt"; chmod 000 "${UD}/src/closed"
+as_user=()
+if [[ "$(id -u)" == "0" ]]; then as_user=(setpriv --reuid=65534 --regid=65534 --clear-groups); fi
+got="$(cd / && RUNNER_TEMP="${UD}/rt" "${as_user[@]}" bash -c 'source "$1"; check_target_sizes "$2" || echo fail' _ "${UD}/lib.sh" "${UD}/src" 2> /dev/null)"
+check "an unreadable directory fails the check" test "${got}" == "fail"
+chmod 755 "${UD}/src/closed"; rm -rf "${UD}"
+
+# The whole step. The ok-findings stub would give ok with two findings, so
+# anything else shows the check stopped the scan.
+z_none() { :; }
+scan_with ok-findings.sh 900 z_over; expect_status "step: an oversized target is engine_error/incomplete" incomplete
+check "step: the oversized file's name is not in the log or results" \
+  bash -c '! grep -q VFXPATH_CANARY "$1" "$2"' _ "${SC_LOG}" "${SC_OUT}"
+scan_with ok-findings.sh 900 z_at_limit
+check "step: a target at the limit is scanned" jq -e '.scan_status == "ok" and (.findings | length) == 2' "${SC_OUT}"
+scan_with ok-findings.sh 900 z_non_target
+check "step: oversized non-target files do not stop the scan" jq -e '.scan_status == "ok" and (.findings | length) == 2' "${SC_OUT}"
+mkdir -p "${T}/shim-find" "${T}/shim-head"
+printf '#!/bin/bash\nexit 1\n' | tee "${T}/shim-find/find" > "${T}/shim-head/head"
+chmod 755 "${T}/shim-find/find" "${T}/shim-head/head"
+scan_with ok-findings.sh 900 z_none "${T}/shim-find"; expect_status "step: a failing file listing is engine_error/error" error
+z_script() { script_file "$1/tool" '#!/bin/bash'; }
+scan_with ok-findings.sh 900 z_script "${T}/shim-head"; expect_status "step: a failing file read is engine_error/error" error
+
 echo "# AC-7: the results file has only the ADR-0032 closed fields"
 scan_with ok-findings.sh
 check "ok-findings: scan_status ok, exit 1 accepted" jq -e '.scan_status == "ok" and .engines[0].status == "ok"' "${SC_OUT}"
@@ -251,6 +358,36 @@ check "no snippet, message or stderr text in the results file" \
 check "no snippet, message or stderr text in the log" \
   bash -c '! grep -qE "VFXSNIPPET_CANARY|VFXMESSAGE_CANARY|VFXSTDERR_CANARY" "$1"' _ "${SC_LOG}"
 check "artifact_name output is set" grep -qx 'artifact_name=verifix-results-1.json' "${SC_GHO}"
+
+echo "# Only items identical in every field are merged (owner decision 4)"
+# Each variant differs from the base in one item field. engine is the sixth
+# field and is the constant "opengrep". The matched text decides
+# match_sha256; no text gives null.
+jq -n '
+  {check_id: "r.verifix-python-sql-format", path: "/r/a.py", start: {line: 5}, end: {line: 7}, extra: {lines: "x = 1"}} as $b
+  | {version: "1.33.1", errors: [], results: [
+      $b, $b,
+      ($b | .check_id = "r.verifix-python-subprocess-shell"),
+      ($b | .path = "/r/A.py"),
+      ($b | .start.line = 6),
+      ($b | .end.line = 8),
+      ($b | .extra.lines = "x = 2"),
+      ($b | del(.extra.lines)), ($b | .extra.lines = ""),
+      $b]}' > "${T}/near.json"
+mkdir -p "${T}/near-rt"
+RUNNER_TEMP="${T}/near-rt" bash -c 'source "$1"; project_findings "$2" /r "$3" "$4"' _ "${T}/scan-lib.sh" \
+  "${T}/near.json" "${base}/meta/rule-index.json" "${T}/near-out.json" > /dev/null 2>&1
+h1="$(printf 'x = 1' | sha256sum | cut -d ' ' -f 1)"
+h2="$(printf 'x = 2' | sha256sum | cut -d ' ' -f 1)"
+check "near-duplicates are all kept, exact duplicates merged to one" jq -e --arg h1 "${h1}" --arg h2 "${h2}" '
+  {engine: "opengrep", rule_id: "verifix-python-sql-format", path: "a.py", start_line: 5, end_line: 7, match_sha256: $h1} as $b
+  | length == 7 and (sort == ([$b,
+      ($b | .rule_id = "verifix-python-subprocess-shell"),
+      ($b | .path = "A.py"),
+      ($b | .start_line = 6),
+      ($b | .end_line = 8),
+      ($b | .match_sha256 = $h2),
+      ($b | .match_sha256 = null)] | sort))' "${T}/near-out.json"
 
 echo "# Parity with Verifix readOpengrepResult (rule_id, path, lines, match_sha256)"
 jq '{rules: [.[] | {id: .}]}' "${fx}/parity/rule-ids.json" > "${T}/parity-index.json"
@@ -302,6 +439,9 @@ check "body v2 has exactly the ADR-0032 section 1 fields" jq -e '
 check "the nonce is printed only in its add-mask command" \
   test "$(grep -F "${nonce}" "${BD_LOG}")" == "::add-mask::${nonce}"
 check "body carries the same findings" test "$(jq -c .findings "${BD_OUT}")" == "$(jq -c .findings "${good}")"
+jq -c --slurpfile near "${T}/near-out.json" '.findings = $near[0]' "${good}" > "${T}/near-results.json"
+body_with "${T}/near-results.json"
+check "near-duplicates all reach the body" jq -e '.findings | length == 7' "${BD_OUT}"
 scan_with crash.sh; body_with "${SC_OUT}"
 check "engine_error results give an engine_error body" jq -e '.scan_status == "engine_error" and .findings == [] and .engines[0].status == "error"' "${BD_OUT}"
 bad() {
