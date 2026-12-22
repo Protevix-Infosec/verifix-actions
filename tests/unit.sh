@@ -505,6 +505,11 @@ for bad in '\300\257' '\370\210\200\200\200' '\374\204\200\200\200\200' '\376\20
   utf8_case "out-of-range bytes ${bad//\\/ } are not UTF-8" incomplete a.py "# ${bad}\n"
 done
 
+# Without #!, so only the retry on the cut block can list it: a valid character
+# straddles byte 8192.
+z_straddle() { { printf 'env python\n\0'; head -c 8179 /dev/zero | tr '\0' '#'; printf '\303\251\n'; } > "$1/tool"; chmod 755 "$1/tool"; }
+content_case "a script with a character across byte 8192 is still a target" incomplete z_straddle
+
 echo "# Files selected as more than one language"
 # polyglot <file> <shebang word> <body>: an executable file with that shebang.
 polyglot() { printf '#!/usr/bin/env %s\n'"$3" "$2" > "$1"; chmod 755 "$1"; }
