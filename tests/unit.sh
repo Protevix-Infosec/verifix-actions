@@ -527,6 +527,16 @@ mode=644
 nonutf8 "not executable is not a target" ok '#!/usr/bin/env python\n# \351\n'
 unset mode
 
+# A character across byte 8192 also lists a #! script as "any". That is not a
+# language: a link to a script the engine does not select stays a hit.
+for sfx in py js ts java; do
+  z_any() {
+    { printf '#!/usr/bin/python3 -u\n'; head -c $((8192 - 22 - 1)) /dev/zero | tr '\0' '#'; printf '\303\251\n'; } > "$1/tool"
+    chmod 755 "$1/tool"; ln -s tool "$1/l.${sfx}"
+  }
+  content_case "a .${sfx} link to a script listed only as any" incomplete z_any
+done
+
 # Without #!, so only the retry on the cut block can list it: a valid character
 # straddles byte 8192.
 z_straddle() { { printf 'env python\n\0'; head -c 8179 /dev/zero | tr '\0' '#'; printf '\303\251\n'; } > "$1/tool"; chmod 755 "$1/tool"; }
