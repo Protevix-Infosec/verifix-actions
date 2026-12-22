@@ -13,6 +13,12 @@
 #   overwrite, no expression inside a run script, no secrets, no anchors or
 #   aliases (ADR-0026 sections 1 to 3);
 # - the caller template differs in shape from the expected one;
+# - the scan job's supply chain drifts: the Opengrep and rules URLs are not
+#   the two github.com literals, a pin is not literal, the Opengrep pin is not
+#   the engines.json value, or a chmod or tar comes before the hash check;
+# - the scan job's first step is not the platform gate, its timeouts or
+#   concurrency change, or the report job checks out code;
+# - fixtures.yml (the test workflow) has an unexpected shape;
 # - actionlint (pinned by version and SHA-256) reports a problem.
 # It also checks ADR-0026 G4: a job without id-token: write has no OIDC
 # request variables.
@@ -64,6 +70,7 @@ jobs:
           scan=.github/workflows/scan.yml
           check=.github/workflows/release-check.yml
           caller=templates/caller-verifix.yml
+          fixtures=.github/workflows/fixtures.yml
           work="${RUNNER_TEMP}/release-check"
           mkdir -p "${work}"
 
@@ -97,7 +104,7 @@ jobs:
           echo "release-check: anchor self-test passed"
 
           # 1b. Parse each file. No anchors or aliases; no flow style under jobs.
-          for f in "${scan}" "${check}" "${caller}"; do
+          for f in "${scan}" "${check}" "${caller}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
             yq -o=json '.' "${f}" > "${json}" 2> /dev/null || fail "${f}: not valid YAML"
             n="$(yq "${anchor_query}" "${f}" 2> /dev/null)" \
@@ -110,6 +117,7 @@ jobs:
           scan_json="${work}/scan.yml.json"
           check_json="${work}/release-check.yml.json"
           caller_json="${work}/caller-verifix.yml.json"
+          fixtures_json="${work}/fixtures.yml.json"
 
           # Shared jq definitions. Messages are fixed strings.
           defs='
@@ -155,6 +163,7 @@ jobs:
           }
 
           # 2. scan.yml structure.
+          # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems scan.yml "${scan_json}" '
             (if keys != ["defaults", "jobs", "name", "on", "permissions"] then "scan.yml: unexpected top-level keys" else empty end),
             (if .permissions != {} then "scan.yml: top-level permissions must be {}" else empty end),
@@ -169,14 +178,26 @@ jobs:
                   ["concurrency", "env", "name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"];
                   {"id-token": "write"})),
                (if .jobs.report.needs != "scan" then "scan.yml report: needs must be scan" else empty end),
+               (if (.jobs.scan.steps[0].id? // "") != "platform" then "scan.yml scan: the first step must be the platform gate (id platform)" else empty end),
+               (if .jobs.scan["timeout-minutes"] != ("$" + "{{ startsWith(inputs.language_profile, \u0027java-\u0027) && 37 || 22 }}")
+                  then "scan.yml scan: timeout-minutes must stay 37 for Java and 22 otherwise" else empty end),
+               (if .jobs.report["timeout-minutes"] != 8 then "scan.yml report: timeout-minutes must stay 8" else empty end),
+               (if .jobs.scan.concurrency != {"group": ("verifix-scan-$" + "{{ inputs.scan_job_id }}"), "cancel-in-progress": false}
+                  then "scan.yml scan: concurrency must stay one group per scan job, never cancelled" else empty end),
+               (if .jobs.report.concurrency != {"group": ("verifix-report-$" + "{{ inputs.scan_job_id }}"), "cancel-in-progress": false}
+                  then "scan.yml report: concurrency must stay one group per scan job, never cancelled" else empty end),
+               (if [.jobs.report.steps[]? | .uses? // "" | select(startswith("actions/checkout@"))] | length > 0
+                  then "scan.yml report: the report job must never check out code" else empty end),
                (if (.jobs.report.env | type) != "object" or (.jobs.report.env | keys) != ["VERIFIX_CALLBACK_URL", "VERIFIX_OIDC_AUDIENCE"]
                   then "scan.yml report: job env must hold exactly the two callback constants" else empty end),
                (if [.jobs[].steps[]? | .env? // {} | keys[] | select(startswith("VERIFIX_CALLBACK") or startswith("VERIFIX_OIDC"))] | length > 0
                   then "scan.yml: callback constants may be set only in the report job env" else empty end)
              end),
             no_secrets("scan.yml"),
-            (if [.. | strings | select(test("https?://"))] != [.jobs.report.env.VERIFIX_CALLBACK_URL]
-               then "scan.yml: a URL appears outside VERIFIX_CALLBACK_URL" else empty end),
+            (.jobs.report.env.VERIFIX_CALLBACK_URL) as $cb
+            | ([.jobs.scan.steps[]? | select(.id? == "fetch") | .run]) as $fetch
+            | (if [.. | strings | select(test("https?://")) | select(. != $cb and (. as $s | $fetch | index([$s]) == null))] | length > 0
+               then "scan.yml: a URL appears outside VERIFIX_CALLBACK_URL and the fetch step" else empty end),
             (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
                then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end)
           '
@@ -214,10 +235,24 @@ jobs:
             no_secrets("caller")
           '
 
+          # 4b. fixtures.yml: the test workflow. Read-only jobs only.
+          # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
+          report_problems fixtures.yml "${fixtures_json}" '
+            (if keys != ["jobs", "name", "on", "permissions"] then "fixtures.yml: unexpected top-level keys" else empty end),
+            (if .permissions != {} then "fixtures.yml: top-level permissions must be {}" else empty end),
+            (if (.on | type) != "object" or (.on | keys) != ["pull_request", "push"] then "fixtures.yml: triggers must be pull_request and push" else empty end),
+            (if (.jobs | type) != "object" or (.jobs | length) == 0 then "fixtures.yml: jobs must be a non-empty mapping"
+             else (.jobs | to_entries[] | .key as $k | .value | job_problems("fixtures.yml \($k)";
+                    ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})) end),
+            no_secrets("fixtures.yml"),
+            (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
+               then "fixtures.yml: self-hosted and pull_request_target are not allowed" else empty end)
+          '
+
           # 5. Version comments on uses lines. yq reads the comment; jq
           #    cannot see comments, so this is the one check made on yq output.
           comment_re='^(# ?)?v[0-9]+\.[0-9]+\.[0-9]+$'
-          for f in "${scan}" "${check}"; do
+          for f in "${scan}" "${check}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
             want="$(jq '[.jobs[].steps[] | select(has("uses"))] | length' "${json}" 2> /dev/null)" \
               || fail "${f}: unexpected shape"
@@ -265,6 +300,52 @@ jobs:
           esac
           echo "release-check: callback host ${host} pairs with audience ${aud_env}"
 
+          # 7. Supply chain of the scan job (ADR-0030 section 7, RC1 AC-12).
+          #    The engine and the rules come only from two literal github.com
+          #    URLs in the fetch step, each with a literal SHA-256 pin. The
+          #    Opengrep pin must equal Verifix packages/scanners/engines.json
+          #    (linux-x64); moving it is a reviewed change to both repos
+          #    (docs/RELEASING.md). The hash check comes before any chmod or
+          #    tar, and no other scan step downloads, extracts or chmods.
+          opengrep_sha256="46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808"
+          og_url_re='^https://github\.com/opengrep/opengrep/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/opengrep_manylinux_x86$'
+          rules_url_re='^https://github\.com/Protevix-Infosec/verifix-actions/releases/download/rules-[0-9]+\.[0-9]+\.[0-9]+/verifix-rules-[0-9]+\.[0-9]+\.[0-9]+\.tar$'
+          fetch_run="${work}/fetch.run"
+          jq -r '[.jobs.scan.steps[] | select(.id? == "fetch")] | if length == 1 then .[0].run else error("x") end' \
+            "${scan_json}" > "${fetch_run}" 2> /dev/null || fail "scan.yml: the scan job needs exactly one step with id fetch"
+          # A token with a backslash is the URL check's own regex, not a URL.
+          mapfile -t urls < <(grep -oE 'https?://[^"[:space:]]+' "${fetch_run}" | grep -vF -e "\\")
+          [[ "${#urls[@]}" -eq 2 && "${urls[0]}" =~ $og_url_re && "${urls[1]}" =~ $rules_url_re ]] \
+            || fail "scan.yml fetch: exactly two URLs, the Opengrep binary then the rules asset, as github.com literals"
+          mapfile -t calls < <(grep -E '^[[:space:]]*fetch_verified[[:space:]]' "${fetch_run}")
+          [[ "${#calls[@]}" -eq 2 ]] || fail "scan.yml fetch: exactly two fetch_verified calls"
+          flat="$(tr '\n' ' ' < "${fetch_run}")"
+          call_re='fetch_verified (opengrep|rules)[\ ]+"(https://[^"]+)"[\ ]+"([0-9a-f]{64})"[\ ]+"\$\{RUNNER_TEMP\}/'
+          rest="${flat}"
+          seen=""
+          while [[ "${rest}" =~ $call_re ]]; do
+            case "${BASH_REMATCH[1]}" in
+              opengrep)
+                [[ "${BASH_REMATCH[2]}" == "${urls[0]}" ]] || fail "scan.yml fetch: the opengrep call must use the Opengrep URL"
+                [[ "${BASH_REMATCH[3]}" == "${opengrep_sha256}" ]] \
+                  || fail "scan.yml fetch: the Opengrep pin must equal the engines.json linux-x64 SHA-256" ;;
+              rules)
+                [[ "${BASH_REMATCH[2]}" == "${urls[1]}" ]] || fail "scan.yml fetch: the rules call must use the rules URL" ;;
+            esac
+            seen+="${BASH_REMATCH[1]} "
+            rest="${rest#*"${BASH_REMATCH[0]}"}"
+          done
+          [[ "${seen}" == "opengrep rules " ]] || fail "scan.yml fetch: each fetch_verified call needs a literal URL and a literal SHA-256"
+          line_of() { grep -n -m 1 -E "$1" "${fetch_run}" | cut -d ':' -f 1; }
+          hash_line="$(line_of 'sha256sum')"
+          chmod_line="$(line_of '(^|[^[:alnum:]_])chmod ')"
+          tar_line="$(line_of '(^|[^[:alnum:]_-])tar ')"
+          [[ -n "${hash_line}" && -n "${chmod_line}" && -n "${tar_line}" ]] || fail "scan.yml fetch: sha256sum, chmod and tar are expected"
+          (( hash_line < chmod_line && hash_line < tar_line )) || fail "scan.yml fetch: the hash check must come before any chmod or tar"
+          n="$(jq '[.jobs.scan.steps[] | select(.id? != "fetch") | .run // "" | select(test("(^|[^[:alnum:]_-])(chmod|tar|curl|wget) "))] | length' "${scan_json}")"
+          [[ "${n}" == "0" ]] || fail "scan.yml: only the fetch step may download, extract or chmod"
+          echo "release-check: scan supply chain pinned (opengrep ${opengrep_sha256})"
+
           echo "release-check: policy checks passed"
 
       - name: Install actionlint (pinned)
@@ -285,7 +366,8 @@ jobs:
       - name: actionlint
         run: |
           set -euo pipefail
-          "${RUNNER_TEMP}/actionlint/actionlint" -color .github/workflows/scan.yml .github/workflows/release-check.yml
+          "${RUNNER_TEMP}/actionlint/actionlint" -color .github/workflows/scan.yml .github/workflows/release-check.yml \
+            .github/workflows/fixtures.yml
           # The caller template carries a placeholder: lint a copy with a dummy SHA.
           lint_dir="${RUNNER_TEMP}/lint/.github/workflows"
           mkdir -p "${lint_dir}"

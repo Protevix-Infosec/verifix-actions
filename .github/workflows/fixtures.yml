@@ -1,0 +1,74 @@
+# fixtures: tests for the scan.yml step scripts and for release-check.
+#
+# The tests run the exact `run:` text of scan.yml (tests/lib.sh extracts it
+# with the runner image's yq), so a change to a script is tested as shipped.
+#   unit                    platform gate, pinned fetch refusals, malicious
+#                           rules bundles, engine stubs, closed results
+#                           fields, parity with the Verifix reference, and the
+#                           report job's v2 body checks.
+#   e2e                     real download of the pinned Opengrep binary and
+#                           rules asset, and a real scan of tests/fixtures/repo.
+#   release-check-selftest  each release-check supply-chain rule fails on a
+#                           mutated copy of scan.yml.
+# No job has secrets or write permissions, and none runs customer code.
+
+name: fixtures
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  unit:
+    name: unit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint test scripts
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          shellcheck -x -S warning tests/lib.sh tests/unit.sh tests/e2e.sh tests/release-check-selftest.sh tests/fixtures/stubs/*.sh
+
+      - name: Unit tests
+        run: bash tests/unit.sh
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Real Opengrep scan of the fixture repository
+        run: bash tests/e2e.sh
+
+  release-check-selftest:
+    name: release-check-selftest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: release-check rules fail on mutated copies
+        run: bash tests/release-check-selftest.sh
