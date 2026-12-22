@@ -2,23 +2,29 @@
 
 The public reusable GitHub Actions workflow that Verifix runs in a customer's own GitHub Actions. Verifix never runs customer code on its own infrastructure. It sends a `repository_dispatch` event to the customer's repository. A small caller file there calls the workflow in this repository, pinned by full commit SHA, and the workflow reports back to Verifix with one authenticated HTTPS callback.
 
-## What v0 does
+## What the workflow does
 
-v0 is the M1 demo release. `.github/workflows/scan.yml` has two jobs.
+This is release candidate RC1. v0 (the M1 demo release) ran a stub scan; RC1 runs a real Opengrep scan. `.github/workflows/scan.yml` has two jobs.
 
 **scan** (`contents: read` only, no OIDC access):
 
-1. Validates every input against a strict pattern. `language_profile` is `<ecosystem>-<runtime>` from the supported matrix: `python-3.11`, `python-3.12`, `javascript-20`, `javascript-22`, `java-17` or `java-21`. A `java-*` profile gets the longer Java time limit.
-2. Checks out the dispatched commit with `persist-credentials: false`, and confirms that `git rev-parse HEAD` equals it.
-3. Enforces the caps of at most 10,000 files and 200 MB. Over a cap, the job fails and no scan runs.
-4. Runs a **stub scan** that reports an empty findings list. No scanner runs in v0.
-5. Uploads one results file as an artifact, and outputs its name, id and SHA-256 digest.
+1. Checks that the runner is Linux X64. Any other platform fails with `unsupported_runner_arch` before anything is downloaded.
+2. Validates every input against a strict pattern. `language_profile` is `<ecosystem>-<runtime>` from the supported matrix: `python-3.11`, `python-3.12`, `javascript-20`, `javascript-22`, `java-17` or `java-21`. A `java-*` profile gets the longer Java time limit.
+3. Checks out the dispatched commit with `persist-credentials: false`, and confirms that `git rev-parse HEAD` equals it.
+4. Enforces the caps of at most 10,000 files and 200 MB. Over a cap, the job fails and no scan runs.
+5. Downloads the Opengrep 1.33.1 binary from the Opengrep GitHub release and the Verifix rules bundle from this repository's `rules-<version>` release. Each file must match a SHA-256 pin baked into `scan.yml` before it is made executable, listed or extracted. A mismatch fails the job. The bundle is a plain tar. It is accepted only if:
+   - every entry is a regular file with an allowed name, with at most 500 entries and 4 MiB in total;
+   - every file matches the bundle's own `MANIFEST.sha256`, and no file is missing from the manifest or extra;
+   - its rule-set versions are the ones baked into `scan.yml`.
+6. Checks the files Opengrep would scan: Python, JavaScript, TypeScript and Java files, and some executable scripts. Executable scripts without a file extension are scanned only when Opengrep recognizes their first line, and some are not; see verifix #221. Opengrep does not run, and the result is `engine_error`, if one of them is over 1,000,000 bytes, contains a NUL byte or has a path that is not valid UTF-8. The same applies to Python, JavaScript and TypeScript files whose contents are not valid UTF-8, including Python files that declare another encoding; to files with a line break that Opengrep does not recognize (a carriage return without a line feed in any of the four languages, or a raw U+2028 or U+2029 character in JavaScript or TypeScript); and to a symlink named like a source file that does not lead to a scanned file of the same language or a directory in the checkout. Other files, such as images, lockfiles and compiled binaries, do not normally matter. Some files the engine cannot fully parse may not be reported; see verifix #221. Then runs Opengrep with the Verifix `engines.json` arguments: nosem comments, `.semgrepignore` and git ignores are switched off. It runs only the bundled rules, in an empty working directory with an empty `HOME`. No rule or configuration is read from the repository, and the engine's own output is never printed.
+7. Writes a closed results file (ADR-0032): for each finding, only the rule id, the repository-relative path, the start and end lines, and a SHA-256 of the matched text. No source text, snippet or engine message leaves the runner. An engine crash, a timeout, malformed output, an unknown rule id, a file the engine reports as skipped or only partly parsed, or a path Verifix cannot express gives `scan_status: engine_error` with no findings, never `ok`. An `ok` result with no findings means that no bundled rule matched in the files Opengrep scanned, not that the code is free of vulnerabilities; the engine does not report every limit it hits (verifix #221).
+8. Uploads the results file as an artifact, and outputs its name, id and SHA-256 digest.
 
 **report** (`id-token: write` only, never checks out code):
 
 1. Downloads the artifact by id and checks its SHA-256 against the scan job's output.
-2. Checks the results against the v1 schema.
-3. Builds the v1 callback body. The nonce is read from the dispatch event and is never printed.
+2. Checks the results against the closed v2 schema: exact fields, one `opengrep` engine entry at the pinned version, valid paths and lines, no duplicate items, and no findings unless the scan is `ok`.
+3. Builds the v2 callback body (`version: 2`, `kind: "scan"`, with `scan_status`, `engines` and `findings`). The nonce is read from the dispatch event and is never printed.
 4. Requests a GitHub OIDC token with audience `verifix:local:actions-callback:v1`.
 5. POSTs the body to `https://verifix-cb.protevixinfosec.com/v1/actions/callback`. It retries at most 3 times, only on 5xx or network errors, honouring `Retry-After` and requesting a new token for each attempt.
 
@@ -33,13 +39,16 @@ The callback URL and the audience are constants baked into each release. They ar
 
 ## Releasing
 
-1. Merge to `main` through a reviewed pull request with `release-check` green.
-2. Tag the merge commit, for example `git tag -s v0.1.0-demo <commit>`, and push the tag.
-3. Record the full commit SHA: `git rev-parse 'v0.1.0-demo^{commit}'`. Customers and Verifix pin this SHA, never the tag.
-4. Add the SHA to the Verifix reusable-workflow allow-list **for the local `real-github` profile only**. A release that bakes the demo hostname must never be in the production allow-list.
-5. Pin the SHA in the demo repositories' caller files.
+The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes the **manual cross-repo pin check**: the Opengrep and rules SHA-256 pins and the rule-set versions in `scan.yml` must equal Verifix `packages/scanners/engines.json` and `rules-bundle.json`. Verifix issue #203 tracks automating that check. In short:
 
-To withdraw a release, remove its SHA from the allow-list. Verifix then refuses its callbacks at once.
+1. Merge to `main` through a reviewed pull request, with `release-check` and `fixtures` green.
+2. Do the cross-repo pin check on the merged commit and record its full SHA. Customers and Verifix pin this SHA, never the tag.
+3. Add the SHA to the Verifix allow-list (`policies/verifix-actions-allowlist.yaml`, owner-approved) **for the local environment only**, naming the planned tag.
+4. Pin the SHA in the caller file of the demo repository `verifix-demo-flask`.
+5. Pass the tag gate: one real run on that repository whose callback the Verifix API accepts. If it fails, remove the allow-list entry and do not tag.
+6. Tag exactly the allow-listed commit, and record the run in the release notes.
+
+To withdraw a release, remove its allow-list entry and restart Verifix. Verifix then refuses its callbacks.
 
 `release-check.yml` runs on every push and pull request. It parses the workflows with the runner image's `yq` (v4) and fails when:
 
@@ -50,7 +59,18 @@ To withdraw a release, remove its SHA from the allow-list. Verifix then refuses 
 - `overwrite: true` is used;
 - an expression appears inside a `run:` script;
 - the caller template drifts;
+- the scan supply chain drifts:
+  - the Opengrep and rules URLs are not the two github.com literals;
+  - a pin is not a literal, or the Opengrep pin is not the `engines.json` value;
+  - a `chmod` or `tar` comes before the hash check;
+  - another scan step downloads, extracts or runs `chmod`;
+- the scan job does not start with the platform gate, the timeouts or concurrency change, or the report job checks out code;
 - actionlint, which is pinned by version and checksum, reports a problem.
+
+`fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml`:
+- unit tests (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
+- a real Opengrep scan of `tests/fixtures/repo`;
+- a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -59,14 +79,14 @@ To withdraw a release, remove its SHA from the allow-list. Verifix then refuses 
 
 Required repository settings:
 
-- branch protection on `main` with required review, **including required review from code owners**. `CODEOWNERS` covers `/.github/` and `/templates/`;
-- `policy` and `g4-no-id-token` as required checks;
+- branch protection on `main` with required review, **including required review from code owners**. `.github/CODEOWNERS` covers every file (`*`);
+- `policy`, `g4-no-id-token`, `unit`, `e2e` and `release-check-selftest` as required checks;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
 
 ## Customer setup
 
-1. **Allow this workflow.** If your organization or repository restricts Actions, open Settings > Actions > General and choose to allow actions and reusable workflows created by GitHub. Also allow `Protevix-Infosec/verifix-actions/.github/workflows/scan.yml@*`, or the specific SHA. The workflow uses only `actions/checkout`, `actions/upload-artifact` and `actions/download-artifact`, all pinned by SHA. It is compatible with the "require actions to be pinned to a full-length commit SHA" policy.
+1. **Allow this workflow.** If your organization or repository restricts Actions, open Settings > Actions > General and choose to allow actions and reusable workflows created by GitHub. Also allow `Protevix-Infosec/verifix-actions/.github/workflows/scan.yml@*`, or the specific SHA. The workflow uses only `actions/checkout`, `actions/upload-artifact` and `actions/download-artifact`, all pinned by SHA. The scan job also downloads the pinned Opengrep binary and the Verifix rules bundle from github.com release assets, so the runner needs outbound access to github.com. It is compatible with the "require actions to be pinned to a full-length commit SHA" policy.
 2. **Commit the caller file.** Copy `templates/caller-verifix.yml` to `.github/workflows/verifix.yml` on your default branch, and replace `<FULL_SHA>` with the release SHA Verifix gives you. Do not add triggers, secrets or permissions. Verifix checks that the file matches the template.
 3. **GitHub-hosted runners only.** The workflow uses `ubuntu-24.04`, and Verifix refuses tokens from self-hosted runners.
 
@@ -75,5 +95,7 @@ Required repository settings:
 - `.github/workflows/scan.yml`: the reusable workflow.
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
-- `CODEOWNERS`: code owners for `/.github/` and `/templates/`.
+- `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
+- `docs/RELEASING.md`: the owner's release checklist, including the manual cross-repo pin check.
+- `.github/CODEOWNERS`: code owners for every file.
 - `SECURITY.md`: how to report a vulnerability.

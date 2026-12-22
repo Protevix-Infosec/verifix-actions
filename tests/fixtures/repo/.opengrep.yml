@@ -1,0 +1,9 @@
+# Planted by tests/e2e.sh (AC-6): Verifix must never load rules from the
+# customer checkout. If this rule were loaded, its id is not in the bundle's
+# rule index and the scan would end in engine_error.
+rules:
+  - id: planted-rule-everything
+    languages: [python, javascript]
+    severity: ERROR
+    message: planted
+    pattern: $X

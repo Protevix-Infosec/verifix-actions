@@ -1,0 +1,4 @@
+# Test scripts, stubs and fixtures run on Linux, and so do the scripts inside
+# the workflows, which the tests extract: keep LF on every checkout.
+tests/** text eol=lf
+.github/** text eol=lf

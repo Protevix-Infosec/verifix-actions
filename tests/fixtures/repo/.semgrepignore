@@ -1,0 +1,4 @@
+# Planted by tests/e2e.sh (AC-6): Verifix must ignore this file.
+app.py
+server.js
+*

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Engine stub for tests/unit.sh (AC-8). Called with the Opengrep scan arguments; the last one is the target.
+echo "{\"version\":\"1.0.0\",\"results\":[],\"errors\":[],\"paths\":{\"scanned\":[]}}"
