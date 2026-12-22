@@ -163,6 +163,21 @@ check "standard error is cut at the limit, and the engine's error line is lost" 
   "${RC}:$(stat -c %s "${W}/stderr"):$(grep -c ERROR "${W}/stderr")" == "0:1048576:0"
 LIMIT='BANDIT_MAX_OUTPUT_BYTES=1048576' fn check_stderr "${W}/stderr" > /dev/null 2>&1
 check "so standard error at the limit is not clean" test $? -ne 0
+# At the limit the file may have been cut, even where what is left looks right.
+fresh
+printf '[warnings]\tWARNING\tinvalid decimal literal\n' > "${D}/err"
+size="$(stat -c %s "${D}/err")"
+LIMIT="BANDIT_MAX_OUTPUT_BYTES=$((size + 1))" fn check_stderr "${D}/err" > /dev/null 2>&1
+check "standard error one byte below the limit is clean" test $? -eq 0
+LIMIT="BANDIT_MAX_OUTPUT_BYTES=${size}" fn check_stderr "${D}/err" > /dev/null 2>&1
+check "whole lines of standard error at the limit are not" test $? -ne 0
+echo '["a.py"]' > "${D}/covered.json"
+echo '{"errors":[],"results":[],"metrics":{"/x/a.py":{}}}' > "${D}/raw"
+size="$(stat -c %s "${D}/raw")"
+check "a whole document one byte below the limit is valid" test \
+  "$(LIMIT="BANDIT_MAX_OUTPUT_BYTES=$((size + 1))" fn check_output "${D}/raw" /x "${D}/covered.json" 0)" == "ok"
+check "a whole document at the limit is not" test \
+  "$(LIMIT="BANDIT_MAX_OUTPUT_BYTES=${size}" fn check_output "${D}/raw" /x "${D}/covered.json" 0)" == "bandit_output_invalid"
 
 echo "# Files that Bandit did not list"
 for d in .github .tox/x/lib __pycache__ .gitlab CVS; do
@@ -171,6 +186,10 @@ for d in .github .tox/x/lib __pycache__ .gitlab CVS; do
   echo 'x = 1' > "${D}/src/${d}/tool.py"
   run_stub clean
   check "an uncovered file under ${d}, which Bandit excludes, does not fail the run" test "${RC}" -eq 0
+  rm "${D}/out.json"
+  echo "[\"${d}/tool.py\"]" > "${D}/covered.json"
+  run_stub clean
+  expect_code "a covered file under ${d}" bandit_file_not_scanned "${D}/log" "${RC}"
 done
 for f in new.py new.pyw .py pkg/git.py $'\xff.py' $'a\nb.py' ' .py'; do
   fresh
