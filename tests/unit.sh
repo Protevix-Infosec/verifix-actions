@@ -493,6 +493,56 @@ utf8_case "escaped U+2028 and U+2029 are allowed" ok a.js 'const s = "\\u2028\\u
 # The neighbours of U+2028 and U+2029, and characters no language breaks a line at.
 utf8_case "other separators are allowed" ok a.ts '// \342\200\247 \342\200\252 \302\205 \013 \014 \034 \035 \036 x\n'
 
+# D8: a #! executable that is not UTF-8 is a hit wherever its first line would
+# name an interpreter. The line is measured and trimmed in characters, and the
+# engine skips the whole file without an error.
+script_nul '#!/usr/bin/env python\343\200\200\n# \351\n'
+content_case "a non-UTF-8 script with a trailing ideographic space" incomplete z_fmt
+long="$(printf '\\303\\251%.0s' $(seq 1 130))"
+script_nul '#!/opt/'"${long}"'/python\n# \351\n'
+content_case "a non-UTF-8 script with a long non-ASCII first line" incomplete z_fmt
+for bad in '\300\257' '\370\210\200\200\200' '\374\204\200\200\200\200' '\376\200\200\200\200\200\200'; do
+  utf8_case "out-of-range bytes ${bad//\\/ } are not UTF-8" incomplete a.py "# ${bad}\n"
+done
+
+echo "# Files selected as more than one language"
+# polyglot <file> <shebang word> <body>: an executable file with that shebang.
+polyglot() { printf '#!/usr/bin/env %s\n'"$3" "$2" > "$1"; chmod 755 "$1"; }
+z_py_node() { polyglot "$1/a.py" node '# a\342\200\250b\n'; }
+content_case "a raw U+2028 in an executable *.py that is also a node script" incomplete z_py_node
+z_py_node_plain() { z_py_node "$1"; chmod 644 "$1/a.py"; }
+content_case "the same file is only python when it is not executable" ok z_py_node_plain
+for pair in py:ok java:ok js:incomplete ts:incomplete; do
+  z_both() { polyglot "$1/A.java" python 'x = 1\n'; ln -s A.java "$1/l.${pair%%:*}"; }
+  content_case "a .${pair%%:*} link to a java file that is also a python script" "${pair##*:}" z_both
+done
+for pair in py:ok js:ok ts:incomplete; do
+  z_both() { polyglot "$1/a.js" python 'x = 1\n'; ln -s a.js "$1/l.${pair%%:*}"; }
+  content_case "a .${pair%%:*} link to a js file that is also a python script" "${pair##*:}" z_both
+done
+
+echo "# Names with the list's own separators"
+z_sep_names() {
+  mkdir "$1/java:." "$1/x,java:"
+  echo 'x = 1' | tee "$1/a:b.py" "$1/c,d.js" "$1/java:./e.ts" "$1/x,java:/f.py" "$1/:.py" > "$1/,.java"
+  ln -s a:b.py "$1/l.py"; ln -s c,d.js "$1/l.js"; ln -s java:./e.ts "$1/l.ts"; ln -s :.py "$1/m.py"
+}
+content_case "targets and links with ':' and ',' in their names" ok z_sep_names
+z_sep_latin_java() { printf '// \351\n' > "$1/js:python,a.java"; }
+content_case "a Latin-1 java file named like other languages is still java" ok z_sep_latin_java
+z_sep_latin_py() { printf '# \351\n' > "$1/java:a.py"; }
+content_case "a Latin-1 python file named like java is still python" incomplete z_sep_latin_py
+z_sep_link_js() { echo 1 > "$1/p,js:.py"; ln -s "p,js:.py" "$1/l.js"; }
+content_case "a name does not add a language to a link's destination" incomplete z_sep_link_js
+z_sep_link_py() { echo 1 > "$1/python:x.js"; ln -s "python:x.js" "$1/l:.py"; }
+content_case "a link with ':' in its name to another language" incomplete z_sep_link_py
+z_sep_nul() { printf '\0' > "$1/a:b,c.py"; }
+content_case "a NUL in a file with ':' and ',' in its name" incomplete z_sep_nul
+
+# A compiled binary may hold all of these bytes.
+z_binary_breaks() { printf '\177ELF\002\001\001\0\377 python\n\r x\342\200\250\351' > "$1/tool"; chmod 755 "$1/tool"; }
+content_case "a binary with CR, U+2028 and non-UTF-8 bytes is allowed" ok z_binary_breaks
+
 echo "# Target files the engine would misread fail closed: paths"
 z_u_file() { echo 1 > "$1/a"$'\xff'".py"; }
 content_case "a target name that is not valid UTF-8" incomplete z_u_file

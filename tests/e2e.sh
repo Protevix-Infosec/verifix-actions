@@ -208,6 +208,7 @@ done
 # One known difference, on the safe side: an invalid sequence that looks like
 # a cut-off character at the very end (here an encoded surrogate) is dropped
 # before the check's UTF-8 test, so the check selects a file the engine skips.
+# It is listed as python, so since D8 it fails the scan by itself.
 printf 'env python\n\xed\xa0\x80' > "${zoo2}/surrogate-end"
 chmod 755 "${zoo2}/surrogate-end"
 check "the engine runs on the first-line tree" test "$(engine_on "${zoo2}" "${T}/zoo2-raw.json")" == "ok"
@@ -339,6 +340,26 @@ engine_on "${T}/java-latin1" "${T}/java-latin1.json" > /dev/null
 check "Java that is not UTF-8 loses no result" test "$(jq "${java_rules}" "${T}/java-latin1.json")" == "$(cat "${T}/java-want.json")"
 step_on java-latin1 "${T}/java-latin1"
 check "Java that is not UTF-8: ok with findings" jq -e '.scan_status == "ok" and (.findings | length) > 0' "${STEP_RESULTS}"
+
+# The control above picks Java rules by id. This one picks them by language.
+check "control: every rule the index marks as Java has a result" jq -n -e \
+  --slurpfile w "${T}/java-want.json" --slurpfile i "${RT}/verifix-rules/meta/rule-index.json" \
+  '([$i[0].rules[] | select(.languages | index("java")) | .id] | sort) as $java
+   | ($java | length) > 0 and ($java - [$w[0][][1]]) == []'
+# A bad byte at the end of every line and at the start of every string, compared
+# with a valid character in the same places.
+for kind in valid:$'\303\251' latin:$'\351'; do
+  mkdir -p "${T}/java-lines-${kind%%:*}"
+  for f in "${T}/java-ctl"/*.java; do
+    CH="${kind#*:}" perl -pe 's/"(?=[^"]*")/"$ENV{CH}/; s|$| // $ENV{CH}|' "${f}" \
+      > "${T}/java-lines-${kind%%:*}/$(basename "${f}")"
+  done
+  engine_on "${T}/java-lines-${kind%%:*}" "${T}/java-lines-${kind%%:*}.json" > /dev/null
+  jq "${java_rules}" "${T}/java-lines-${kind%%:*}.json" > "${T}/java-lines-${kind%%:*}-results.json"
+done
+check "Java with a bad byte on every line matches the same with a valid character" jq -n -e \
+  --slurpfile a "${T}/java-lines-valid-results.json" --slurpfile b "${T}/java-lines-latin-results.json" \
+  '($a[0] | length) > 0 and $a[0] == $b[0]'
 
 # A symlink to a target of another language: only that language's rules run.
 mkdir -p "${T}/blind-link-py-js" "${T}/blind-link-ts-js" "${T}/ts-ctl"
