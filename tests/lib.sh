@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers for tests/unit.sh and tests/e2e.sh. Sourced, not run.
 #
 # The tests never copy logic out of scan.yml: they extract a step's exact
