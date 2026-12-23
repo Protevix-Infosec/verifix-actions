@@ -48,6 +48,8 @@ The output lists each covered file with the check ids, CWE numbers and line numb
 
 There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is skipped. That does not fail the run, because many ordinary repositories have such files, but the output names and counts every skipped file, and the log gives the count. When the run is an error, the output says `null` instead of a list.
 
+`verify/limits.json` limits the skipped files: how many there are, the bytes of one name and of all names together, and the seconds for the whole step that finds them, which reads Bandit's output, walks the target and compares the two. Over any limit the whole run is an error (`bandit_skipped_limit`), and the list is never cut short. No input, environment variable or repository file changes the limits. If `limits.json` is missing or invalid, the run is refused. `docs/bandit-skipped-limits.md` has the measurements behind the values.
+
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
 ## Releasing
@@ -109,6 +111,7 @@ Required repository settings:
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
+- `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `docs/RELEASING.md`: the owner's release checklist, including the manual cross-repo pin check.

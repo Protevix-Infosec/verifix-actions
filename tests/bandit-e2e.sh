@@ -133,6 +133,17 @@ for d in node_modules venv .venv build .hidden x.egg "a b" $'caf\xc3\xa9'; do
   scan "${SRC}" "${d}/a.py"
   check "a covered file under ${d} is scanned" jq -e '[.files[].results[] | select(.check_id == "B605")] | length == 1' "${OUT}"
 done
+fresh
+printf '%b' "${sink}" > "${SRC}/a.py"
+mkdir "${SRC}/.github"
+(cd "${SRC}/.github" && seq -f '%04g.py' 1000 | xargs touch)
+scan "${SRC}" a.py
+check "1000 skipped files, the limit, are all named" jq -e \
+  '.run_status == "ok" and .skipped.count == 1000 and (.skipped.paths | unique | length) == 1000' "${OUT}"
+touch "${SRC}/.github/1001.py"
+scan "${SRC}" a.py
+expect_code "one more is an error" bandit_skipped_limit "${LOG}" "${RC}"
+check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${OUT}"
 
 echo "# File contents: the sink is reported, or the run is an error"
 # content <name> <wanted: line of the B605 result, "none" or a code> <printf format>

@@ -95,7 +95,7 @@ fixtures=.github/workflows/fixtures.yml
 bandit=verify/bandit/bandit.sh
 extra="outside the expected commands"
 changed="an expected install or download command was changed"
-unknown="only bandit/bandit.ini and bandit/bandit.sh are expected"
+unknown="only limits.json, bandit/bandit.ini and bandit/bandit.sh are expected"
 # add <file> <command>: adds a line to the first run script of a workflow
 # that has "set -euo pipefail". Used inside the mutation programs.
 export ADD='add() { L="$2" perl -0pi -e "s/( +)set -euo pipefail\n/\$1set -euo pipefail\n\$1\$ENV{L}\n/" "$1"; }'
@@ -214,6 +214,9 @@ mutate "a script under verify/ without a suffix" "${unknown}" "echo 'pip install
 mutate "a Python file under verify/" "${unknown}" "echo 'x = 1' > verify/bandit/helper.py"
 mutate "a hidden file under verify/" "${unknown}" "echo x > verify/.hidden"
 mutate "the Bandit script replaced by a link" "${unknown}" "mv ${bandit} b.sh; ln -s ../../b.sh ${bandit}"
+mutate "no limits.json" "${unknown}" "rm verify/limits.json"
+mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.json; ln -s ../l.json verify/limits.json"
+mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
 mutate "no verify/ directory" "verify/: cannot be listed" "rm -r verify"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"
