@@ -47,8 +47,21 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 4. For a new Bandit version, update `BANDIT_VERSION` and the lock's file name in `verify/bandit/bandit.sh`, and the tests. Then re-check against Bandit's source what the script relies on: its default excluded paths, that an unparseable file appears in `errors`, and that a check that raises is reported only on standard error. `tests/bandit-e2e.sh` covers each of these.
 5. `verify/bandit/bandit.ini` must stay byte-identical to Verifix `packages/scanners/config/bandit.ini`. `tests/bandit-unit.sh` pins its SHA-256.
 6. Run `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` on Linux.
+7. The lock file is in the runner bundle: update its hash as described in the next section.
 
 If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the lock is regenerated for the new version.
+
+## Changing a file in the runner bundle
+
+The runner bundle holds `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
+
+**The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
+
+1. Review the diff of every bundled file and say in the pull request why each one changed. If you cannot explain a change, stop: do not update the hash.
+2. If a file is added, removed or renamed, change the lists in `runner-bundle/build.sh` and `tests/verify-unit.sh`, in the same order, and the file names in this section and the README. A new Bandit version renames the lock file; `tests/fixtures/bandit/stub-python.sh` must then report the new version too. For a file under `verify/`, also change rule 10 of `.github/workflows/release-check.yml` (its list of known files, the error message, and the files whose text it reads) and `tests/release-check-selftest.sh`.
+3. On Linux, build the bundle outside the repository: `bash runner-bundle/build.sh /tmp/verifix-runner-bundle.tar`. The output must not exist yet.
+4. Put the output of `sha256sum`, only the 64 digits and a line feed, in `runner-bundle/SHA256`, in the same pull request.
+5. Run `tests/verify-unit.sh` and `tests/runner-bundle.sh`. When the hash is wrong, the second one fails and prints the actual hash. A reviewer checks the reasons in step 1 before approving the new hash.
 
 ## Publishing a rules bundle
 

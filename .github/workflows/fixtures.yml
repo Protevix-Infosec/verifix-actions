@@ -1,5 +1,6 @@
-# fixtures: tests for the scan.yml step scripts, for release-check and for the
-# Bandit script (verify/bandit), which no workflow calls yet.
+# fixtures: tests for the scan.yml step scripts, for release-check, for the
+# Bandit script (verify/bandit), which no workflow calls yet, and for the runner
+# bundle (runner-bundle), which is not published or used yet.
 #
 # The tests run the exact `run:` text of scan.yml (tests/lib.sh extracts it
 # with the runner image's yq), so a change to a script is tested as shipped.
@@ -17,6 +18,12 @@
 #                           hostile environment; altered locks are refused.
 #   bandit-e2e              real Bandit on vulnerable, patched and hostile
 #                           samples, and on files it would pass over.
+#   verify-unit             the runner bundle: refused input, exact contents,
+#                           the same bytes in any environment, and the Bandit
+#                           script run from the extracted bundle with a stub
+#                           engine.
+#   runner-bundle           builds the bundle twice and compares it with the
+#                           committed SHA-256 (runner-bundle/SHA256).
 # No job has secrets or write permissions, and none runs customer code.
 
 name: fixtures
@@ -46,7 +53,7 @@ jobs:
           set -euo pipefail
           shellcheck --version
           shellcheck -x -S warning tests/*.sh tests/fixtures/stubs/*.sh tests/fixtures/bandit/*.sh \
-            verify/bandit/*.sh requirements/*.sh
+            verify/bandit/*.sh requirements/*.sh runner-bundle/*.sh
 
       - name: Unit tests
         run: bash tests/unit.sh
@@ -125,3 +132,33 @@ jobs:
 
       - name: Real Bandit on the fixture samples
         run: bash tests/bandit-e2e.sh
+
+  verify-unit:
+    name: verify-unit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner bundle contents, and the Bandit script run from it
+        run: bash tests/verify-unit.sh
+
+  runner-bundle:
+    name: runner-bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the runner bundle and compare its SHA-256
+        run: bash tests/runner-bundle.sh

@@ -52,6 +52,10 @@ There is one exception. By default Bandit leaves out every path that contains `.
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
+### Runner bundle (not published or used yet)
+
+A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the four files a verify job will need into one plain tar, with their layout: `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
+
 ## Releasing
 
 The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes the **manual cross-repo pin check**: the Opengrep and rules SHA-256 pins and the rule-set versions in `scan.yml` must equal Verifix `packages/scanners/engines.json` and `rules-bundle.json`. Verifix issue #203 tracks automating that check. In short:
@@ -87,6 +91,8 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - a real Opengrep scan of `tests/fixtures/repo`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
+It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it and runs the Bandit script from it with a stub engine, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
+
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
 - the reusable-workflow SHA allow-list on the Verifix side. Only a SHA that the owner has reviewed and added is ever accepted;
@@ -95,7 +101,7 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 Required repository settings:
 
 - branch protection on `main` with required review, **including required review from code owners**. `.github/CODEOWNERS` covers every file (`*`);
-- `policy`, `g4-no-id-token`, `unit`, `e2e`, `release-check-selftest` and `bandit-unit` as required checks. `bandit-install` and `bandit-e2e` also run but are not required, because they need live PyPI;
+- `unit`, `release-check-selftest`, `policy`, `g4-no-id-token`, `e2e`, `bandit-unit`, `bandit-install` and `bandit-e2e` as required checks, with branches up to date before merging. `bandit-install` and `bandit-e2e` need live PyPI, so a PyPI outage blocks merging. `verify-unit` and `runner-bundle` also run; they are to be made required after the pull request that adds them is merged;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
 
@@ -114,6 +120,8 @@ Required repository settings:
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
+- `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
+- `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.
 - `docs/RELEASING.md`: the owner's release checklist, including the manual cross-repo pin check.
 - `.github/CODEOWNERS`: code owners for every file.
 - `SECURITY.md`: how to report a vulnerability.
