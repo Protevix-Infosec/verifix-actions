@@ -46,7 +46,7 @@ The callback URL and the audience are constants baked into each release. They ar
 
 The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. These make the whole run an error, never a run with no results: a crash, a timeout, too much memory or output, malformed output, a file Bandit could not read or parse, a check that failed inside Bandit, or a `.py` or `.pyw` file that Bandit did not scan.
 
-There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is not scanned, and the run does not fail or say so, because many ordinary repositories have such files.
+There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is skipped. That does not fail the run, because many ordinary repositories have such files, but the output names and counts every skipped file, and the log gives the count. When the run is an error, the output says `null` instead of a list.
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
@@ -93,7 +93,7 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 Required repository settings:
 
 - branch protection on `main` with required review, **including required review from code owners**. `.github/CODEOWNERS` covers every file (`*`);
-- `policy`, `g4-no-id-token`, `unit`, `e2e` and `release-check-selftest` as required checks;
+- `policy`, `g4-no-id-token`, `unit`, `e2e`, `release-check-selftest` and `bandit-unit` as required checks. `bandit-install` and `bandit-e2e` also run but are not required, because they need live PyPI;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
 

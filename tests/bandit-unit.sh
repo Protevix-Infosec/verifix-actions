@@ -56,8 +56,9 @@ fresh
 run_stub clean
 check "clean: exit 0" test "${RC}" -eq 0
 check "clean: exact document" jq -e '. == {engine: "bandit", engine_version: "1.9.4", run_status: "ok", files: [
-  {path: "a.py", status: "scanned", results: []}, {path: "pkg/b.py", status: "scanned", results: []}]}' "${D}/out.json"
-check "clean: one log line" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results"
+  {path: "a.py", status: "scanned", results: []}, {path: "pkg/b.py", status: "scanned", results: []}],
+  skipped: {count: 0, paths: []}}' "${D}/out.json"
+check "clean: one log line" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results, 0 skipped files"
 check "the arguments are exactly those of engines.json" test "$(cat "${RT}/verifix-bandit/bin/argv")" \
   == "$(printf '%s\n' -I "${RT}/verifix-bandit/bin/bandit" -r -f json -q --ignore-nosec --ini "${repo}/verify/bandit/bandit.ini" \
     "$(tail -n 1 "${RT}/verifix-bandit/bin/argv")")"
@@ -77,7 +78,7 @@ check "findings: only id, CWE and line, duplicates merged, unknown CWE null" jq 
   {path: "a.py", status: "scanned", results: [{check_id: "B101", cwe: null, line: 1}, {check_id: "B608", cwe: 89, line: 3}]},
   {path: "pkg/b.py", status: "scanned", results: [{check_id: "B602", cwe: 78, line: 9}]}])' "${D}/out.json"
 check "findings: no source or message in the document" bash -c '! grep -q VFXCANARY "$1"' _ "${D}/out.json"
-check "findings: counts only in the log" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 3 results"
+check "findings: counts only in the log" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 3 results, 0 skipped files"
 fresh
 echo '["a.py"]' > "${D}/covered.json"
 run_stub uncovered-finding
@@ -90,10 +91,13 @@ check "Python warnings about odd literals are not an engine error" test "${RC}" 
 echo "# AC-5: an engine problem is never zero findings"
 while read -r mode code; do
   fresh
+  mkdir "${D}/src/.github"
+  echo 'x = 1' > "${D}/src/.github/VFXCANARY.py"
   run_stub "${mode}"
   expect_code "${mode} is ${code}" "${code}" "${D}/log" "${RC}"
-  check "${mode}: the document says error, with no results" jq -e '.run_status == "error" and .files == [
-    {path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}]' "${D}/out.json"
+  check "${mode}: the document says error, with no results and skipped files unknown" jq -e '.run_status == "error" and .files == [
+    {path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}]
+    and has("skipped") and .skipped == null' "${D}/out.json"
   check "${mode}: no name, path or source in the log" no_canary
 done << 'MODES'
 exit-2 bandit_crashed
@@ -200,11 +204,50 @@ for d in .github .tox/x/lib __pycache__ .gitlab CVS .svn .bzr .hg .eggs; do
   echo 'x = 1' > "${D}/src/${d}/tool.py"
   run_stub clean
   check "an uncovered file under ${d}, which Bandit excludes, does not fail the run" test "${RC}" -eq 0
+  check "and it is named and counted" jq -e --arg f "${d}/tool.py" '.skipped == {count: 1, paths: [$f]}' "${D}/out.json"
   rm "${D}/out.json"
   echo "[\"${d}/tool.py\"]" > "${D}/covered.json"
   run_stub clean
   expect_code "a covered file under ${d}" bandit_file_not_scanned "${D}/log" "${RC}"
+  check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${D}/out.json"
 done
+fresh
+mkdir -p "${D}/src/.github/dir.py" "${D}/src/my.github.io"
+odd=($'\xff.py' $'\xed\xa0\x80.py' $'a\nVFXCANARY.py' $'\x1b[2J.py' $'\xc2\x85.py' $'\xe2\x80\xae.py' 'back\xff.py' 'q"%s.py' $'caf\xc3\xa9.py' '-rf .pyw' .py)
+for f in "${odd[@]}"; do echo 'x = 1' > "${D}/src/.github/${f}"; done
+echo 'x = 1' | tee "${D}/src/.github/listed.py" "${D}/src/.github/notes.txt" > "${D}/src/my.github.io/x.py"
+run_stub lists-excluded
+check "odd names: the run is ok" test "${RC}" -eq 0
+check "every skipped file is named, odd names escaped, and one that the engine listed is not" jq -e '.skipped == {count: 12, paths: (([
+  "\\xff.py", "\\xed\\xa0\\x80.py", "a\\x0aVFXCANARY.py", "\\x1b[2J.py", "\\xc2\\x85.py", "\\xe2\\x80\\xae.py", "back\\x5cxff.py",
+  "q\"%s.py", "caf\u00e9.py", "-rf .pyw", ".py"] | map(".github/" + .)) + ["my.github.io/x.py"] | sort)}' "${D}/out.json"
+check "and the log only counts them" test "$(cat "${D}/log")" \
+  == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results, 12 skipped files"
+fresh
+mkdir "${D}/src/.github"
+(cd "${D}/src/.github" && seq -f 'VFXCANARY-%05g-a-name-of-some-length.py' 5000 | xargs touch)
+run_stub clean
+check "5000 skipped files are all named" jq -e '.skipped.count == 5000 and (.skipped.paths | unique | length) == 5000' "${D}/out.json"
+check "and none is named in the log" no_canary
+# A list that cannot be made or used is an error, never an empty list.
+fresh
+echo clean > "${RT}/verifix-bandit/bin/mode"
+mkdir -p "${D}/w/home"
+LIMIT='SYSTEM_PYTHON=/bin/false' fn verify_target "${RT}/verifix-bandit" /dev/null "${D}/src" "${D}/covered.json" \
+  "${D}/out.json" "${D}/w" > "${D}/log" 2>&1
+expect_code "a comparison that does not run" bandit_file_not_scanned "${D}/log" $?
+check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${D}/out.json"
+echo '{"errors":[],"results":[],"metrics":{}}' > "${D}/raw"
+fn check_listed "${D}/raw" "${D}/gone" "${D}" > /dev/null 2>&1
+check "a target that cannot be walked fails" test $? -ne 0
+for list in "" "null" "[][]" "[1"; do
+  printf '%s' "${list}" > "${D}/list"
+  fn write_result "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
+  check "a list of skipped files that reads '${list}' is refused" test $? -ne 0
+done
+echo '[]' > "${D}/list"
+fn write_result "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
+check "and an empty one is not" test $? -eq 0
 for f in new.py new.pyw .py pkg/git.py $'\xff.py' $'a\nb.py' ' .py'; do
   fresh
   echo 'x = 1' > "${D}/src/${f}"
@@ -226,7 +269,8 @@ special() {
   run_stub clean
   expect_code "$1" bandit_special_file "${D}/log" "${RC}"
   check "$1: the engine did not run, and the document says error" bash -c \
-    '[[ ! -e "$1" ]] && jq -e ".run_status == \"error\" and all(.files[]; .status == \"error\" and .results == [])" "$2"' \
+    '[[ ! -e "$1" ]] && jq -e ".run_status == \"error\" and has(\"skipped\") and .skipped == null
+      and all(.files[]; .status == \"error\" and .results == [])" "$2"' \
     _ "${RT}/verifix-bandit/bin/argv" "${D}/out.json"
 }
 s_fifo2() { mkfifo "${D}/src/pkg/f.py"; }

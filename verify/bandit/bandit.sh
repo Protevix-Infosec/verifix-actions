@@ -14,18 +14,23 @@
 #
 # Exit 0 means that Bandit reported no error and scanned every covered file and
 # every other .py and .pyw file, except those that are not covered and whose
-# path it excludes by default (see EXCLUDED). On any other exit there is no
-# usable result. No file is written if the arguments, the covered list or the
-# target are refused, if the target cannot be read, if the installed version is
-# wrong, or if the document itself cannot be made. A special file named like
-# Python, a problem with the engine's run or output, and a file it did not scan
-# write a document with run_status "error".
+# path it excludes by default (see EXCLUDED). Those are the skipped files:
+# <out.json> names and counts them, and the log counts them. On any other exit
+# there is no usable result. No file is written if the arguments, the covered
+# list or the target are refused, if the target cannot be read, if the installed
+# version is wrong, or if the document itself cannot be made. A special file
+# named like Python, a problem with the engine's run or output, and any other
+# file it did not scan write a document with run_status "error".
 #
 # <out.json> is a local, interim format, NOT the callback contract:
 #   {engine, engine_version, run_status: "ok" | "error",
 #    files: [{path, status: "scanned" | "error",
-#             results: [{check_id, cwe, line}]}]}
+#             results: [{check_id, cwe, line}]}],
+#    skipped: {count, paths: [path]} | null}
 # It says what Bandit reported. Clean or not clean is decided elsewhere.
+# skipped is null when run_status is "error": what was skipped is not known. In
+# its paths, a backslash, a byte that is not UTF-8 and each byte of a character
+# that is not printable are written as \xHH, so every name can be read back.
 #
 # Logs carry fixed codes and counts only. Bandit's output holds source text and
 # file names, so it stays in a private directory that is removed on exit.
@@ -201,8 +206,9 @@ check_output() {
 # .pyw file whose path it does not exclude. It says nothing about a file it
 # could not reach, for example below a path that is too long. find walks with
 # relative names, so it has no such limit. Names are compared as bytes. The
-# excluded ones are left alone: .github holds Python files in many ordinary
-# repositories, and check_output refuses a covered one.
+# excluded ones that Bandit did not list are printed as a JSON array, escaped as
+# the header says. They are no error: .github holds Python files in many
+# ordinary repositories, and check_output refuses a covered one.
 check_listed() {
   (cd "$2" && find . \( -name '*.py' -o -name '*.pyw' \) ! -xtype d -print0) 2> /dev/null \
     | (cd "$3" && clean_env "$3" "${SYSTEM_PYTHON}" -I -c '
@@ -210,18 +216,27 @@ import json, os, sys
 with open(sys.argv[1], "rb") as raw:
     listed = {os.fsencode(name) for name in json.load(raw)["metrics"]}
 root, excluded = os.fsencode(sys.argv[2]), [os.fsencode(s) for s in sys.argv[3:]]
+def escape(char):
+    if char.isprintable() and char != "\\":
+        return char
+    return "".join("\\x%02x" % byte for byte in os.fsencode(char))
+skipped = []
 for name in sys.stdin.buffer.read().split(b"\0"):
-    if name and root + name[1:] not in listed and not any(s in name for s in excluded):
-        sys.exit(1)
+    if name and root + name[1:] not in listed:
+        if not any(s in name for s in excluded):
+            sys.exit(1)
+        skipped.append("".join(map(escape, os.fsdecode(name[2:]))))
+print(json.dumps(sorted(skipped)))
 ' "$1" "$2" "${EXCLUDED[@]}") 2> /dev/null
 }
 
-# write_result <raw or ""> <root> <covered> <out>: the interim document. With
-# no raw file, the run and every covered file have status error.
+# write_result <raw or ""> <root> <covered> <skipped or ""> <out>: the interim
+# document. <skipped> is the output of check_listed. With no raw file, the run
+# and every covered file have status error, and skipped is null.
 write_result() {
-  local raw="$1" root="$2" covered="$3" out="$4"
+  local raw="$1" root="$2" covered="$3" skipped="$4" out="$5"
   jq -n -c --arg version "${BANDIT_VERSION}" --arg root "${root}/" --slurpfile covered "${covered}" \
-    --slurpfile raw "${raw:-/dev/null}" '
+    --slurpfile raw "${raw:-/dev/null}" --slurpfile skipped "${skipped:-/dev/null}" '
     ($raw | length == 1) as $ok
     | (if $ok then $raw[0].results else [] end
         | map({path: (.filename | ltrimstr($root)),
@@ -230,7 +245,10 @@ write_result() {
         | from_entries) as $by_path
     | {engine: "bandit", engine_version: $version, run_status: (if $ok then "ok" else "error" end),
        files: ($covered[0] | sort | map({path: ., status: (if $ok then "scanned" else "error" end),
-                                         results: ($by_path[.] // [])}))}
+                                         results: ($by_path[.] // [])})),
+       skipped: (if $ok | not then null
+                 elif $skipped | length == 1 and (.[0] | type == "array") then {count: ($skipped[0] | length), paths: $skipped[0]}
+                 else error("skipped") end)}
   ' > "${out}" 2> /dev/null
 }
 
@@ -263,19 +281,21 @@ verify_target() {
       code=bandit_internal_error
     else
       code="$(check_output "${work}/raw.json" "${work}/target" "${work}/covered.json" "${rc}")" || code=bandit_output_invalid
-      if [[ "${code}" == "ok" ]] && ! check_listed "${work}/raw.json" "${work}/target" "${work}/home"; then
+      if [[ "${code}" == "ok" ]] && ! check_listed "${work}/raw.json" "${work}/target" "${work}/home" > "${work}/skipped.json"; then
         code=bandit_file_not_scanned
       fi
     fi
   fi
   if [[ "${code}" == "ok" ]]; then
-    write_result "${work}/raw.json" "${work}/target" "${work}/covered.json" "${work}/result.json" || fail "bandit_result_failed"
+    write_result "${work}/raw.json" "${work}/target" "${work}/covered.json" "${work}/skipped.json" "${work}/result.json" \
+      || fail "bandit_result_failed"
   else
-    write_result "" "${work}/target" "${work}/covered.json" "${work}/result.json" || fail "bandit_result_failed"
+    write_result "" "${work}/target" "${work}/covered.json" "" "${work}/result.json" || fail "bandit_result_failed"
   fi
   mv -T -- "${work}/result.json" "${out}" 2> /dev/null || fail "bandit_result_failed"
   [[ "${code}" == "ok" ]] || fail "${code}"
-  echo "verifix: bandit ${BANDIT_VERSION} ok, $(jq -r '"\(.files | length) covered files, \([.files[].results[]] | length) results"' "${out}")"
+  echo "verifix: bandit ${BANDIT_VERSION} ok, $(jq -r \
+    '"\(.files | length) covered files, \([.files[].results[]] | length) results, \(.skipped.count) skipped files"' "${out}")"
 }
 
 # ---- verifix: main ----

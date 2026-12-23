@@ -35,6 +35,7 @@ hit() {
 one="$(hit "${t}/a.py" B608 3)"
 case "${mode}" in
   clean) doc '[]' '[]' ;;
+  lists-excluded) doc '[]' '[]' "${metrics%\}},\"${t}/.github/listed.py\":{\"loc\":1}}" ;;
   findings)
     doc '[]' "[${one},${one},$(hit "${t}/pkg/b.py" B602 9 '{"id":78}'),$(hit "${t}/a.py" B101 1 '{}')]"
     exit 1 ;;

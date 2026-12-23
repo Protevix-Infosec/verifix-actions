@@ -49,7 +49,8 @@ check "vulnerable: the run is ok" test "${RC}" -eq 0
 check "vulnerable: B608, B602 and B605 at the expected lines, despite nosec" jq -e "${mapped} == [
   [\"pkg/shell.py\", 8, \"B602\", 78], [\"pkg/shell.py\", 12, \"B605\", 78],
   [\"sql.py\", 9, \"B608\", 89], [\"sql.py\", 14, \"B608\", 89]]" "${OUT}"
-check "vulnerable: closed fields only" jq -e 'keys == ["engine", "engine_version", "files", "run_status"]
+check "vulnerable: closed fields only" jq -e 'keys == ["engine", "engine_version", "files", "run_status", "skipped"]
+  and .skipped == {count: 0, paths: []}
   and all(.files[]; keys == ["path", "results", "status"] and all(.results[]; keys == ["check_id", "cwe", "line"]))' "${OUT}"
 check "no source, file name or path in the document or the log" bash -c \
   '! grep -qE "VFXCANARY|SELECT|nslookup" "$1" && ! grep -qE "VFXCANARY|sql|shell|/" "$2"' _ "${OUT}" "${LOG}"
@@ -116,7 +117,16 @@ for d in .github .gitlab __pycache__ .tox .hg .svn .bzr .eggs CVS my.github.io; 
   printf '%b' "${sink}" > "${SRC}/${d}/a.py"
   scan "${SRC}" "${d}/a.py"
   expect_code "a covered file under ${d} is not scanned, which is an error" bandit_file_not_scanned "${LOG}" "${RC}"
+  check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${OUT}"
 done
+printf '%b' "${sink}" > "${SRC}/a.py"
+for f in w.pyw $'\xff.py' $'x\ny.py'; do printf '%b' "${sink}" > "${SRC}/.github/${f}"; done
+scan "${SRC}" a.py
+check "uncovered files there are skipped: each is named and counted" jq -e '.run_status == "ok" and .skipped == {count: 13, paths: ([
+  (".github", ".gitlab", "__pycache__", ".tox", ".hg", ".svn", ".bzr", ".eggs", "CVS", "my.github.io") + "/a.py",
+  ".github/w.pyw", ".github/\\xff.py", ".github/x\\x0ay.py"] | sort)}' "${OUT}"
+check "and the log only counts them" test "$(cat "${LOG}")" \
+  == "verifix: bandit 1.9.4 ok, 1 covered files, 1 results, 13 skipped files"
 for d in node_modules venv .venv build .hidden x.egg "a b" $'caf\xc3\xa9'; do
   mkdir "${SRC}/${d}"
   printf '%b' "${sink}" > "${SRC}/${d}/a.py"
@@ -241,6 +251,6 @@ bash "${script}" run "${SRC}" "${T}/names.json" "${OUT}" > "${T}/names.log" 2>&1
 check "leading dashes, globs and spaces are scanned as names" jq -e --slurpfile want "${T}/names.json" \
   '[.files[].path] == ($want[0] | sort) and all(.files[]; [.results[].check_id] == ["B605"])' "${OUT}"
 check "and the log holds counts only" test "$(cat "${T}/names.log")" \
-  == "verifix: bandit 1.9.4 ok, 5 covered files, 5 results"
+  == "verifix: bandit 1.9.4 ok, 5 covered files, 5 results, 0 skipped files"
 check "only the environment is left in RUNNER_TEMP" test "$(ls -A "${RUNNER_TEMP}")" == "verifix-bandit"
 finish
