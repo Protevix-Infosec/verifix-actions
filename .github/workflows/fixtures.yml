@@ -1,4 +1,5 @@
-# fixtures: tests for the scan.yml step scripts and for release-check.
+# fixtures: tests for the scan.yml step scripts, for release-check and for the
+# Bandit script (verify/bandit), which no workflow calls yet.
 #
 # The tests run the exact `run:` text of scan.yml (tests/lib.sh extracts it
 # with the runner image's yq), so a change to a script is tested as shipped.
@@ -9,7 +10,13 @@
 #   e2e                     real download of the pinned Opengrep binary and
 #                           rules asset, and a real scan of tests/fixtures/repo.
 #   release-check-selftest  each release-check supply-chain rule fails on a
-#                           mutated copy of scan.yml.
+#                           mutated copy of the repository.
+#   bandit-unit             the Bandit script with a stub engine: every engine
+#                           problem is an error, refused input, the lock format.
+#   bandit-install          installs the hash-locked Bandit from PyPI in a
+#                           hostile environment; altered locks are refused.
+#   bandit-e2e              real Bandit on vulnerable, patched and hostile
+#                           samples, and on files it would pass over.
 # No job has secrets or write permissions, and none runs customer code.
 
 name: fixtures
@@ -38,7 +45,8 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck --version
-          shellcheck -x -S warning tests/lib.sh tests/unit.sh tests/e2e.sh tests/release-check-selftest.sh tests/fixtures/stubs/*.sh
+          shellcheck -x -S warning tests/*.sh tests/fixtures/stubs/*.sh tests/fixtures/bandit/*.sh \
+            verify/bandit/*.sh requirements/*.sh
 
       - name: Unit tests
         run: bash tests/unit.sh
@@ -72,3 +80,48 @@ jobs:
 
       - name: release-check rules fail on mutated copies
         run: bash tests/release-check-selftest.sh
+
+  bandit-unit:
+    name: bandit-unit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Bandit script with a stub engine
+        run: bash tests/bandit-unit.sh
+
+  bandit-install:
+    name: bandit-install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the hash-locked Bandit from PyPI
+        run: bash tests/bandit-install.sh
+
+  bandit-e2e:
+    name: bandit-e2e
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Real Bandit on the fixture samples
+        run: bash tests/bandit-e2e.sh
