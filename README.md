@@ -96,12 +96,12 @@ It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
 - the reusable-workflow SHA allow-list on the Verifix side. Only a SHA that the owner has reviewed and added is ever accepted;
-- code-owner review on `main`.
+- the ruleset on `main`: every change goes through a pull request with the required checks green. **It does not require a review.** So the owner's review of a commit before adding its SHA to the allow-list is the review that counts.
 
 Required repository settings:
 
-- branch protection on `main` with required review, **including required review from code owners**. `.github/CODEOWNERS` covers every file (`*`);
-- `unit`, `release-check-selftest`, `policy`, `g4-no-id-token`, `e2e`, `bandit-unit`, `bandit-install` and `bandit-e2e` as required checks, with branches up to date before merging. `bandit-install` and `bandit-e2e` need live PyPI, so a PyPI outage blocks merging. `verify-unit` and `runner-bundle` also run; they are to be made required after the pull request that adds them is merged;
+- a ruleset on `main` that requires a pull request and blocks force pushes and deletion. Required approvals are 0, and review from code owners is not required. `.github/CODEOWNERS` names the code owners for every file (`*`), but no rule requires their approval;
+- `unit`, `release-check-selftest`, `policy`, `g4-no-id-token`, `e2e`, `bandit-unit`, `bandit-install`, `bandit-e2e`, `verify-unit` and `runner-bundle` as required checks, with branches up to date before merging. `bandit-install` and `bandit-e2e` need live PyPI, so a PyPI outage blocks merging;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
 
