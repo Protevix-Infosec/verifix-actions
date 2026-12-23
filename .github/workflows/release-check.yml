@@ -450,9 +450,9 @@ jobs:
           only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
 
           verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
-          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh' ]] \
-            || fail "verify/: only bandit/bandit.ini and bandit/bandit.sh are expected, as regular files"
-          cat verify/bandit/bandit.ini verify/bandit/bandit.sh > "${work}/verify.text" || fail "verify/: cannot be read"
+          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/limits.json' ]] \
+            || fail "verify/: only limits.json, bandit/bandit.ini and bandit/bandit.sh are expected, as regular files"
+          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/limits.json > "${work}/verify.text" || fail "verify/: cannot be read"
           cat > "${work}/verify.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---

@@ -16,11 +16,17 @@
 # every other .py and .pyw file, except those that are not covered and whose
 # path it excludes by default (see EXCLUDED). Those are the skipped files:
 # <out.json> names and counts them, and the log counts them. On any other exit
-# there is no usable result. No file is written if the arguments, the covered
-# list or the target are refused, if the target cannot be read, if the installed
-# version is wrong, or if the document itself cannot be made. A special file
-# named like Python, a problem with the engine's run or output, and any other
-# file it did not scan write a document with run_status "error".
+# there is no usable result. No file is written if the arguments, the limits,
+# the covered list or the target are refused, if the target cannot be read, if
+# the installed version is wrong, or if the document itself cannot be made. A
+# special file named like Python, a problem with the engine's run or output, any
+# other file it did not scan, and skipped files over a limit write a document
+# with run_status "error".
+#
+# ../limits.json limits the number of skipped files, the bytes of one name and
+# of all names, and the time to list them (see check_listed). Nothing else sets
+# these limits. Over any of them the run is an error, bandit_skipped_limit: the
+# list is never cut short.
 #
 # <out.json> is a local, interim format, NOT the callback contract:
 #   {engine, engine_version, run_status: "ok" | "error",
@@ -51,6 +57,7 @@ BANDIT_MAX_MEMORY_KIB=8388608
 # Python file there is an error.
 EXCLUDED=(.svn CVS .bzr .hg .git __pycache__ .tox .eggs)
 SYSTEM_PYTHON=/usr/bin/python3
+SYSTEM_FIND=/usr/bin/find
 
 # clean_env <home> <command...>: nothing from the runner's environment, so no
 # PIP_*, PYTHON* or proxy variable. PIP_CONFIG_FILE=/dev/null makes pip read no
@@ -202,32 +209,93 @@ check_output() {
   ' "${raw}" 2> /dev/null || echo bandit_output_invalid
 }
 
-# check_listed <raw> <root> <home>: fails unless Bandit listed every .py and
-# .pyw file whose path it does not exclude. It says nothing about a file it
-# could not reach, for example below a path that is too long. find walks with
-# relative names, so it has no such limit. Names are compared as bytes. The
-# excluded ones that Bandit did not list are printed as a JSON array, escaped as
-# the header says. They are no error: .github holds Python files in many
-# ordinary repositories, and check_output refuses a covered one.
+# read_limits <limits.json> <home>: prints the four limits on the skipped files,
+# in the order check_listed takes them. The file must be a regular file with one
+# JSON object that has exactly these keys, once each, and whole numbers from 1
+# to the bound given here, which only catches a slip.
+read_limits() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  (cd "$2" && clean_env "$2" "${SYSTEM_PYTHON}" -I -c '
+import json, sys
+bounds = {"skipped_files": 100000, "skipped_name_bytes": 65536,
+          "skipped_total_bytes": 16777216, "skipped_seconds": 600}
+def closed(pairs):
+    if sorted(key for key, _ in pairs) != sorted(bounds):
+        sys.exit(1)
+    return dict(pairs)
+with open(sys.argv[1], encoding="utf-8") as file:
+    limits = json.loads(file.read(), object_pairs_hook=closed)
+if type(limits) is not dict:
+    sys.exit(1)
+for key, bound in bounds.items():
+    if type(limits[key]) is not int or not 1 <= limits[key] <= bound:
+        sys.exit(1)
+print(*(limits[key] for key in bounds))
+' "$1") 2> /dev/null
+}
+
+# check_listed <raw> <root> <home> <files> <name bytes> <total bytes> <seconds>:
+# fails unless Bandit listed every .py and .pyw file whose path it does not
+# exclude. It says nothing about a file it could not reach, for example below a
+# path that is too long. find walks with relative names, so it has no such
+# limit. Names are compared as bytes. The excluded ones that Bandit did not list
+# are printed as a JSON array, escaped as the header says. They are no error:
+# .github holds Python files in many ordinary repositories, and check_output
+# refuses a covered one.
+#
+# The skipped files have four limits. A value at its limit passes:
+#   files        how many there are.
+#   name bytes   one repository-relative name, without "./", before escaping.
+#   total bytes  the sum over all names of the UTF-8 bytes of the escaped name,
+#                plus 1 each for a separator. The quotes and backslashes that
+#                JSON adds are not counted.
+#   seconds      wall time for all of this function's work.
+# It stops at the first problem it meets. Exit codes: 0 with the whole list; 3
+# over one of the first three limits; 124, from timeout, over the last; 137 if
+# timeout had to kill the process 5 seconds later, or if something else killed
+# it; anything else for a file that is not listed or for a failure of its own.
+# Only the output of exit 0 may be used.
+#
+# find is a child of the Python process, so timeout ends both: it signals their
+# process group. If that is enough, it returns 124 whatever they return.
 check_listed() {
-  (cd "$2" && find . \( -name '*.py' -o -name '*.pyw' \) ! -xtype d -print0) 2> /dev/null \
-    | (cd "$3" && clean_env "$3" "${SYSTEM_PYTHON}" -I -c '
-import json, os, sys
-with open(sys.argv[1], "rb") as raw:
-    listed = {os.fsencode(name) for name in json.load(raw)["metrics"]}
-root, excluded = os.fsencode(sys.argv[2]), [os.fsencode(s) for s in sys.argv[3:]]
+  (cd "$3" && clean_env "$3" timeout --kill-after=5 "$7" "${SYSTEM_PYTHON}" -I -c '
+import json, os, subprocess, sys
+raw, root, find, files, name_bytes, total_bytes, *excluded = map(os.fsencode, sys.argv[1:])
+files, name_bytes, total_bytes = int(files), int(name_bytes), int(total_bytes)
+with open(raw, "rb") as file:
+    listed = {os.fsencode(name) for name in json.load(file)["metrics"]}
 def escape(char):
     if char.isprintable() and char != "\\":
         return char
     return "".join("\\x%02x" % byte for byte in os.fsencode(char))
-skipped = []
-for name in sys.stdin.buffer.read().split(b"\0"):
-    if name and root + name[1:] not in listed:
-        if not any(s in name for s in excluded):
-            sys.exit(1)
-        skipped.append("".join(map(escape, os.fsdecode(name[2:]))))
+skipped, total, rest = [], 0, b""
+walk = subprocess.Popen(
+    [find, ".", "(", "-name", "*.py", "-o", "-name", "*.pyw", ")", "!", "-xtype", "d", "-print0"],
+    cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+try:
+    while chunk := os.read(walk.stdout.fileno(), 65536):
+        *names, rest = (rest + chunk).split(b"\0")
+        for name in names:
+            if root + name[1:] in listed:
+                continue
+            if not any(s in name for s in excluded):
+                sys.exit(1)
+            name = name[2:]
+            if len(skipped) >= files or len(name) > name_bytes:
+                sys.exit(3)
+            escaped = "".join(map(escape, os.fsdecode(name)))
+            total += len(escaped.encode()) + 1
+            if total > total_bytes:
+                sys.exit(3)
+            skipped.append(escaped)
+    if rest or walk.wait() != 0:
+        sys.exit(1)
+finally:
+    walk.kill()
+    walk.wait()
 print(json.dumps(sorted(skipped)))
-' "$1" "$2" "${EXCLUDED[@]}") 2> /dev/null
+' "$1" "$2" "${SYSTEM_FIND}" "$4" "$5" "$6" "${EXCLUDED[@]}") 2> /dev/null
 }
 
 # write_result <raw or ""> <root> <covered> <skipped or ""> <out>: the interim
@@ -252,9 +320,11 @@ write_result() {
   ' > "${out}" 2> /dev/null
 }
 
-# verify_target <venv> <ini> <target> <covered.json> <out.json> <work>
+# verify_target <venv> <ini> <target> <covered.json> <out.json> <work> <limits.json>
 verify_target() {
-  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc
+  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc limits
+  limits="$(read_limits "$7" "${work}/home")" || fail "bandit_limits_invalid"
+  read -r -a limits <<< "${limits}"
   [[ ! -e "${out}" && ! -L "${out}" ]] || fail "bandit_output_exists"
   real="$(realpath -e -- "${target}" 2> /dev/null)" || fail "bandit_target_invalid"
   [[ -d "${real}" && "${work}/" != "${real%/}/"* ]] || fail "bandit_target_invalid"
@@ -281,8 +351,16 @@ verify_target() {
       code=bandit_internal_error
     else
       code="$(check_output "${work}/raw.json" "${work}/target" "${work}/covered.json" "${rc}")" || code=bandit_output_invalid
-      if [[ "${code}" == "ok" ]] && ! check_listed "${work}/raw.json" "${work}/target" "${work}/home" > "${work}/skipped.json"; then
-        code=bandit_file_not_scanned
+      if [[ "${code}" == "ok" ]]; then
+        rc=0
+        # If the subshell in check_listed is killed, this shell itself says so,
+        # with the text of the script.
+        { check_listed "${work}/raw.json" "${work}/target" "${work}/home" "${limits[@]}" > "${work}/skipped.json"; } 2> /dev/null || rc=$?
+        case "${rc}" in
+          0) ;;
+          3 | 124) code=bandit_skipped_limit ;;
+          *) code=bandit_file_not_scanned ;;
+        esac
       fi
     fi
   fi
@@ -317,6 +395,6 @@ case "${1:-} $#" in
     trap 'rm -rf -- "${work}"' EXIT
     echo "verifix: bandit ${BANDIT_VERSION} installed from the hash-locked file"
     ;;
-  "run 4") verify_target "${venv}" "${here}/bandit.ini" "$2" "$3" "$4" "${work}" ;;
+  "run 4") verify_target "${venv}" "${here}/bandit.ini" "$2" "$3" "$4" "${work}" "${here}/../limits.json" ;;
   *) fail "bandit_usage" ;;
 esac

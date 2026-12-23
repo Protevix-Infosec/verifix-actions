@@ -22,6 +22,7 @@ fresh() {
   n=$((n + 1))
   D="${T}/$n"
   RT="${D}/rt"
+  SCRIPT="${script}"
   mkdir -p "${RT}/verifix-bandit/bin" "${D}/src/pkg"
   cp "${here}/fixtures/bandit/stub-python.sh" "${RT}/verifix-bandit/bin/python"
   chmod 755 "${RT}/verifix-bandit/bin/python"
@@ -31,11 +32,31 @@ fresh() {
 # run_stub <mode> [target]: the whole script, as a workflow would call it.
 run_stub() {
   echo "$1" > "${RT}/verifix-bandit/bin/mode"
-  RUNNER_TEMP="${RT}" VFX_PROBE_SECRET=x PYTHONPATH="${D}/src" bash "${script}" run "${2:-${D}/src}" \
+  RUNNER_TEMP="${RT}" VFX_PROBE_SECRET=x PYTHONPATH="${D}/src" bash "${SCRIPT}" run "${2:-${D}/src}" \
     "${D}/covered.json" "${D}/out.json" > "${D}/log" 2>&1
   RC=$?
 }
 no_canary() { ! grep -qF -e VFXCANARY -e "${D}" "${D}/log"; }
+# own_limits <text>: from here to the next fresh, run_stub uses a copy of the
+# script with this limits.json.
+own_limits() {
+  mkdir -p "${D}/tool/verify/bandit"
+  cp "${script}" "${repo}/verify/bandit/bandit.ini" "${D}/tool/verify/bandit/"
+  printf '%s' "$1" > "${D}/tool/verify/limits.json"
+  SCRIPT="${D}/tool/verify/bandit/bandit.sh"
+}
+# limits <files> <name bytes> <total bytes> <seconds>: as JSON.
+limits() {
+  printf '{"skipped_files":%s,"skipped_name_bytes":%s,"skipped_total_bytes":%s,"skipped_seconds":%s}\n' "$@"
+}
+# failed_with <name> <code>: the code is all the log holds, and the document
+# names covered files only.
+failed_with() {
+  check "$1: $2, and nothing else in the log" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: $2"
+  check "$1: the document says error, and names no other file" jq -e '. == {engine: "bandit", engine_version: "1.9.4",
+    run_status: "error", files: [{path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}],
+    skipped: null}' "${D}/out.json"
+}
 
 echo "# Pinned files"
 check "bandit.ini is byte-identical to the Verifix one (SHA-256 of its LF bytes)" test \
@@ -223,22 +244,244 @@ check "every skipped file is named, odd names escaped, and one that the engine l
   "q\"%s.py", "caf\u00e9.py", "-rf .pyw", ".py"] | map(".github/" + .)) + ["my.github.io/x.py"] | sort)}' "${D}/out.json"
 check "and the log only counts them" test "$(cat "${D}/log")" \
   == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results, 12 skipped files"
+
+echo "# Limits on the skipped files: the values in verify/limits.json"
+check "limits.json holds the four values" jq -e '. == {skipped_files: 1000, skipped_name_bytes: 1024,
+  skipped_total_bytes: 262144, skipped_seconds: 30}' "${repo}/verify/limits.json"
+fresh
+mkdir "${D}/src/.github" "${D}/src/verify"
+# A limits.json in the scanned repository has no effect.
+limits 9000 9000 900000 60 | tee "${D}/src/limits.json" > "${D}/src/verify/limits.json"
+(cd "${D}/src/.github" && seq -f 'VFXCANARY-%04g.py' 1000 | xargs touch)
+run_stub clean
+check "1000 skipped files are all named" jq -e '.run_status == "ok" and .skipped == {count: 1000,
+  paths: [range(1; 1001) | tostring | ".github/VFXCANARY-" + "0" * (4 - length) + . + ".py"]}' "${D}/out.json"
+check "and none is named in the log" no_canary
+rm "${D}/out.json"
+touch "${D}/src/.github/VFXCANARY-1001.py"
+# No environment variable raises a limit.
+file="${D}/src/limits.json"
+SKIPPED_FILES=9000 BANDIT_SKIPPED_FILES=9000 VERIFIX_SKIPPED_FILES=9000 \
+  LIMITS="${file}" BANDIT_LIMITS="${file}" VERIFIX_LIMITS="${file}" run_stub clean
+failed_with "1001 skipped files" bandit_skipped_limit
+# 256 names of 1023 bytes, and a separator for each, are 262144 bytes.
+fresh
+part="$(printf 'd%.0s' $(seq 200))"
+long="${D}/src/.github/${part}/${part}/${part}/${part}"
+mkdir -p "${long}"
+(cd "${long}" && seq -f "%03g-VFXCANARY-${part::194}.py" 256 | xargs touch)
+run_stub clean
+check "names of 262144 bytes in total are all listed" jq -e '.run_status == "ok" and .skipped.count == 256
+  and (.skipped.paths | unique | length == 256 and all(.[]; utf8bytelength == 1023))' "${D}/out.json"
+rm "${D}/out.json"
+mv "${long}/256-VFXCANARY-${part::194}.py" "${long}/256-VFXCANARY-${part::194}.pyw"
+run_stub clean
+failed_with "names of 262145 bytes in total" bandit_skipped_limit
+rm "${D}/out.json" "${long}"/0* "${long}"/1*
+run_stub clean
+check "a name of 1024 bytes is listed" jq -e '.run_status == "ok" and ([.skipped.paths[] | utf8bytelength] | max) == 1024' "${D}/out.json"
+rm "${D}/out.json"
+mv "${long}/255-VFXCANARY-${part::194}.py" "${long}/255-VFXCANARY-${part::194}xx.py"
+run_stub clean
+failed_with "a name of 1025 bytes" bandit_skipped_limit
 fresh
 mkdir "${D}/src/.github"
-(cd "${D}/src/.github" && seq -f 'VFXCANARY-%05g-a-name-of-some-length.py' 5000 | xargs touch)
+/usr/bin/python3 -I -c '
+import os, sys
+os.chdir(sys.argv[1])
+odd = [b"\xff", b"\n", b"\\", b"\x1b[2J", b"\xe2\x80\xae", b"\xc3\xa9", b"\"", b" "]
+for i in range(20000):
+    open(b"VFXCANARY%d" % i + odd[i % 8] * 40 + b".py", "w").close()
+' "${D}/src/.github"
+check "20000 odd names: the files are there" test "$(find "${D}/src/.github" -type f -printf x | wc -c)" -eq 20000
+start=${SECONDS}
 run_stub clean
-check "5000 skipped files are all named" jq -e '.skipped.count == 5000 and (.skipped.paths | unique | length) == 5000' "${D}/out.json"
-check "and none is named in the log" no_canary
-# A list that cannot be made or used is an error, never an empty list.
+check "20000 odd names: the run ends in under 15 seconds" test $((SECONDS - start)) -lt 15
+failed_with "20000 odd names" bandit_skipped_limit
+check "20000 odd names: the document is under 64 KiB" test "$(stat -c %s "${D}/out.json")" -lt 65536
+
+echo "# How the bytes are counted, with small limits"
+# Name, its bytes before escaping, and the bytes of the escaped name plus 1.
+while IFS=$'\t' read -r name bytes total; do
+  # With limits of <name bytes> <total bytes>.
+  one_name() {
+    fresh
+    own_limits "$(limits 1 "$1" "$2" 30)"
+    mkdir "${D}/src/.github"
+    touch "${D}/src/.github/$(printf '%b' "${name}")"
+    run_stub clean
+  }
+  one_name "${bytes}" "${total}"
+  check "${name}: ${bytes} bytes, and ${total} in the list, pass at these limits" jq -e --argjson total "${total}" \
+    '.run_status == "ok" and .skipped.count == 1 and (.skipped.paths[0] | utf8bytelength + 1) == $total' "${D}/out.json"
+  one_name "$((bytes - 1))" "${total}"
+  failed_with "${name}: one byte over the name limit" bandit_skipped_limit
+  one_name "${bytes}" "$((total - 1))"
+  failed_with "${name}: one byte over the total limit" bandit_skipped_limit
+done << 'NAMES'
+x.py	12	13
+\0303\0251.py	13	14
+\0377.py	12	16
+\0342\0200\0256.py	14	24
+a\\b.py	14	18
+\0042.py	12	13
+NAMES
+for total in 26 25; do
+  fresh
+  own_limits "$(limits 2 12 "${total}" 30)"
+  mkdir "${D}/src/.github"
+  touch "${D}/src/.github/x.py" "${D}/src/.github/y.py"
+  run_stub clean
+  if [[ "${total}" -eq 26 ]]; then
+    check "two names have a separator each" jq -e '.skipped == {count: 2, paths: [".github/x.py", ".github/y.py"]}' "${D}/out.json"
+  else
+    failed_with "two names, one byte over the total limit" bandit_skipped_limit
+  fi
+done
 fresh
-echo clean > "${RT}/verifix-bandit/bin/mode"
-mkdir -p "${D}/w/home"
-LIMIT='SYSTEM_PYTHON=/bin/false' fn verify_target "${RT}/verifix-bandit" /dev/null "${D}/src" "${D}/covered.json" \
-  "${D}/out.json" "${D}/w" > "${D}/log" 2>&1
-expect_code "a comparison that does not run" bandit_file_not_scanned "${D}/log" $?
-check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${D}/out.json"
+own_limits "$(limits 1 1 1 30)"
+run_stub clean
+check "files that the engine listed are not limited" jq -e '.run_status == "ok" and .skipped == {count: 0, paths: []}' "${D}/out.json"
+fresh
+own_limits "$(limits 1 1024 1024 30)"
+mkdir "${D}/src/.github"
+touch "${D}/src/.github/VFXCANARY.py" "${D}/src/VFXCANARY2.py"
+run_stub clean
+failed_with "a file that should be listed, next to a skipped one at the limit" bandit_file_not_scanned
+
+echo "# The time limit, and a listing that goes wrong"
+# listing <name> <code> <limits> <variable> <script>: runs verify_target with
+# <script> in place of SYSTEM_FIND or SYSTEM_PYTHON. The script records its
+# process id; it must be gone soon, although each could run for 30 seconds. The
+# runs share the time: listing starts one, and listed checks them all.
+listings=()
+listing() {
+  fresh
+  echo clean > "${RT}/verifix-bandit/bin/mode"
+  mkdir -p "${D}/w/home" "${D}/src/.github"
+  echo "$3" > "${D}/limits.json"
+  printf '#!/bin/bash\n%s\n' "$5" > "${D}/stub"
+  chmod 755 "${D}/stub"
+  listings+=("${D}"$'\t'"$2"$'\t'"$1")
+  {
+    start=${SECONDS}
+    LIMIT="$4='${D}/stub'" fn verify_target "${RT}/verifix-bandit" /dev/null "${D}/src" "${D}/covered.json" \
+      "${D}/out.json" "${D}/w" "${D}/limits.json" > "${D}/log" 2>&1
+    echo "$? $((SECONDS - start))" > "${D}/end"
+  } &
+}
+listed() {
+  local item name code took
+  wait
+  for item in "${listings[@]}"; do
+    IFS=$'\t' read -r D code name <<< "${item}"
+    read -r RC took < "${D}/end"
+    failed_with "${name}" "${code}"
+    check "${name}: it ended early" test "${took}" -lt 20
+    # shellcheck disable=SC2016
+    check "${name}: and so did its process" bash -c '[[ -s "$1" ]] && for _ in $(seq 20); do
+      grep -q "^State:[[:space:]]*[RSDT]" "/proc/$(cat "$1")/status" 2> /dev/null || exit 0; sleep 0.1; done; exit 1' _ "${D}/w/pid"
+  done
+}
+three_seconds="$(limits 1000 1024 262144 3)"
+roomy="$(limits 1000 1024 262144 30)"
+# The working directory of find is the target, next to the private directory.
+find_pid='echo $$ > "$(dirname "$PWD")/w/pid"; '
+# Only the comparison is replaced: reading limits.json uses Python too.
+python_pid='[[ "$*" == *subprocess* ]] || exec /usr/bin/python3 "$@"; echo $$ > "$HOME/../pid"; '
+listing "find is slow" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
+  "${find_pid}"'printf "./a.py\0./.github/VFXCANARY.py\0"; exec sleep 30'
+listing "find ends its output, but not itself" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py\0"; exec sleep 30 >&-'
+listing "names without end" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
+  "${find_pid}"'while (( SECONDS < 30 )); do printf "./a.py\0./pkg/b.py\0./VFXCANARY.py\0"; done'
+listing "the comparison is slow" bandit_skipped_limit "${three_seconds}" SYSTEM_PYTHON \
+  "${python_pid}"'exec sleep 30'
+listing "over a limit while find still walks" bandit_skipped_limit "$(limits 1 1024 1024 30)" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py\0./.github/x.py\0"; exec sleep 30'
+listing "not listed while find still walks" bandit_file_not_scanned "${roomy}" SYSTEM_FIND \
+  "${find_pid}"'printf "./new.py\0"; exec sleep 30'
+listing "find fails after some names" bandit_file_not_scanned "${roomy}" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py\0"; exit 1'
+listing "find is killed after some names" bandit_file_not_scanned "${roomy}" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py\0"; kill -KILL $$'
+listing "find stops inside a name" bandit_file_not_scanned "${roomy}" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py"'
+listing "the comparison is killed" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
+  "${python_pid}"'echo "[]"; kill -KILL $$'
+listing "the comparison crashes" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
+  "${python_pid}"'echo "[]"; kill -SEGV $$'
+listing "the comparison does not run" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
+  "${python_pid}"'exit 1'
+listing "the comparison ignores SIGTERM" bandit_file_not_scanned "${three_seconds}" SYSTEM_PYTHON \
+  "${python_pid}"'trap "" TERM; exec sleep 30'
+# The parent of timeout is the subshell of check_listed.
+listing "the subshell is killed" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
+  "${python_pid}"'read -r _ _ _ parent _ < "/proc/${PPID}/stat"; kill -KILL "${parent}"'
+listed
+
+echo "# limits.json is refused unless it is exactly as expected"
+# bad_limits <name>: runs with the limits.json that is in place.
+bad_limits() {
+  run_stub clean
+  check "limits.json, $1: refused" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: bandit_limits_invalid"
+  check "limits.json, $1: the engine did not run and nothing is written" test ! -e "${RT}/verifix-bandit/bin/argv" -a ! -e "${D}/out.json"
+}
+while IFS=$'\t' read -r name text; do
+  fresh
+  own_limits "${text}"
+  bad_limits "${name}"
+done << 'LIMITS'
+empty
+not JSON	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30
+an array	[1000,1024,262144,30]
+an array of pairs	[["skipped_files",1000],["skipped_name_bytes",1024],["skipped_total_bytes",262144],["skipped_seconds",30]]
+null	null
+in an array	[{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}]
+an extra key	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30,"x":1}
+a missing key	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144}
+a key twice	{"skipped_files":1000,"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+another key	{"files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+a string	{"skipped_files":"1000","skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+null as a value	{"skipped_files":null,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+true as a value	{"skipped_files":true,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+an object as a value	{"skipped_files":{},"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+zero	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":0}
+negative	{"skipped_files":1000,"skipped_name_bytes":-1,"skipped_total_bytes":262144,"skipped_seconds":30}
+a fraction	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":0.5}
+a whole float	{"skipped_files":1000.0,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+an exponent	{"skipped_files":1e3,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+Infinity	{"skipped_files":Infinity,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+too many files	{"skipped_files":100001,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}
+too long a name	{"skipped_files":1000,"skipped_name_bytes":65537,"skipped_total_bytes":262144,"skipped_seconds":30}
+too many bytes	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":16777217,"skipped_seconds":30}
+too many seconds	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":601}
+two documents	{"skipped_files":1000,"skipped_name_bytes":1024,"skipped_total_bytes":262144,"skipped_seconds":30}{}
+LIMITS
+fresh
+own_limits "$(limits 100000 65536 16777216 600)"
+run_stub clean
+check "limits.json, the highest values: accepted" test "${RC}" -eq 0
+fresh
+own_limits "$(limits "$(printf '9%.0s' $(seq 5000))" 1024 262144 30)"
+bad_limits "a number of 5000 digits"
+fresh
+own_limits ""
+rm "${D}/tool/verify/limits.json"
+bad_limits "missing"
+ln -s "${repo}/verify/limits.json" "${D}/tool/verify/limits.json"
+bad_limits "a link"
+rm "${D}/tool/verify/limits.json"
+mkdir "${D}/tool/verify/limits.json"
+bad_limits "a directory"
+
+echo "# A list that cannot be made or used is an error, never an empty list"
+fresh
 echo '{"errors":[],"results":[],"metrics":{}}' > "${D}/raw"
-fn check_listed "${D}/raw" "${D}/gone" "${D}" > /dev/null 2>&1
+mkdir "${D}/empty"
+check "a target without Python files gives an empty list" test \
+  "$(fn check_listed "${D}/raw" "${D}/empty" "${D}" 1000 1024 262144 30)" == "[]"
+fn check_listed "${D}/raw" "${D}/gone" "${D}" 1000 1024 262144 30 > /dev/null 2>&1
 check "a target that cannot be walked fails" test $? -ne 0
 for list in "" "null" "[][]" "[1"; do
   printf '%s' "${list}" > "${D}/list"
