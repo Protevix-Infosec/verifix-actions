@@ -37,6 +37,19 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 - workflow SHA `092c80faa0817840228349f93eff12a50fb9cf6b`. Tag `v1.33.1` and branch `release-v1.33.1` both point to this commit.
 - signing run 40849068214
 
+## Regenerating the Bandit lock file
+
+`requirements/bandit-1.9.4.lock.txt` is generated, never edited. No workflow uses it yet (see README). To move Bandit or refresh its dependencies:
+
+1. Set the version in `requirements/bandit.in`. It must equal Verifix `packages/scanners/engines.json`, `engines.bandit.version`.
+2. Run the `docker` command at the top of `requirements/generate-bandit-lock.sh`. It resolves in `ubuntu:24.04`, which has the same Python, pip and glibc versions as the runner image, and checks every wheel against PyPI's JSON API. Any dependency version uploaded in the last 7 days is held back and named in the lock's header. If a version that recent fixes a vulnerability, name it exactly with `-e ALLOW_RECENT="name==version"`; the header records it. State the advisory and what you checked in the pull request.
+3. Commit the output unchanged as `requirements/bandit-<version>.lock.txt`. Review the diff: a new package or a new version is a supply-chain change.
+4. For a new Bandit version, update `BANDIT_VERSION` and the lock's file name in `verify/bandit/bandit.sh`, and the tests. Then re-check against Bandit's source what the script relies on: its default excluded paths, that an unparseable file appears in `errors`, and that a check that raises is reported only on standard error. `tests/bandit-e2e.sh` covers each of these.
+5. `verify/bandit/bandit.ini` must stay byte-identical to Verifix `packages/scanners/config/bandit.ini`. `tests/bandit-unit.sh` pins its SHA-256.
+6. Run `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` on Linux.
+
+If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the lock is regenerated for the new version.
+
 ## Publishing a rules bundle
 
 1. In the Verifix repository, build the bundle with `packages/scanners/scripts/build-rules-bundle.mjs`, and check it against `rules-bundle.json`.

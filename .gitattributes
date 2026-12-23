@@ -2,3 +2,5 @@
 # the workflows, which the tests extract: keep LF on every checkout.
 tests/** text eol=lf
 .github/** text eol=lf
+requirements/** text eol=lf
+verify/** text eol=lf

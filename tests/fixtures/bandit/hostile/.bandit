@@ -1,0 +1,4 @@
+[bandit]
+skips: B602,B605,B608
+exclude: app.py
+tests: B101

@@ -1,0 +1,2 @@
+skips: [B602, B605, B608]
+exclude_dirs: [app.py]

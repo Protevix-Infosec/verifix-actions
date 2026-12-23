@@ -19,6 +19,13 @@
 # - the scan job's first step is not the platform gate, its timeouts or
 #   concurrency change, or the report job checks out code;
 # - fixtures.yml (the test workflow) has an unexpected shape;
+# - .github/workflows holds a file this check does not read;
+# - a workflow or a script under verify/ mentions pip, another Python
+#   installer, curl or wget outside the exact commands listed in rule 10, or
+#   verify/ holds an unknown file, or one of them pipes into a shell or an
+#   interpreter;
+# - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
+#   (ADR-0011, ADR-0030 section 6);
 # - actionlint (pinned by version and SHA-256) reports a problem.
 # It also checks ADR-0026 G4: a job without id-token: write has no OIDC
 # request variables.
@@ -345,6 +352,119 @@ jobs:
           n="$(jq '[.jobs.scan.steps[] | select(.id? != "fetch") | .run // "" | select(test("(^|[^[:alnum:]_-])(chmod|tar|curl|wget) "))] | length' "${scan_json}")"
           [[ "${n}" == "0" ]] || fail "scan.yml: only the fetch step may download, extract or chmod"
           echo "release-check: scan supply chain pinned (opengrep ${opengrep_sha256})"
+
+          # 8. Every workflow file is one that this check reads, so no other
+          #    file can hold an unpinned action or an unchecked script.
+          extra="$(find .github/workflows -mindepth 1 ! -path "${scan}" ! -path "${check}" ! -path "${fixtures}" -print -quit)" \
+            || fail "the workflow directory cannot be listed"
+          [[ -z "${extra}" && ! -e .github/actions ]] || fail "an unexpected file in .github/workflows, or a local action"
+
+          # 9. Bandit is for verify jobs only. Its placement is decided by a
+          #    later ADR; until then no part of scan.yml may name it.
+          n="$(jq '[.. | if type == "object" then keys[] elif type == "string" then . else empty end
+            | select(test("bandit|(^|[^[:alnum:]_])pip[0-9.]*[^[:alnum:]_]"; "i"))] | length' "${scan_json}" 2> /dev/null)" \
+            || fail "scan.yml: unexpected shape"
+          [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not use Bandit or pip"
+
+          # 10. Installers and downloads. The workflows and verify/ may mention
+          #     pip, another Python installer, curl or wget only in the exact
+          #     blocks listed below, each exactly once, and in plain comment
+          #     lines (no quote, backquote, dollar or backslash, which could end
+          #     a string or run something). Anything else that has one of these
+          #     words fails, whatever it does. verify/ holds only known files.
+          #     A new command means changing this list in the same review.
+          #     A pipe into a shell or an interpreter fails too.
+          #
+          #     This catches mistakes, not intent: the controls against intent
+          #     are code-owner review and the SHA allow-list.
+          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget'
+          # A single | (or |&), and one of these names before that command ends.
+          piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
+          # only_expected <label> <text file> <blocks file>: the blocks are
+          # whole lines, separated by a line "---".
+          only_expected() {
+            local verdict
+            # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
+            verdict="$(jq -rn --rawfile text "$2" --rawfile blocks "$3" --arg words "${words}" --arg piped "${piped}" '
+              ($blocks | rtrimstr("\n") | if . == "" then [] else split("\n---\n") end) as $blocks
+              | reduce $blocks[] as $block ({text: ("\n" + $text + "\n"), ok: true};
+                  (.text | split("\n" + $block + "\n")) as $parts
+                  | if ($parts | length) == 2 then .text = ($parts | join("\n\n")) else .ok = false end)
+              | if .ok | not then "missing"
+                else [.text | split("\n")[] | select(test("^[ \t]*#[^\"\u0027`$\\\\]*$") | not)]
+                  | if any(.[]; test($words; "i")) then "extra"
+                    elif join("\n") | gsub("\\\\\n"; " ") | test($piped) then "piped"
+                    else "ok" end
+                end' 2> /dev/null)" || fail "$1: could not be checked"
+            case "${verdict}" in
+              ok) ;;
+              missing) fail "$1: an expected install or download command was changed, removed or repeated" ;;
+              piped) fail "$1: a pipe into a shell or an interpreter" ;;
+              *) fail "$1: pip, another installer, curl or wget outside the expected commands" ;;
+            esac
+          }
+          # Every string and key of a workflow, so env values count too.
+          texts='[.. | strings, (objects | keys[])] | .[]'
+
+          jq -r "${texts}" "${scan_json}" > "${work}/scan.text" 2> /dev/null || fail "scan.yml: unexpected shape"
+          cat > "${work}/scan.blocks" << 'BLOCKS'
+            curl --silent --show-error --fail --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-filesize "${max_bytes}" --connect-timeout 10 --max-time 120 \
+              --retry 2 --retry-delay 3 \
+              --output "${file}" "${url}" || fail "${name}_download_failed"
+          ---
+            if token_json="$(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+                  | curl --config - --silent --show-error --fail \
+                      --proto '=https' --tlsv1.2 \
+                      --connect-timeout 10 --max-time 20 \
+                      "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_q}")"; then
+          ---
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "${token}" \
+                | curl --config - --silent --show-error --fail-with-body \
+                    --proto '=https' --tlsv1.2 \
+                    --connect-timeout 10 --max-time 45 \
+                    -H 'Content-Type: application/json' \
+                    --data-binary "@${body}" \
+                    -D "${hdrs}" -o "${resp}" -w '%{http_code}' \
+                    "${VERIFIX_CALLBACK_URL}")"
+          ---
+                echo "::warning::verifix: callback attempt ${attempt} network error (curl ${rc})"
+          BLOCKS
+          only_expected scan.yml "${work}/scan.text" "${work}/scan.blocks"
+
+          n="$(jq '[.jobs[].steps[] | select(.name? == "Policy checks")] | length' "${check_json}" 2> /dev/null)" \
+            || fail "release-check.yml: unexpected shape"
+          [[ "${n}" == "1" ]] || fail "release-check.yml: exactly one step may be named Policy checks"
+          jq -r "del(.jobs.policy.steps[] | select(.name? == \"Policy checks\") | .run) | ${texts}" \
+            "${check_json}" > "${work}/check.text" 2> /dev/null || fail "release-check.yml: unexpected shape"
+          cat > "${work}/check.blocks" << 'BLOCKS'
+          curl --silent --show-error --fail --location --proto '=https' --tlsv1.2 \
+            --max-time 120 -o "${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          BLOCKS
+          only_expected release-check.yml "${work}/check.text" "${work}/check.blocks"
+
+          jq -r "${texts}" "${fixtures_json}" > "${work}/fixtures.text" 2> /dev/null || fail "fixtures.yml: unexpected shape"
+          : > "${work}/fixtures.blocks"
+          only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
+
+          verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
+          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh' ]] \
+            || fail "verify/: only bandit/bandit.ini and bandit/bandit.sh are expected, as regular files"
+          cat verify/bandit/bandit.ini verify/bandit/bandit.sh > "${work}/verify.text" || fail "verify/: cannot be read"
+          cat > "${work}/verify.blocks" << 'BLOCKS'
+            env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
+          ---
+            (cd "${home}" && clean_env "${home}" timeout --kill-after=10 "${BANDIT_INSTALL_TIMEOUT_S}" \
+              "${venv}/bin/python" -I -m pip install --require-hashes --only-binary=:all: --no-deps --isolated \
+              --index-url https://pypi.org/simple/ --no-input --no-cache-dir --disable-pip-version-check \
+              -r "${lock}") > /dev/null 2>&1 || fail "bandit_install_failed"
+          ---
+            (cd "${home}" && clean_env "${home}" "${venv}/bin/python" -I -m pip check --isolated \
+              --disable-pip-version-check) > /dev/null 2>&1 || fail "bandit_lock_incomplete"
+          BLOCKS
+          only_expected verify/ "${work}/verify.text" "${work}/verify.blocks"
 
           echo "release-check: policy checks passed"
 
