@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Shared helpers for tests/unit.sh and tests/e2e.sh. Sourced, not run.
+# Shared helpers for the test scripts. Sourced, not run.
 #
-# The tests never copy logic out of scan.yml: they extract a step's exact
+# The tests never copy logic out of a workflow: they extract a step's exact
 # `run:` text with yq (mikefarah v4, as on the runner image) and run it. A
 # script with a "# ---- verifix: main ----" line is split there: the part
 # above defines functions and constants, the part below is the step's work.

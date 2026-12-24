@@ -56,6 +56,21 @@ Bandit reads source with the parser of the Python it runs on, which is always 3.
 
 A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the four files a verify job will need into one plain tar, with their layout: `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
 
+## Verify workflow (dormant skeleton)
+
+`.github/workflows/verify.yml` will check a proposed fix in the customer's own GitHub Actions (Verifix ADR-0030). **Today it is a dormant skeleton:** no workflow calls it, the caller template does not name it, and a run always ends in failure with `verify_not_available`. It has one job, `verify`, with `contents: read` only:
+
+1. Checks that the runner is Linux X64.
+2. Reads the nonce and the bundle capability from the dispatch event, checks their exact form and masks both in the job log before it prints anything else. It then checks the event, the eight payload fields (`schema_version` 2, `kind` `verify`, `python-3.11` or `python-3.12`) and that the four inputs equal the dispatched values.
+3. Fetches the fix bundle with an empty POST to `https://verifix-cb.protevixinfosec.com/v1/actions/bundle`, a constant baked into the file. It tries again at most 3 times, after 2, 5 and 8 seconds, only when there was no HTTP status or the status was 404 or 5xx, and never after a 200. Redirects are not followed. The bundle is kept only if it is at most 1 MiB and has the dispatched SHA-256. It is not parsed. The step's output is `ok` or `bundle_fetch_failed`.
+4. Fails with `verify_not_available`.
+
+It does not check out code, run an engine, upload results or send a callback, and no job in it can request an OIDC token. Later changes add those parts.
+
+Four things follow Verifix ADR-0035, which is proposed and not accepted, so they may change: that verify is a separate file, the Python-only profiles, the comparison of the inputs with the event, and the `status` output of the fetch step. The retries, including those on 5xx, are an owner decision of 2026-12-24 and are not in an ADR yet. They do not change ADR-0030's single successful fetch.
+
+`release-check` fixes the structure of `verify.yml`, its step names, the fetch command and the last step. It does not check what the platform, validate and fetch scripts do. `tests/verify-workflow.sh` covers that, and `release-check` requires the `unit` job to run it.
+
 ## Releasing
 
 The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes the **manual cross-repo pin check**: the Opengrep and rules SHA-256 pins and the rule-set versions in `scan.yml` must equal Verifix `packages/scanners/engines.json` and `rules-bundle.json`. Verifix issue #203 tracks automating that check. In short:
@@ -77,17 +92,22 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - a job lacks the expected explicit permissions or a timeout, or `runs-on` is not `ubuntu-24.04`;
 - `overwrite: true` is used;
 - an expression appears inside a `run:` script;
-- the caller template drifts;
+- the caller template drifts, or `templates/` holds anything else;
+- a job in `fixtures.yml` is added, removed or renamed, does not run exactly its own test scripts, the triggers of `fixtures.yml` change, or a job name in `release-check.yml` changes;
+- `.github/workflows` holds an unknown file or a link;
 - the scan supply chain drifts:
   - the Opengrep and rules URLs are not the two github.com literals;
   - a pin is not a literal, or the Opengrep pin is not the `engines.json` value;
   - a `chmod` or `tar` comes before the hash check;
   - another scan step downloads, extracts or runs `chmod`;
 - the scan job does not start with the platform gate, the timeouts or concurrency change, or the report job checks out code;
+- `verify.yml` does not have the structure of the dormant skeleton, its bundle URL is not on the callback host, or its step names, fetch command or last step change;
+- `scan.yml` names Bandit or pip outside YAML comments, or names `verify.yml`, the runner bundle, the fix bundle or its capability, also in a comment;
 - actionlint, which is pinned by version and checksum, reports a problem.
 
-`fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml`:
-- unit tests (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
+`fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml` and `verify.yml`:
+- unit tests of `scan.yml` (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
+- tests of the `verify.yml` steps (payload and input checks, masking, the bundle fetch, the last step), in the same `unit` job;
 - a real Opengrep scan of `tests/fixtures/repo`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
@@ -114,9 +134,10 @@ Required repository settings:
 ## Files
 
 - `.github/workflows/scan.yml`: the reusable workflow.
+- `.github/workflows/verify.yml`: the dormant skeleton of the verify workflow. `tests/verify-workflow.sh` tests its steps.
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
-- `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
+- `.github/workflows/fixtures.yml` and `tests/`: tests of the workflow scripts, run against the exact `run:` text in `scan.yml` and `verify.yml`.
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.

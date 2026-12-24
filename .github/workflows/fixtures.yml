@@ -1,17 +1,24 @@
-# fixtures: tests for the scan.yml step scripts, for release-check, for the
-# Bandit script (verify/bandit), which no workflow calls yet, and for the runner
-# bundle (runner-bundle), which is not published or used yet.
+# fixtures: tests for the step scripts of scan.yml and of verify.yml, a
+# dormant skeleton that nothing calls, for release-check, for the Bandit script
+# (verify/bandit), which no workflow calls yet, and for the runner bundle
+# (runner-bundle), which is not published or used yet.
 #
-# The tests run the exact `run:` text of scan.yml (tests/lib.sh extracts it
-# with the runner image's yq), so a change to a script is tested as shipped.
-#   unit                    platform gate, pinned fetch refusals, malicious
-#                           rules bundles, engine stubs, closed results
-#                           fields, parity with the Verifix reference, and the
-#                           report job's v2 body checks.
+# The tests run the exact `run:` text of the two workflows (tests/lib.sh
+# extracts it with the runner image's yq), so a change to a script is tested as
+# shipped.
+#   unit                    scan.yml: platform gate, pinned fetch refusals,
+#                           malicious rules bundles, engine stubs, closed
+#                           results fields, parity with the Verifix reference,
+#                           and the report job's v2 body checks.
+#                           verify.yml (tests/verify-workflow.sh): payload and
+#                           input checks, masking, the bundle fetch with a stub
+#                           and with the real curl against a local TLS server,
+#                           and the last step, which always fails.
 #   e2e                     real download of the pinned Opengrep binary and
 #                           rules asset, and a real scan of tests/fixtures/repo.
-#   release-check-selftest  each release-check supply-chain rule fails on a
-#                           mutated copy of the repository.
+#   release-check-selftest  each release-check supply-chain rule, and each rule
+#                           for verify.yml, fails on a mutated copy of the
+#                           repository.
 #   bandit-unit             the Bandit script with a stub engine: every engine
 #                           problem is an error, refused input, the lock format.
 #   bandit-install          installs the hash-locked Bandit from PyPI in a
@@ -57,6 +64,9 @@ jobs:
 
       - name: Unit tests
         run: bash tests/unit.sh
+
+      - name: Step scripts of verify.yml
+        run: bash tests/verify-workflow.sh
 
   e2e:
     name: e2e
