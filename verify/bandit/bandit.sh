@@ -2,13 +2,21 @@
 # Bandit 1.9.4 for the cross-engine check of a verify job (Verifix ADR-0011,
 # ADR-0020, ADR-0030 sections 6 and 7). Dormant: no workflow calls it yet.
 #
-#   bandit.sh install
+#   bandit.sh install [seconds]
 #       Creates $RUNNER_TEMP/verifix-bandit, a virtual environment holding
 #       exactly requirements/bandit-1.9.4.lock.txt, from PyPI.
-#   bandit.sh run <target dir> <covered.json> <out.json>
+#   bandit.sh run <target dir> <covered.json> <out.json> [seconds]
 #       Scans the whole target. <covered.json> is a JSON array of
 #       repository-relative .py paths. <out.json> must not exist yet, and
 #       neither must <out.json>.part, which holds the document until it is done.
+#
+# [seconds], 1 or more, is for a job with little time left. It lowers the time
+# limit of pip for install and of the Bandit engine for run, and never raises
+# one. The other steps come on top, and not all of them have a limit: the check
+# of the system Python, making the virtual environment and the check of the
+# installed packages have none. So the caller must put its own limit around the
+# whole script, one that ends every process it started: timeout makes process
+# groups of its own.
 #
 # Run both before any repository code runs. Neither one executes repository
 # code or reads its configuration.
@@ -85,6 +93,14 @@ SKIPPED_PREFIX="verifix: bandit skipped: "
 EXCLUDED=(.svn CVS .bzr .hg .git __pycache__ .tox .eggs)
 SYSTEM_PYTHON=/usr/bin/python3
 SYSTEM_FIND=/usr/bin/find
+
+# lower_limit <limit> [seconds]: prints the smaller of the two, or the limit if
+# there is no second argument. Fails unless [seconds] is a whole number from 1:
+# timeout would read 0 as "no limit".
+lower_limit() {
+  [[ $# -eq 1 || "$2" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+  if [[ $# -eq 2 ]] && (( $2 < $1 )); then echo "$2"; else echo "$1"; fi
+}
 
 # clean_env <home> <command...>: nothing from the runner's environment, so no
 # PIP_*, PYTHON* or proxy variable. PIP_CONFIG_FILE=/dev/null makes pip read no
@@ -485,7 +501,8 @@ staged=""
 trap '{ rm -rf -- "${work}" || true; [[ -z "${staged}" ]] || rm -f -- "${staged}" || true; } 2> /dev/null' EXIT
 mkdir "${work}/home"
 case "${1:-} $#" in
-  "install 1")
+  "install 1" | "install 2")
+    BANDIT_INSTALL_TIMEOUT_S="$(lower_limit "${BANDIT_INSTALL_TIMEOUT_S}" "${@:2}")" || fail "bandit_usage"
     [[ ! -e "${venv}" && ! -L "${venv}" ]] || fail "bandit_venv_exists"
     # A failed install leaves nothing behind for a later run to pick up.
     trap 'rm -rf -- "${work}" "${venv}"' EXIT
@@ -493,6 +510,9 @@ case "${1:-} $#" in
     trap 'rm -rf -- "${work}"' EXIT
     echo "verifix: bandit ${BANDIT_VERSION} installed from the hash-locked file"
     ;;
-  "run 4") verify_target "${venv}" "${here}/bandit.ini" "$2" "$3" "$4" "${work}" "${here}/../limits.json" ;;
+  "run 4" | "run 5")
+    BANDIT_TIMEOUT_S="$(lower_limit "${BANDIT_TIMEOUT_S}" "${@:5}")" || fail "bandit_usage"
+    verify_target "${venv}" "${here}/bandit.ini" "$2" "$3" "$4" "${work}" "${here}/../limits.json"
+    ;;
   *) fail "bandit_usage" ;;
 esac

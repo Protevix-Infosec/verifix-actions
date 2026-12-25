@@ -1050,4 +1050,63 @@ fake ok
 ln -s nowhere "${D}/venv"
 install_fake
 expect_code "install_bandit refuses a dangling link" bandit_venv_exists "${D}/log" "${RC}"
+
+echo "# [seconds] can only lower a time limit"
+for case in "600:600" "600 1:1" "600 599:599" "600 600:600" "600 601:600" "600 99999:600" "300 0:" "300 01:" "300 -1:" \
+  "300 1.5:" "300 1s:" "300 100000:" "300 x:" "300 a[0]:"; do
+  # shellcheck disable=SC2086
+  check "lower_limit ${case%:*} gives '${case##*:}'" test "$(fn lower_limit ${case%:*} 2>&1)" == "${case##*:}"
+done
+for value in "" 0 -1 1.5 x "1 " $'1\n'; do
+  fresh
+  RUNNER_TEMP="${RT}" bash "${script}" run "${D}/src" "${D}/covered.json" "${D}/out.json" "${value}" > "${D}/log" 2>&1
+  expect_code "run: '${value//$'\n'/\\n}' seconds" bandit_usage "${D}/log" $?
+  check "run: '${value//$'\n'/\\n}' seconds: no document, and the engine did not run" \
+    test ! -e "${D}/out.json" -a ! -e "${RT}/verifix-bandit/bin/argv"
+  rm -r "${RT}/verifix-bandit"
+  RUNNER_TEMP="${RT}" bash "${script}" install "${value}" > "${D}/log" 2>&1
+  expect_code "install: '${value//$'\n'/\\n}' seconds" bandit_usage "${D}/log" $?
+  check "install: '${value//$'\n'/\\n}' seconds: nothing is left behind" test -z "$(ls "${RT}")"
+done
+# timed_run <mode> <seconds> [text of BANDIT_TIMEOUT_S in a copy of the script]
+timed_run() {
+  fresh
+  echo "$1" > "${RT}/verifix-bandit/bin/mode"
+  cp -R "${repo}/verify" "${D}/tool"
+  [[ -z "${3:-}" ]] || sed -i "s/^BANDIT_TIMEOUT_S=600\$/BANDIT_TIMEOUT_S=$3/" "${D}/tool/bandit/bandit.sh"
+  start=${SECONDS}
+  RUNNER_TEMP="${RT}" bash "${D}/tool/bandit/bandit.sh" run "${D}/src" "${D}/covered.json" "${D}/out.json" "$2" > "${D}/log" 2>&1
+  RC=$?
+  TOOK=$((SECONDS - start))
+}
+timed_run clean 600
+passed_with "run with 600 seconds" 0
+timed_run hang 1
+failed_with "run: an engine that hangs, with 1 second" bandit_timeout
+check "run: and the engine was stopped" test "${TOOK}" -lt 25
+timed_run hang-ignoring-term 1
+failed_with "run: an engine that ignores the signal, with 1 second" bandit_timeout
+timed_run hang 99999 1
+failed_with "run: more seconds do not raise the script's own limit" bandit_timeout
+check "run: more seconds: and the engine was stopped" test "${TOOK}" -lt 25
+# timed_install <seconds> <own limit>: the whole script, with the fake Python.
+timed_install() {
+  fake pip-hangs
+  rm -r "${RT}/verifix-bandit"
+  mkdir "${D}/tool"
+  cp -R "${repo}/verify" "${repo}/requirements" "${D}/tool/"
+  sed -i -e "s|^SYSTEM_PYTHON=.*|SYSTEM_PYTHON='${D}/python'|" \
+    -e "s/^BANDIT_INSTALL_TIMEOUT_S=300\$/BANDIT_INSTALL_TIMEOUT_S=$2/" "${D}/tool/verify/bandit/bandit.sh"
+  start=${SECONDS}
+  RUNNER_TEMP="${RT}" bash "${D}/tool/verify/bandit/bandit.sh" install "$1" > "${D}/log" 2>&1
+  RC=$?
+  TOOK=$((SECONDS - start))
+}
+for case in "1 300" "99999 1"; do
+  # shellcheck disable=SC2086
+  timed_install ${case}
+  expect_code "install: pip hangs, seconds and own limit ${case}" bandit_install_failed "${D}/log" "${RC}"
+  check "install: seconds and own limit ${case}: pip ran and was stopped, and nothing is left behind" test \
+    "$(grep -c -- '-m pip install' "${D}/calls"):$((TOOK < 25)):$(ls "${RT}")" == "1:1:"
+done
 finish

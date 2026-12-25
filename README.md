@@ -56,6 +56,8 @@ The output is first written as `<out.json>.part`. When Bandit reported no error,
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
+Both commands take an optional last argument, a number of seconds, for a job with little time left. It lowers the time limit of pip (300 seconds) or of the Bandit engine (600 seconds) and can never raise it. The other steps come on top, and some of them have no limit of their own, so the caller must put a limit around the whole script.
+
 ## Scripts of the verify job (not in use yet)
 
 These scripts are for the verify job of Verifix ADR-0035. **No workflow calls them.** The code that reads and applies a fix bundle does not exist yet.
