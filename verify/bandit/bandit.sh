@@ -7,7 +7,8 @@
 #       exactly requirements/bandit-1.9.4.lock.txt, from PyPI.
 #   bandit.sh run <target dir> <covered.json> <out.json>
 #       Scans the whole target. <covered.json> is a JSON array of
-#       repository-relative .py paths. <out.json> must not exist yet.
+#       repository-relative .py paths. <out.json> must not exist yet, and
+#       neither must <out.json>.part, which holds the document until it is done.
 #
 # Run both before any repository code runs. Neither one executes repository
 # code or reads its configuration.
@@ -15,31 +16,51 @@
 # Exit 0 means that Bandit reported no error and scanned every covered file and
 # every other .py and .pyw file, except those that are not covered and whose
 # path it excludes by default (see EXCLUDED). Those are the skipped files:
-# <out.json> names and counts them, and the log counts them. On any other exit
-# there is no usable result. No file is written if the arguments, the limits,
-# the covered list or the target are refused, if the target cannot be read, if
-# the installed version is wrong, or if the document itself cannot be made. A
-# special file named like Python, a problem with the engine's run or output, any
-# other file it did not scan, and skipped files over a limit write a document
-# with run_status "error".
+# <out.json> counts them, and the log names and counts them. Files below a
+# directory named exactly .git are Git's own, not files of the repository, so
+# they are neither named nor counted. .github and other names that only contain
+# .git are.
+#
+# On any other exit there is no usable result. No file is written if the
+# arguments, the limits, the covered list or the target are refused, if the
+# target cannot be read or takes too long to walk, if the installed version is
+# wrong, or if the document or the log cannot be written. A special file named
+# like Python, a problem with the engine's run or output, any other file it did
+# not scan, and skipped files over a limit write a document with run_status
+# "error".
 #
 # ../limits.json limits the number of skipped files, the bytes of one name and
-# of all names, and the time to list them (see check_listed). Nothing else sets
-# these limits. Over any of them the run is an error, bandit_skipped_limit: the
-# list is never cut short.
+# of all printed lines, and the time to list them (see check_listed). Nothing
+# else sets these limits. Over any of them the run is an error,
+# bandit_skipped_limit: the list is never cut short.
 #
 # <out.json> is a local, interim format, NOT the callback contract:
-#   {engine, engine_version, run_status: "ok" | "error",
+#   {engine, engine_version, run_status: "ok" | "error", error_code: code | null,
 #    files: [{path, status: "scanned" | "error",
 #             results: [{check_id, cwe, line}]}],
-#    skipped: {count, paths: [path]} | null}
-# It says what Bandit reported. Clean or not clean is decided elsewhere.
-# skipped is null when run_status is "error": what was skipped is not known. In
-# its paths, a backslash, a byte that is not UTF-8 and each byte of a character
-# that is not printable are written as \xHH, so every name can be read back.
+#    skipped_count: integer | null}
+# It says what Bandit reported. Clean or not clean is decided elsewhere. It has
+# no name of a skipped file. skipped_count is null when run_status is "error":
+# what was skipped is not known. error_code is null when run_status is "ok".
+# Otherwise it is the code in the log, one of:
+#   bandit_special_file, bandit_timeout, bandit_killed, bandit_crashed,
+#   bandit_internal_error, bandit_output_invalid, bandit_file_skipped,
+#   bandit_exit_mismatch, bandit_file_not_scanned, bandit_skipped_limit
 #
-# Logs carry fixed codes and counts only. Bandit's output holds source text and
-# file names, so it stays in a private directory that is removed on exit.
+# Logs carry fixed codes and counts, with one exception: after a run that is
+# ok, one line for each skipped file (see SKIPPED_PREFIX and check_listed).
+# Nothing is printed until every limit has passed and the document is written, as
+# <out.json>.part. Its rename to <out.json> is the last step of a run that is ok,
+# so whatever stops the script before that, even SIGKILL, leaves no <out.json>.
+# The counts line comes before that step and so does not say that the run is ok:
+# the exit code and <out.json> do. If the log or that rename fails, names may
+# already be in the log, but there is no document. The caller must require exit 0
+# and open only <out.json> itself, never the .part file. An error document is put
+# in place first, and then its code is printed.
+#
+# Names of covered files, results and source never go to the log. Bandit's output
+# holds source text and file names, so it stays in a private directory that is
+# removed before the script ends.
 #
 # Functions are above the "verifix: main" line, so that tests can source them.
 set -euo pipefail
@@ -51,6 +72,12 @@ BANDIT_INSTALL_TIMEOUT_S=300
 BANDIT_MAX_OUTPUT_BYTES=268435456
 # The engine's address space. A runner has 16 GiB of memory.
 BANDIT_MAX_MEMORY_KIB=8388608
+# Each of the two walks of the target before the engine starts. The same value
+# as skipped_seconds, which limits the third walk. A tree of 1,000,000 files
+# takes about a second.
+BANDIT_WALK_TIMEOUT_S=30
+# Starts the log line of a skipped file. A name follows it.
+SKIPPED_PREFIX="verifix: bandit skipped: "
 # Bandit 1.9.4 skips, without an error, every path that has one of these
 # strings anywhere (its core/constants.py). It also skips a path that holds the
 # literal text "*.egg". That is not ordinary, so it is not listed here, and a
@@ -239,16 +266,22 @@ print(*(limits[key] for key in bounds))
 # exclude. It says nothing about a file it could not reach, for example below a
 # path that is too long. find walks with relative names, so it has no such
 # limit. Names are compared as bytes. The excluded ones that Bandit did not list
-# are printed as a JSON array, escaped as the header says. They are no error:
-# .github holds Python files in many ordinary repositories, and check_output
-# refuses a covered one.
+# are no error: .github holds Python files in many ordinary repositories, and
+# check_output refuses a covered one. find does not enter a directory named
+# exactly .git: Git tracks no path with such a part.
+#
+# Prints the number of skipped files on the first line, then the finished log
+# line of each, sorted by the bytes of the name before escaping. The scanned
+# repository chooses the names, and GitHub reads commands from the log: "::" at
+# the start of a line, "##[" anywhere in one. So only ASCII letters, digits and
+# . _ - / stay as they are, and every other byte is written as \xHH. No command,
+# line break or invisible character is left, and every name can be read back.
 #
 # The skipped files have four limits. A value at its limit passes:
 #   files        how many there are.
 #   name bytes   one repository-relative name, without "./", before escaping.
-#   total bytes  the sum over all names of the UTF-8 bytes of the escaped name,
-#                plus 1 each for a separator. The quotes and backslashes that
-#                JSON adds are not counted.
+#   total bytes  all the log lines: SKIPPED_PREFIX, the escaped name and the
+#                line feed of each.
 #   seconds      wall time for all of this function's work.
 # It stops at the first problem it meets. Exit codes: 0 with the whole list; 3
 # over one of the first three limits; 124, from timeout, over the last; 137 if
@@ -257,21 +290,25 @@ print(*(limits[key] for key in bounds))
 # Only the output of exit 0 may be used.
 #
 # find is a child of the Python process, so timeout ends both: it signals their
-# process group. If that is enough, it returns 124 whatever they return.
+# process group. If that is enough, it returns 124 whatever they return. The
+# handler makes Python kill find before it ends, in case find ignores the signal.
+# It is set only after the JSON is read: a handler has to wait for that, and the
+# default action does not.
 check_listed() {
   (cd "$3" && clean_env "$3" timeout --kill-after=5 "$7" "${SYSTEM_PYTHON}" -I -c '
-import json, os, subprocess, sys
-raw, root, find, files, name_bytes, total_bytes, *excluded = map(os.fsencode, sys.argv[1:])
+import json, os, signal, subprocess, sys
+raw, root, find, files, name_bytes, total_bytes, prefix, *excluded = map(os.fsencode, sys.argv[1:])
 files, name_bytes, total_bytes = int(files), int(name_bytes), int(total_bytes)
 with open(raw, "rb") as file:
     listed = {os.fsencode(name) for name in json.load(file)["metrics"]}
-def escape(char):
-    if char.isprintable() and char != "\\":
-        return char
-    return "".join("\\x%02x" % byte for byte in os.fsencode(char))
+plain = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-/"
+def escape(name):
+    return b"".join(b"%c" % byte if byte in plain else b"\\x%02x" % byte for byte in name)
 skipped, total, rest = [], 0, b""
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 walk = subprocess.Popen(
-    [find, ".", "(", "-name", "*.py", "-o", "-name", "*.pyw", ")", "!", "-xtype", "d", "-print0"],
+    [find, ".", "-type", "d", "-name", ".git", "-prune", "-o",
+     "(", "-name", "*.py", "-o", "-name", "*.pyw", ")", "!", "-xtype", "d", "-print0"],
     cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 try:
     while chunk := os.read(walk.stdout.fileno(), 65536):
@@ -284,57 +321,93 @@ try:
             name = name[2:]
             if len(skipped) >= files or len(name) > name_bytes:
                 sys.exit(3)
-            escaped = "".join(map(escape, os.fsdecode(name)))
-            total += len(escaped.encode()) + 1
+            line = prefix + escape(name) + b"\n"
+            total += len(line)
             if total > total_bytes:
                 sys.exit(3)
-            skipped.append(escaped)
+            skipped.append((name, line))
     if rest or walk.wait() != 0:
         sys.exit(1)
 finally:
     walk.kill()
     walk.wait()
-print(json.dumps(sorted(skipped)))
-' "$1" "$2" "${SYSTEM_FIND}" "$4" "$5" "$6" "${EXCLUDED[@]}") 2> /dev/null
+sys.stdout.buffer.write(b"%d\n" % len(skipped) + b"".join(line for _, line in sorted(skipped)))
+' "$1" "$2" "${SYSTEM_FIND}" "$4" "$5" "$6" "${SKIPPED_PREFIX}" "${EXCLUDED[@]}") 2> /dev/null
 }
 
-# write_result <raw or ""> <root> <covered> <skipped or ""> <out>: the interim
-# document. <skipped> is the output of check_listed. With no raw file, the run
-# and every covered file have status error, and skipped is null.
+# write_result <ok or error code> <raw> <root> <covered> <skipped> <out>: the
+# interim document. <skipped> is the output of check_listed. It is refused if
+# its count is not its number of lines, or if a line is not safe to print.
+# With an error code, <raw> and <skipped> are not read: the run and every
+# covered file have status error, and skipped_count is null.
 write_result() {
-  local raw="$1" root="$2" covered="$3" skipped="$4" out="$5"
-  jq -n -c --arg version "${BANDIT_VERSION}" --arg root "${root}/" --slurpfile covered "${covered}" \
-    --slurpfile raw "${raw:-/dev/null}" --slurpfile skipped "${skipped:-/dev/null}" '
-    ($raw | length == 1) as $ok
+  local code="$1" raw="$2" root="$3" covered="$4" skipped="$5" out="$6"
+  if [[ "${code}" != "ok" ]]; then
+    raw=/dev/null
+    skipped=/dev/null
+  fi
+  jq -n -c --arg version "${BANDIT_VERSION}" --arg code "${code}" --arg root "${root}/" \
+    --arg prefix "${SKIPPED_PREFIX}" --slurpfile covered "${covered}" --slurpfile raw "${raw}" \
+    --rawfile skipped "${skipped}" '
+    ($code == "ok") as $ok
+    | ($skipped | split("\n")) as $lines
+    | (($lines | length) - 2) as $count
+    | if $ok then
+        if ($raw | length) != 1 then error("raw")
+        elif $count < 0 or $lines[-1] != "" or $lines[0] != ($count | tostring) then error("skipped")
+        elif all($lines[1:-1][]; startswith($prefix)
+          and (ltrimstr($prefix) | test("\\A[A-Za-z0-9._/\\\\-]+\\z"))) | not then error("skipped")
+        else . end
+      elif $code | test("\\Abandit_[a-z_]+\\z") | not then error("code")
+      else . end
     | (if $ok then $raw[0].results else [] end
         | map({path: (.filename | ltrimstr($root)),
                result: {check_id: .test_id, cwe: (.issue_cwe.id // null), line: .line_number}})
         | group_by(.path) | map({key: .[0].path, value: (map(.result) | unique_by([.line, .check_id, .cwe]))})
         | from_entries) as $by_path
     | {engine: "bandit", engine_version: $version, run_status: (if $ok then "ok" else "error" end),
+       error_code: (if $ok then null else $code end),
        files: ($covered[0] | sort | map({path: ., status: (if $ok then "scanned" else "error" end),
                                          results: ($by_path[.] // [])})),
-       skipped: (if $ok | not then null
-                 elif $skipped | length == 1 and (.[0] | type == "array") then {count: ($skipped[0] | length), paths: $skipped[0]}
-                 else error("skipped") end)}
+       skipped_count: (if $ok then $count else null end)}
   ' > "${out}" 2> /dev/null
+}
+
+# walk_target <find arguments...>: find, with a time limit. Standard input is
+# /dev/null, as it is for the engine, so a link to /dev/stdin looks the same.
+walk_target() {
+  timeout --kill-after=5 "${BANDIT_WALK_TIMEOUT_S}" find "$@" < /dev/null
+}
+
+# check_walk <exit code of walk_target>: a walk that did not end by itself
+# without an error has not seen the whole target, so the target is refused.
+check_walk() {
+  case "$1" in
+    0) ;;
+    124) fail "bandit_target_timeout" ;;
+    *) fail "bandit_target_unreadable" ;;
+  esac
 }
 
 # verify_target <venv> <ini> <target> <covered.json> <out.json> <work> <limits.json>
 verify_target() {
-  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc limits
+  local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc limits summary
   limits="$(read_limits "$7" "${work}/home")" || fail "bandit_limits_invalid"
   read -r -a limits <<< "${limits}"
-  [[ ! -e "${out}" && ! -L "${out}" ]] || fail "bandit_output_exists"
+  [[ ! -e "${out}" && ! -L "${out}" && ! -e "${out}.part" && ! -L "${out}.part" ]] || fail "bandit_output_exists"
   real="$(realpath -e -- "${target}" 2> /dev/null)" || fail "bandit_target_invalid"
   [[ -d "${real}" && "${work}/" != "${real%/}/"* ]] || fail "bandit_target_invalid"
   check_covered "${covered}" "${real}" "${work}/covered.json"
   check_bandit "${venv}" "${work}/home"
   # Bandit skips a directory it cannot list without an error.
-  find "${real}" -print0 > /dev/null 2>&1 || fail "bandit_target_unreadable"
+  rc=0
+  { walk_target "${real}" -print0 > /dev/null; } 2> /dev/null || rc=$?
+  check_walk "${rc}"
   # A device, FIFO or socket, or a link to one, may never end when read.
-  special="$(find "${real}" \( -name '*.py' -o -name '*.pyw' \) -xtype b,c,p,s -printf x -quit < /dev/null 2> /dev/null)" \
-    || fail "bandit_target_unreadable"
+  rc=0
+  { special="$(walk_target "${real}" \( -name '*.py' -o -name '*.pyw' \) -xtype b,c,p,s -printf x -quit)"; } \
+    2> /dev/null || rc=$?
+  check_walk "${rc}"
   # Bandit applies its excluded strings to the part of the path above the
   # target too: all of /work/user.github.io, for example. This link gives it a
   # path without them. A covered file whose own path has one is not scanned,
@@ -355,7 +428,7 @@ verify_target() {
         rc=0
         # If the subshell in check_listed is killed, this shell itself says so,
         # with the text of the script.
-        { check_listed "${work}/raw.json" "${work}/target" "${work}/home" "${limits[@]}" > "${work}/skipped.json"; } 2> /dev/null || rc=$?
+        { check_listed "${work}/raw.json" "${work}/target" "${work}/home" "${limits[@]}" > "${work}/skipped.txt"; } 2> /dev/null || rc=$?
         case "${rc}" in
           0) ;;
           3 | 124) code=bandit_skipped_limit ;;
@@ -364,16 +437,38 @@ verify_target() {
       fi
     fi
   fi
-  if [[ "${code}" == "ok" ]]; then
-    write_result "${work}/raw.json" "${work}/target" "${work}/covered.json" "${work}/skipped.json" "${work}/result.json" \
-      || fail "bandit_result_failed"
-  else
-    write_result "" "${work}/target" "${work}/covered.json" "" "${work}/result.json" || fail "bandit_result_failed"
+  write_result "${code}" "${work}/raw.json" "${work}/target" "${work}/covered.json" "${work}/skipped.txt" \
+    "${work}/result.json" || fail "bandit_result_failed"
+  # Next to <out.json>, so on the same file system: the rename is one step.
+  # Something may be there since the first check. noclobber refuses a file and a
+  # link, but would open a device or a FIFO. The exit trap deletes ${staged}, so
+  # it is set only once the redirection has created the file.
+  [[ ! -e "${out}.part" || -f "${out}.part" ]] || fail "bandit_result_failed"
+  set -C
+  { { staged="${out}.part"; cat -- "${work}/result.json"; } > "${out}.part"; } 2> /dev/null || fail "bandit_result_failed"
+  set +C
+  if [[ "${code}" != "ok" ]]; then
+    mv -T -- "${staged}" "${out}" 2> /dev/null || fail "bandit_result_failed"
+    staged=""
+    fail "${code}"
   fi
-  mv -T -- "${work}/result.json" "${out}" 2> /dev/null || fail "bandit_result_failed"
-  [[ "${code}" == "ok" ]] || fail "${code}"
-  echo "verifix: bandit ${BANDIT_VERSION} ok, $(jq -r \
-    '"\(.files | length) covered files, \([.files[].results[]] | length) results, \(.skipped.count) skipped files"' "${out}")"
+  summary="$(jq -r '"\(.files | length) covered files, \([.files[].results[]] | length) results, \(.skipped_count) skipped files"' \
+    "${staged}" 2> /dev/null)" || fail "bandit_result_failed"
+  # tail copies the finished lines of check_listed, after the count. The log is
+  # the only place that names these files, so without it there is no result. A
+  # reader that has gone away is then an error like any other, not a signal.
+  trap '' PIPE
+  { tail -n +2 -- "${work}/skipped.txt" && echo "verifix: bandit ${BANDIT_VERSION}: ${summary}"; } 2> /dev/null \
+    || fail "bandit_result_failed"
+  # Before the rename, so that nothing is left to do after it. If this fails, the
+  # exit trap tries again.
+  rm -rf -- "${work}" 2> /dev/null || true
+  # From here TERM, INT and HUP, the signals a cancelled job may send, no longer
+  # end the script. Others still can, also just after the rename, so the caller
+  # must still require exit 0, and must open only the exact final name.
+  trap '' TERM INT HUP
+  mv -T -- "${staged}" "${out}" 2> /dev/null || fail "bandit_result_failed"
+  staged=""
 }
 
 # ---- verifix: main ----
@@ -384,7 +479,10 @@ venv="${RUNNER_TEMP}/verifix-bandit"
 # Digits only: a random name could contain a string Bandit excludes.
 work="${RUNNER_TEMP}/verifix-bandit-work.$$"
 mkdir -m 0700 -- "${work}" 2> /dev/null || fail "bandit_temp_invalid"
-trap 'rm -rf -- "${work}"' EXIT
+# Set by verify_target while a .part file that it created is there. The trap also
+# runs on a signal. A cleanup that fails does not change the exit code.
+staged=""
+trap '{ rm -rf -- "${work}" || true; [[ -z "${staged}" ]] || rm -f -- "${staged}" || true; } 2> /dev/null' EXIT
 mkdir "${work}/home"
 case "${1:-} $#" in
   "install 1")

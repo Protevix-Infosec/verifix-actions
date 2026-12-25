@@ -49,13 +49,29 @@ own_limits() {
 limits() {
   printf '{"skipped_files":%s,"skipped_name_bytes":%s,"skipped_total_bytes":%s,"skipped_seconds":%s}\n' "$@"
 }
-# failed_with <name> <code>: the code is all the log holds, and the document
-# names covered files only.
+# failed_with <name> <code>: the code is all the log holds, and the document has
+# the same code and names covered files only.
 failed_with() {
   check "$1: $2, and nothing else in the log" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: $2"
-  check "$1: the document says error, and names no other file" jq -e '. == {engine: "bandit", engine_version: "1.9.4",
-    run_status: "error", files: [{path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}],
-    skipped: null}' "${D}/out.json"
+  check "$1: the document has the code, and names no other file" jq -e --arg code "$2" '. == {engine: "bandit", engine_version: "1.9.4",
+    run_status: "error", error_code: $code, files: [{path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}],
+    skipped_count: null}' "${D}/out.json"
+}
+# passed_with <name> <results> [escaped name...]: the run is ok, the log is one
+# line for each name and the counts, byte for byte, and the document has the
+# number of names but none of them.
+passed_with() {
+  local name="$1" results="$2"
+  shift 2
+  {
+    [[ $# -eq 0 ]] || printf 'verifix: bandit skipped: %s\n' "$@"
+    echo "verifix: bandit 1.9.4: $(jq length "${D}/covered.json") covered files, ${results} results, $# skipped files"
+  } > "${D}/want"
+  check "${name}: ok, and exactly these names in the log" bash -c '[[ "$1" -eq 0 ]] && cmp "$2" "$3"' _ "${RC}" "${D}/want" "${D}/log"
+  check "${name}: the document counts them and names covered files only" jq -e --argjson count $# --slurpfile covered "${D}/covered.json" '
+    keys == ["engine", "engine_version", "error_code", "files", "run_status", "skipped_count"]
+    and .run_status == "ok" and .error_code == null and .skipped_count == $count
+    and [.files[].path] == ($covered[0] | sort) and all(.files[]; keys == ["path", "results", "status"])' "${D}/out.json"
 }
 
 echo "# Pinned files"
@@ -76,10 +92,10 @@ echo "# A clean run and a run with results"
 fresh
 run_stub clean
 check "clean: exit 0" test "${RC}" -eq 0
-check "clean: exact document" jq -e '. == {engine: "bandit", engine_version: "1.9.4", run_status: "ok", files: [
+check "clean: exact document" jq -e '. == {engine: "bandit", engine_version: "1.9.4", run_status: "ok", error_code: null, files: [
   {path: "a.py", status: "scanned", results: []}, {path: "pkg/b.py", status: "scanned", results: []}],
-  skipped: {count: 0, paths: []}}' "${D}/out.json"
-check "clean: one log line" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results, 0 skipped files"
+  skipped_count: 0}' "${D}/out.json"
+check "clean: one log line" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4: 2 covered files, 0 results, 0 skipped files"
 check "the arguments are exactly those of engines.json" test "$(cat "${RT}/verifix-bandit/bin/argv")" \
   == "$(printf '%s\n' -I "${RT}/verifix-bandit/bin/bandit" -r -f json -q --ignore-nosec --ini "${repo}/verify/bandit/bandit.ini" \
     "$(tail -n 1 "${RT}/verifix-bandit/bin/argv")")"
@@ -99,7 +115,7 @@ check "findings: only id, CWE and line, duplicates merged, unknown CWE null" jq 
   {path: "a.py", status: "scanned", results: [{check_id: "B101", cwe: null, line: 1}, {check_id: "B608", cwe: 89, line: 3}]},
   {path: "pkg/b.py", status: "scanned", results: [{check_id: "B602", cwe: 78, line: 9}]}])' "${D}/out.json"
 check "findings: no source or message in the document" bash -c '! grep -q VFXCANARY "$1"' _ "${D}/out.json"
-check "findings: counts only in the log" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4 ok, 2 covered files, 3 results, 0 skipped files"
+check "findings: counts only in the log" test "$(cat "${D}/log")" == "verifix: bandit 1.9.4: 2 covered files, 3 results, 0 skipped files"
 fresh
 echo '["a.py"]' > "${D}/covered.json"
 run_stub uncovered-finding
@@ -115,11 +131,8 @@ while read -r mode code; do
   mkdir "${D}/src/.github"
   echo 'x = 1' > "${D}/src/.github/VFXCANARY.py"
   run_stub "${mode}"
-  expect_code "${mode} is ${code}" "${code}" "${D}/log" "${RC}"
-  check "${mode}: the document says error, with no results and skipped files unknown" jq -e '.run_status == "error" and .files == [
-    {path: "a.py", status: "error", results: []}, {path: "pkg/b.py", status: "error", results: []}]
-    and has("skipped") and .skipped == null' "${D}/out.json"
-  check "${mode}: no name, path or source in the log" no_canary
+  # The skipped file is there, but an error names nothing.
+  failed_with "${mode}" "${code}"
 done << 'MODES'
 exit-2 bandit_crashed
 segfault bandit_crashed
@@ -224,26 +237,217 @@ for d in .github .tox/x/lib __pycache__ .gitlab CVS .svn .bzr .hg .eggs; do
   mkdir -p "${D}/src/${d}"
   echo 'x = 1' > "${D}/src/${d}/tool.py"
   run_stub clean
-  check "an uncovered file under ${d}, which Bandit excludes, does not fail the run" test "${RC}" -eq 0
-  check "and it is named and counted" jq -e --arg f "${d}/tool.py" '.skipped == {count: 1, paths: [$f]}' "${D}/out.json"
+  passed_with "an uncovered file under ${d}, which Bandit excludes" 0 "${d}/tool.py"
   rm "${D}/out.json"
   echo "[\"${d}/tool.py\"]" > "${D}/covered.json"
   run_stub clean
   expect_code "a covered file under ${d}" bandit_file_not_scanned "${D}/log" "${RC}"
-  check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${D}/out.json"
+  check "and its document does not say what was skipped" jq -e '.run_status == "error" and .error_code == "bandit_file_not_scanned"
+    and has("skipped_count") and .skipped_count == null' "${D}/out.json"
 done
+
+echo "# The names of skipped files in the log"
+# In the order of the bytes of the names. What the engine listed is not there.
 fresh
 mkdir -p "${D}/src/.github/dir.py" "${D}/src/my.github.io"
-odd=($'\xff.py' $'\xed\xa0\x80.py' $'a\nVFXCANARY.py' $'\x1b[2J.py' $'\xc2\x85.py' $'\xe2\x80\xae.py' 'back\xff.py' 'q"%s.py' $'caf\xc3\xa9.py' '-rf .pyw' .py)
+odd=($'\r::error::x.py' $'\x1b[2J.py' ' sp.py' '##[error]x.py' '$(id)*.py' '%0A::stop.py' '-rf .pyw' .py '::error::VFXCANARY.py'
+  $'a\nVFXCANARY.py' $'a\n::error::x.py' 'back\xff.py' $'caf\xc3\xa9.py' 'q"%s.py' $'\xc2\x85.py' $'\xe2\x80\xae.py' $'\xed\xa0\x80.py' $'\xee\x80\x80.py'
+  $'\xf0\x9f\x98\x80.py' $'\xff.py')
+want=('\x0d\x3a\x3aerror\x3a\x3ax.py' '\x1b\x5b2J.py' '\x20sp.py' '\x23\x23\x5berror\x5dx.py' '\x24\x28id\x29\x2a.py' '\x250A\x3a\x3astop.py'
+  '-rf\x20.pyw' '.py' '\x3a\x3aerror\x3a\x3aVFXCANARY.py' 'a\x0a\x3a\x3aerror\x3a\x3ax.py' 'a\x0aVFXCANARY.py' 'back\x5cxff.py' 'caf\xc3\xa9.py'
+  'q\x22\x25s.py' '\xc2\x85.py' '\xe2\x80\xae.py' '\xed\xa0\x80.py' '\xee\x80\x80.py' '\xf0\x9f\x98\x80.py' '\xff.py')
 for f in "${odd[@]}"; do echo 'x = 1' > "${D}/src/.github/${f}"; done
 echo 'x = 1' | tee "${D}/src/.github/listed.py" "${D}/src/.github/notes.txt" > "${D}/src/my.github.io/x.py"
 run_stub lists-excluded
-check "odd names: the run is ok" test "${RC}" -eq 0
-check "every skipped file is named, odd names escaped, and one that the engine listed is not" jq -e '.skipped == {count: 12, paths: (([
-  "\\xff.py", "\\xed\\xa0\\x80.py", "a\\x0aVFXCANARY.py", "\\x1b[2J.py", "\\xc2\\x85.py", "\\xe2\\x80\\xae.py", "back\\x5cxff.py",
-  "q\"%s.py", "caf\u00e9.py", "-rf .pyw", ".py"] | map(".github/" + .)) + ["my.github.io/x.py"] | sort)}' "${D}/out.json"
-check "and the log only counts them" test "$(cat "${D}/log")" \
-  == "verifix: bandit 1.9.4 ok, 2 covered files, 0 results, 12 skipped files"
+passed_with "odd names" 0 "${want[@]/#/.github/}" "my.github.io/x.py"
+check "odd names: the log is ASCII, and has no text that starts a workflow command" bash -c \
+  '! LC_ALL=C grep -qa "[^ -~]" "$1" && ! grep -qF -e "::" -e "##[" "$1"' _ "${D}/log"
+fresh
+mkdir "${D}/src/.github"
+/usr/bin/python3 -I -c '
+import os, sys
+os.chdir(sys.argv[1])
+for byte in set(range(1, 256)) - {ord("/")}:
+    open(b"a%c.py" % byte, "w").close()
+' "${D}/src/.github"
+run_stub clean
+check "every byte that a name can hold: the names can be read back, in order, and only the plain ones are as they were" \
+  /usr/bin/python3 -I -c '
+import os, re, sys
+lines = open(sys.argv[1], "rb").read().split(b"\n")
+start = b"verifix: bandit skipped: .github/"
+assert lines[-1] == b"" and lines[-2].endswith(b" 254 skipped files") and all(line.startswith(start) for line in lines[:-2])
+names = [line[len(start):] for line in lines[:-2]]
+assert [re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), name) for name in names] == sorted(os.listdir(os.fsencode(sys.argv[2])))
+assert sorted(name[1:-3] for name in names if len(name) == 5) == sorted(re.findall(rb"[A-Za-z0-9._-]", bytes(range(256))))
+' "${D}/log" "${D}/src/.github"
+# Git tracks nothing below a directory named .git, at any depth. Any other name
+# with .git in it is ordinary, and so is a file or a link with exactly that name.
+fresh
+mkdir -p "${D}/src/.git/refs/heads" "${D}/src/pkg/.git" "${D}/src/.github" "${D}/src/x.git" "${D}/src/.gitx" "${D}/src/.hg/sub"
+touch "${D}/src/.git/x.py" "${D}/src/.git/refs/heads/fix.py" "${D}/src/pkg/.git/y.pyw" "${D}/src/.hg/.git" \
+  "${D}/src/.github/x.py" "${D}/src/x.git/x.py" "${D}/src/.gitx/x.py" "${D}/src/.hg/x.py" "${D}/src/.hg/sub/x.py"
+ln -s ../../.github "${D}/src/.hg/sub/.git"
+run_stub clean
+passed_with "files below .git" 0 .github/x.py .gitx/x.py .hg/sub/x.py .hg/x.py x.git/x.py
+rm "${D}/out.json"
+echo '[".git/x.py"]' > "${D}/covered.json"
+run_stub clean
+expect_code "a covered file below .git" bandit_file_not_scanned "${D}/log" "${RC}"
+# Bandit does not exclude .GIT, so a file there that it did not list is missing.
+fresh
+mkdir "${D}/src/.GIT"
+touch "${D}/src/.GIT/x.py"
+run_stub clean
+failed_with "a file below .GIT" bandit_file_not_scanned
+
+echo "# The document is put in place last, and only after the whole log"
+# ready: a target with a skipped file, for the runs below. They set PATH to put
+# D/bin first, where some have a stub in place of tail.
+ready() {
+  fresh
+  mkdir "${D}/src/.github" "${D}/bin"
+  touch "${D}/src/.github/VFXCANARY.py"
+  echo clean > "${RT}/verifix-bandit/bin/mode"
+}
+# to_stdout: the whole script, printing to this function's standard output.
+to_stdout() {
+  PATH="${D}/bin:${PATH}" RUNNER_TEMP="${RT}" exec bash "${script}" run "${D}/src" "${D}/covered.json" "${D}/out.json" 2> /dev/null
+}
+# tail_stub <script>
+tail_stub() {
+  printf '#!/bin/bash\n%s\n' "$1" > "${D}/bin/tail"
+  chmod 755 "${D}/bin/tail"
+}
+# nothing_left <name>: no document, no part of one and no private directory.
+nothing_left() {
+  check "$1: fails" test "${RC}" -ne 0
+  check "$1: no document" test ! -e "${D}/out.json" -a ! -L "${D}/out.json"
+  check "$1: nothing else is left" test "$(ls -d "${D}"/out.json* 2> /dev/null):$(ls "${RT}")" == ":verifix-bandit"
+}
+ready
+RUNNER_TEMP="${RT}" bash "${script}" run "${D}/src" "${D}/covered.json" "${D}/none/out.json" > "${D}/log" 2>&1
+check "a document that cannot be written: the code, and no name" test "$?:$(cat "${D}/log")" == "1:::error::verifix: bandit_result_failed"
+for left in "a skipped file" "no skipped file"; do
+  (to_stdout > /dev/full)
+  RC=$?
+  nothing_left "a full log, with ${left}"
+  # The reader is gone long before the script prints.
+  (to_stdout) | true
+  RC=${PIPESTATUS[0]}
+  nothing_left "a log without a reader, with ${left}"
+  check "a log without a reader, with ${left}: an error, not a signal" test "${RC}" -eq 1
+  rm -f "${D}/src/.github/VFXCANARY.py"
+done
+# The reader takes one line and leaves. The stub gives it the time to.
+ready
+tail_stub '/usr/bin/tail "$@"; rc=$?; sleep 1; exit "${rc}"'
+(to_stdout) | head -n 1 > "${D}/log"
+RC=${PIPESTATUS[0]}
+nothing_left "a reader that leaves before the counts"
+check "a reader that leaves before the counts: it had the name" test "$(cat "${D}/log")" == "verifix: bandit skipped: .github/VFXCANARY.py"
+ready
+tail_stub 'exit 1'
+run_with_stub() {
+  (to_stdout) > "${D}/log"
+  RC=$?
+}
+run_with_stub
+nothing_left "names that cannot be printed"
+check "names that cannot be printed: only the code" test "$(cat "${D}/log")" == "::error::verifix: bandit_result_failed"
+# While the names are printed there is no document yet, only its part.
+ready
+tail_stub "ls -d '${D}'/out.json* > '${D}/during'; exec /usr/bin/tail \"\$@\""
+run_with_stub
+check "during the names there is only the .part file" test "$(cat "${D}/during")" == "${D}/out.json.part"
+check "and at the end only the document" test "${RC}:$(ls -d "${D}"/out.json*)" == "0:${D}/out.json"
+# A rename that fails: the log has the code, and never said that the run was ok.
+ready
+tail_stub "mkdir '${D}/out.json'; exec /usr/bin/tail \"\$@\""
+run_with_stub
+check "a rename that fails: the counts do not claim success, and the code follows" test "${RC}:$(cat "${D}/log")" == "1:$(printf '%s\n' \
+  "verifix: bandit skipped: .github/VFXCANARY.py" "verifix: bandit 1.9.4: 2 covered files, 0 results, 1 skipped files" \
+  "::error::verifix: bandit_result_failed")"
+check "a rename that fails: nothing is left" test -z "$(ls "${D}/out.json"; ls -d "${D}"/out.json.* 2> /dev/null)"
+# A signal during the last step: either no document, or exit 0 with it.
+ready
+printf '#!/bin/bash\nfor signal in TERM INT HUP; do kill -s "${signal}" "${PPID}"; done\nsleep 1\nexec /usr/bin/mv "$@"\n' > "${D}/bin/mv"
+chmod 755 "${D}/bin/mv"
+run_with_stub
+passed_with "signals during the rename" 0 .github/VFXCANARY.py
+# Cleaning up. The private directory is gone before the rename, and a cleanup
+# that fails does not turn a run that is ok into an error.
+ready
+printf '#!/bin/bash\nls %q > %q\nexec /usr/bin/mv "$@"\n' "${RT}" "${D}/during" > "${D}/bin/mv"
+chmod 755 "${D}/bin/mv"
+run_with_stub
+passed_with "a run that looks at its last step" 0 .github/VFXCANARY.py
+check "the private directory is gone before the rename" test "$(cat "${D}/during")" == "verifix-bandit"
+ready
+printf '#!/bin/bash\nexit 1\n' > "${D}/bin/rm"
+chmod 755 "${D}/bin/rm"
+run_with_stub
+passed_with "a cleanup that fails" 0 .github/VFXCANARY.py
+# Something at the .part path that was not there at the first check: the engine
+# puts it there. It is not followed, changed or deleted.
+while IFS=$'\t' read -r name plant; do
+  for mode in clean exit-2; do
+    ready
+    echo keep > "${D}/victim"
+    printf '#!/bin/bash\n[[ "$3" == --version ]] || (cd %q && %s && stat -c "%%i %%F" out.json.part > planted)\nexec bash "$(dirname "$0")/stub" "$@"\n' "${D}" "${plant}" > "${D}/wrapper"
+    mv "${RT}/verifix-bandit/bin/python" "${RT}/verifix-bandit/bin/stub"
+    mv "${D}/wrapper" "${RT}/verifix-bandit/bin/python"
+    chmod 755 "${RT}/verifix-bandit/bin/python"
+    echo "${mode}" > "${RT}/verifix-bandit/bin/mode"
+    (to_stdout) > "${D}/log" &
+    pid=$!
+    # A script that opens the FIFO would wait here for good.
+    (sleep 15; kill -KILL "${pid}") 2> /dev/null &
+    guard=$!
+    wait "${pid}" 2> /dev/null
+    RC=$?
+    kill "${guard}" 2> /dev/null
+    check "${name} planted at .part, ${mode}: exit 1 and only the code" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: bandit_result_failed"
+    # Its inode is the one the engine saw.
+    check "${name} planted at .part, ${mode}: it is still there, and no document" test \
+      "$(stat -c '%i %F' "${D}/out.json.part")" == "$(cat "${D}/planted")" -a -s "${D}/planted" -a ! -e "${D}/out.json"
+    check "${name} planted at .part, ${mode}: its target is as it was" test "$(cat "${D}/victim"):$(ls "${D}/new" 2> /dev/null)" == "keep:"
+  done
+done << 'PLANTS'
+a link to a file	ln -s victim out.json.part
+a dangling link	ln -s new out.json.part
+a second name of a file	ln victim out.json.part
+a link to a device	ln -s /dev/null out.json.part
+a FIFO	mkfifo out.json.part
+PLANTS
+# A signal while the names wait for a reader. More of them than a pipe holds.
+# Not SIGINT: bash leaves that one to its child while it waits for it.
+for signal in TERM HUP KILL; do
+  ready
+  (cd "${D}/src/.github" && seq -f "%04g$(printf 'd%.0s' $(seq 200)).py" 900 | xargs touch)
+  mkfifo "${D}/fifo"
+  exec 9<> "${D}/fifo"
+  tail_stub "echo \$\$ > '${D}/tail'; exec /usr/bin/tail \"\$@\""
+  to_stdout > "${D}/fifo" 9>&- &
+  pid=$!
+  for _ in $(seq 200); do [[ ! -s "${D}/tail" ]] || break; sleep 0.1; done
+  sleep 0.5
+  check "SIG${signal} while printing: it was printing, without a document" test -s "${D}/tail" -a -e "${D}/out.json.part" -a ! -e "${D}/out.json"
+  kill -s "${signal}" "${pid}"
+  # A script that ignores the signal would block here for good.
+  (sleep 5; kill -KILL "${pid}" "$(cat "${D}/tail")") 2> /dev/null 9>&- &
+  start=${SECONDS}
+  wait "${pid}" 2> /dev/null
+  RC=$?
+  check "SIG${signal} while printing: the script ends by the signal, at once" test "${RC}" -eq $((128 + $(kill -l "${signal}"))) -a $((SECONDS - start)) -lt 4
+  exec 9>&-
+  if [[ "${signal}" == KILL ]]; then
+    check "SIGKILL while printing: no document" test ! -e "${D}/out.json"
+  else
+    nothing_left "SIG${signal} while printing"
+  fi
+done
+wait
 
 echo "# Limits on the skipped files: the values in verify/limits.json"
 check "limits.json holds the four values" jq -e '. == {skipped_files: 1000, skipped_name_bytes: 1024,
@@ -254,9 +458,8 @@ mkdir "${D}/src/.github" "${D}/src/verify"
 limits 9000 9000 900000 60 | tee "${D}/src/limits.json" > "${D}/src/verify/limits.json"
 (cd "${D}/src/.github" && seq -f 'VFXCANARY-%04g.py' 1000 | xargs touch)
 run_stub clean
-check "1000 skipped files are all named" jq -e '.run_status == "ok" and .skipped == {count: 1000,
-  paths: [range(1; 1001) | tostring | ".github/VFXCANARY-" + "0" * (4 - length) + . + ".py"]}' "${D}/out.json"
-check "and none is named in the log" no_canary
+mapfile -t want < <(seq -f '.github/VFXCANARY-%04g.py' 1000)
+passed_with "1000 skipped files" 0 "${want[@]}"
 rm "${D}/out.json"
 touch "${D}/src/.github/VFXCANARY-1001.py"
 # No environment variable raises a limit.
@@ -264,24 +467,29 @@ file="${D}/src/limits.json"
 SKIPPED_FILES=9000 BANDIT_SKIPPED_FILES=9000 VERIFIX_SKIPPED_FILES=9000 \
   LIMITS="${file}" BANDIT_LIMITS="${file}" VERIFIX_LIMITS="${file}" run_stub clean
 failed_with "1001 skipped files" bandit_skipped_limit
-# 256 names of 1023 bytes, and a separator for each, are 262144 bytes.
+# 256 lines of 1024 bytes: 25 of fixed text, a name of 998 and a line feed.
 fresh
 part="$(printf 'd%.0s' $(seq 200))"
-long="${D}/src/.github/${part}/${part}/${part}/${part}"
-mkdir -p "${long}"
-(cd "${long}" && seq -f "%03g-VFXCANARY-${part::194}.py" 256 | xargs touch)
+long=".github/${part}/${part}/${part}/${part}"
+mkdir -p "${D}/src/${long}"
+(cd "${D}/src/${long}" && seq -f "%03g-VFXCANARY-${part::169}.py" 256 | xargs touch)
 run_stub clean
-check "names of 262144 bytes in total are all listed" jq -e '.run_status == "ok" and .skipped.count == 256
-  and (.skipped.paths | unique | length == 256 and all(.[]; utf8bytelength == 1023))' "${D}/out.json"
+mapfile -t want < <(seq -f "${long}/%03g-VFXCANARY-${part::169}.py" 256)
+passed_with "lines of 262144 bytes in total" 0 "${want[@]}"
+check "and that is their size" test "$(grep '^verifix: bandit skipped: ' "${D}/log" | wc -c)" -eq 262144
 rm "${D}/out.json"
-mv "${long}/256-VFXCANARY-${part::194}.py" "${long}/256-VFXCANARY-${part::194}.pyw"
+mv "${D}/src/${want[255]}" "${D}/src/${want[255]}w"
 run_stub clean
-failed_with "names of 262145 bytes in total" bandit_skipped_limit
-rm "${D}/out.json" "${long}"/0* "${long}"/1*
+failed_with "lines of 262145 bytes in total" bandit_skipped_limit
+rm -r "${D}/out.json" "${D}/src/${long}"
+mkdir "${D}/src/${long}"
+name="${long}/VFXCANARY${part}.py"
+touch "${D}/src/${name}"
 run_stub clean
-check "a name of 1024 bytes is listed" jq -e '.run_status == "ok" and ([.skipped.paths[] | utf8bytelength] | max) == 1024' "${D}/out.json"
+check "the name has 1024 bytes" test "${#name}" -eq 1024
+passed_with "a name of 1024 bytes" 0 "${name}"
 rm "${D}/out.json"
-mv "${long}/255-VFXCANARY-${part::194}.py" "${long}/255-VFXCANARY-${part::194}xx.py"
+mv "${D}/src/${name}" "${D}/src/${name}w"
 run_stub clean
 failed_with "a name of 1025 bytes" bandit_skipped_limit
 fresh
@@ -301,7 +509,7 @@ failed_with "20000 odd names" bandit_skipped_limit
 check "20000 odd names: the document is under 64 KiB" test "$(stat -c %s "${D}/out.json")" -lt 65536
 
 echo "# How the bytes are counted, with small limits"
-# Name, its bytes before escaping, and the bytes of the escaped name plus 1.
+# Name, its bytes before escaping, and the bytes of its line in the log.
 while IFS=$'\t' read -r name bytes total; do
   # With limits of <name bytes> <total bytes>.
   one_name() {
@@ -312,28 +520,28 @@ while IFS=$'\t' read -r name bytes total; do
     run_stub clean
   }
   one_name "${bytes}" "${total}"
-  check "${name}: ${bytes} bytes, and ${total} in the list, pass at these limits" jq -e --argjson total "${total}" \
-    '.run_status == "ok" and .skipped.count == 1 and (.skipped.paths[0] | utf8bytelength + 1) == $total' "${D}/out.json"
+  check "${name}: ${bytes} bytes, and ${total} in the log, pass at these limits" test \
+    "${RC}:$(jq .skipped_count "${D}/out.json"):$(grep '^verifix: bandit skipped: ' "${D}/log" | wc -c)" == "0:1:${total}"
   one_name "$((bytes - 1))" "${total}"
   failed_with "${name}: one byte over the name limit" bandit_skipped_limit
   one_name "${bytes}" "$((total - 1))"
   failed_with "${name}: one byte over the total limit" bandit_skipped_limit
 done << 'NAMES'
-x.py	12	13
-\0303\0251.py	13	14
-\0377.py	12	16
-\0342\0200\0256.py	14	24
-a\\b.py	14	18
-\0042.py	12	13
+x.py	12	38
+\0303\0251.py	13	45
+\0377.py	12	41
+\0342\0200\0256.py	14	49
+a\\b.py	14	43
+\0042.py	12	41
 NAMES
-for total in 26 25; do
+for total in 76 75; do
   fresh
   own_limits "$(limits 2 12 "${total}" 30)"
   mkdir "${D}/src/.github"
   touch "${D}/src/.github/x.py" "${D}/src/.github/y.py"
   run_stub clean
-  if [[ "${total}" -eq 26 ]]; then
-    check "two names have a separator each" jq -e '.skipped == {count: 2, paths: [".github/x.py", ".github/y.py"]}' "${D}/out.json"
+  if [[ "${total}" -eq 76 ]]; then
+    passed_with "two names, whole lines at the total limit" 0 .github/x.py .github/y.py
   else
     failed_with "two names, one byte over the total limit" bandit_skipped_limit
   fi
@@ -341,7 +549,7 @@ done
 fresh
 own_limits "$(limits 1 1 1 30)"
 run_stub clean
-check "files that the engine listed are not limited" jq -e '.run_status == "ok" and .skipped == {count: 0, paths: []}' "${D}/out.json"
+passed_with "files that the engine listed are not limited" 0
 fresh
 own_limits "$(limits 1 1024 1024 30)"
 mkdir "${D}/src/.github"
@@ -393,6 +601,10 @@ listing "find is slow" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
   "${find_pid}"'printf "./a.py\0./.github/VFXCANARY.py\0"; exec sleep 30'
 listing "find ends its output, but not itself" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
   "${find_pid}"'printf "./.github/VFXCANARY.py\0"; exec sleep 30 >&-'
+listing "find ignores SIGTERM" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
+  "${find_pid}"'trap "" TERM; printf "./.github/VFXCANARY.py\0"; exec sleep 30'
+listing "over the total bytes while find still walks" bandit_skipped_limit "$(limits 1000 1024 40 30)" SYSTEM_FIND \
+  "${find_pid}"'printf "./.github/VFXCANARY.py\0"; exec sleep 30'
 listing "names without end" bandit_skipped_limit "${three_seconds}" SYSTEM_FIND \
   "${find_pid}"'while (( SECONDS < 30 )); do printf "./a.py\0./pkg/b.py\0./VFXCANARY.py\0"; done'
 listing "the comparison is slow" bandit_skipped_limit "${three_seconds}" SYSTEM_PYTHON \
@@ -408,9 +620,9 @@ listing "find is killed after some names" bandit_file_not_scanned "${roomy}" SYS
 listing "find stops inside a name" bandit_file_not_scanned "${roomy}" SYSTEM_FIND \
   "${find_pid}"'printf "./.github/VFXCANARY.py"'
 listing "the comparison is killed" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
-  "${python_pid}"'echo "[]"; kill -KILL $$'
+  "${python_pid}"'echo 0; kill -KILL $$'
 listing "the comparison crashes" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
-  "${python_pid}"'echo "[]"; kill -SEGV $$'
+  "${python_pid}"'printf "1\nverifix: bandit skipped: VFXCANARY.py\n"; kill -SEGV $$'
 listing "the comparison does not run" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
   "${python_pid}"'exit 1'
 listing "the comparison ignores SIGTERM" bandit_file_not_scanned "${three_seconds}" SYSTEM_PYTHON \
@@ -419,6 +631,55 @@ listing "the comparison ignores SIGTERM" bandit_file_not_scanned "${three_second
 listing "the subshell is killed" bandit_file_not_scanned "${roomy}" SYSTEM_PYTHON \
   "${python_pid}"'read -r _ _ _ parent _ < "/proc/${PPID}/stat"; kill -KILL "${parent}"'
 listed
+
+echo "# The two walks of the target before the engine starts"
+check "their limit is 30 seconds" test "$(fn eval 'echo "${BANDIT_WALK_TIMEOUT_S}"')" == "30"
+# walk <first or second> <name> <code> <script>: runs verify_target with a limit
+# of 2 seconds, and with <script> in place of find in that walk only. They share
+# the time as above: walk starts one, and walked checks them all.
+walks=()
+walk() {
+  fresh
+  echo clean > "${RT}/verifix-bandit/bin/mode"
+  mkdir -p "${D}/w/home" "${D}/src/.github" "${D}/bin"
+  touch "${D}/src/.github/VFXCANARY.py"
+  limits 1000 1024 262144 30 > "${D}/limits.json"
+  # Only the second walk looks for special files.
+  printf '#!/bin/bash\nwalk=first\n[[ "$*" != *" -xtype "* ]] || walk=second\n[[ "${walk}" == %s ]] || exec /usr/bin/find "$@"\necho $$ > %s\n%s\n' \
+    "$1" "${D}/pid" "$4" > "${D}/bin/find"
+  chmod 755 "${D}/bin/find"
+  walks+=("${D}"$'\t'"$3"$'\t'"the $1 walk $2")
+  {
+    start=${SECONDS}
+    LIMIT="PATH='${D}/bin:${PATH}'; BANDIT_WALK_TIMEOUT_S=2" fn verify_target "${RT}/verifix-bandit" /dev/null "${D}/src" \
+      "${D}/covered.json" "${D}/out.json" "${D}/w" "${D}/limits.json" > "${D}/log" 2>&1
+    echo "$? $((SECONDS - start))" > "${D}/end"
+  } &
+}
+for which in first second; do
+  walk "${which}" "is slow" bandit_target_timeout 'exec sleep 30'
+  walk "${which}" "prints without end" bandit_target_timeout 'while (( SECONDS < 30 )); do echo VFXCANARY; done'
+  walk "${which}" "ignores SIGTERM" bandit_target_unreadable 'trap "" TERM; exec sleep 30'
+  walk "${which}" "is killed" bandit_target_unreadable 'kill -KILL $$'
+  walk "${which}" "fails" bandit_target_unreadable 'echo VFXCANARY >&2; exit 1'
+  walk "${which}" "takes a second" ok 'sleep 1; exec /usr/bin/find "$@"'
+done
+wait
+for item in "${walks[@]}"; do
+  IFS=$'\t' read -r D code name <<< "${item}"
+  RT="${D}/rt"
+  read -r RC took < "${D}/end"
+  if [[ "${code}" == ok ]]; then
+    passed_with "${name}" 0 .github/VFXCANARY.py
+  else
+    check "${name}: ${code}, and nothing else in the log" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: ${code}"
+    check "${name}: the engine did not run and there is no document" test ! -e "${RT}/verifix-bandit/bin/argv" -a ! -e "${D}/out.json"
+  fi
+  check "${name}: it ended early" test "${took}" -lt 20
+  # shellcheck disable=SC2016
+  check "${name}: and so did its process" bash -c '[[ -s "$1" ]] && for _ in $(seq 20); do
+    grep -q "^State:[[:space:]]*[RSDT]" "/proc/$(cat "$1")/status" 2> /dev/null || exit 0; sleep 0.1; done; exit 1' _ "${D}/pid"
+done
 
 echo "# limits.json is refused unless it is exactly as expected"
 # bad_limits <name>: runs with the limits.json that is in place.
@@ -480,17 +741,41 @@ fresh
 echo '{"errors":[],"results":[],"metrics":{}}' > "${D}/raw"
 mkdir "${D}/empty"
 check "a target without Python files gives an empty list" test \
-  "$(fn check_listed "${D}/raw" "${D}/empty" "${D}" 1000 1024 262144 30)" == "[]"
+  "$(fn check_listed "${D}/raw" "${D}/empty" "${D}" 1000 1024 262144 30)" == "0"
 fn check_listed "${D}/raw" "${D}/gone" "${D}" 1000 1024 262144 30 > /dev/null 2>&1
 check "a target that cannot be walked fails" test $? -ne 0
-for list in "" "null" "[][]" "[1"; do
-  printf '%s' "${list}" > "${D}/list"
-  fn write_result "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
-  check "a list of skipped files that reads '${list}' is refused" test $? -ne 0
+# <list> is a printf format. LINE stands for the fixed text of a log line.
+while IFS=$'\t' read -r want list; do
+  # shellcheck disable=SC2059
+  printf -- "${list//LINE/verifix: bandit skipped: }" > "${D}/list"
+  fn write_result ok "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
+  check "a list of skipped files that reads '${list}' is ${want}" test "$([[ $? -eq 0 ]] && echo accepted || echo refused)" == "${want}"
+done << 'LISTS'
+accepted	0\n
+accepted	1\nLINE.github/x\\x0a.py\n
+refused
+refused	0
+refused	\n
+refused	null\n
+refused	00\n
+refused	-1\n
+refused	1\n
+refused	0\nLINEx.py\n
+refused	2\nLINEx.py\n
+refused	1\nLINEx.py
+refused	1\nx.py\n
+refused	1\nLINE\n
+refused	1\nLINEa b.py\n
+refused	1\nLINE::x.py\n
+refused	1\nLINE##[x.py\n
+refused	1\nLINE\303\251.py\n
+refused	1\nLINE\377.py\n
+LISTS
+printf '0\n' > "${D}/list"
+for code in "" "x y" "::error::"; do
+  fn write_result "${code}" "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
+  check "a document with the error code '${code}' is refused" test $? -ne 0
 done
-echo '[]' > "${D}/list"
-fn write_result "${D}/raw" /x "${D}/covered.json" "${D}/list" "${D}/result" > /dev/null 2>&1
-check "and an empty one is not" test $? -eq 0
 for f in new.py new.pyw .py pkg/git.py $'\xff.py' $'a\nb.py' ' .py'; do
   fresh
   echo 'x = 1' > "${D}/src/${f}"
@@ -512,7 +797,8 @@ special() {
   run_stub clean
   expect_code "$1" bandit_special_file "${D}/log" "${RC}"
   check "$1: the engine did not run, and the document says error" bash -c \
-    '[[ ! -e "$1" ]] && jq -e ".run_status == \"error\" and has(\"skipped\") and .skipped == null
+    '[[ ! -e "$1" ]] && jq -e ".run_status == \"error\" and .error_code == \"bandit_special_file\"
+      and has(\"skipped_count\") and .skipped_count == null
       and all(.files[]; .status == \"error\" and .results == [])" "$2"' \
     _ "${RT}/verifix-bandit/bin/argv" "${D}/out.json"
 }
@@ -644,6 +930,12 @@ s_out() { echo '{"old":1}' > "${D}/out.json"; }
 OUT='{"old":1}' refuse "output file exists" bandit_output_exists s_out
 s_outlink() { ln -s nowhere "${D}/out.json"; }
 refuse "output path is a dangling link" bandit_output_exists s_outlink
+s_part() { echo keep > "${D}/out.json.part"; }
+refuse "the .part file exists" bandit_output_exists s_part
+check "the .part file exists: it is not changed" test "$(cat "${D}/out.json.part")" == "keep"
+s_partlink() { ln -s nowhere "${D}/out.json.part"; }
+refuse "the .part path is a dangling link" bandit_output_exists s_partlink
+check "the .part path is a dangling link: nothing is written through it" test ! -e "${D}/nowhere" -a -L "${D}/out.json.part"
 
 echo "# Usage and the temp directory"
 for args in "" "scan" "install x" "run a b" "run a b c d"; do

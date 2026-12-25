@@ -248,7 +248,10 @@ run_bundled() {
 run_bundled clean "${B}"
 check "a clean run: exit 0" test "${RC}" -eq 0
 check "a clean run: the document" jq -e '.run_status == "ok" and [.files[].status] == ["scanned", "scanned"]
-  and .skipped == {count: 2, paths: [".github/one.py", ".github/two.py"]}' "${T}/out.json"
+  and .error_code == null and .skipped_count == 2' "${T}/out.json"
+check "a clean run: the log names the skipped files" test "$(cat "${T}/log")" == "$(printf '%s\n' \
+  "verifix: bandit skipped: .github/one.py" "verifix: bandit skipped: .github/two.py" \
+  "verifix: bandit 1.9.4: 2 covered files, 0 results, 2 skipped files")"
 check "the engine gets the bundle's bandit.ini" grep -qxF "${B}/verify/bandit/bandit.ini" "${RT}/verifix-bandit/bin/argv"
 run_bundled findings "${B}"
 check "a run with results: exit 0" test "${RC}" -eq 0
