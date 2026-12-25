@@ -23,7 +23,7 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
 4. Run `cosign verify-blob` in a Linux container with `--certificate-identity`, `--certificate-oidc-issuer` and `--certificate-github-workflow-sha` set to the commit the release tag points to.
 5. Record the commands and their output in the pull request.
 6. At run time the guarantee is the SHA-256 pin, not cosign.
-7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step. `verify/opengrep/opengrep.sh` holds a byte copy of that part of the step: change it in the same pull request, and the hash of the runner bundle with it (see below). `tests/verify-opengrep.sh` fails when the copy differs. The constants are:
+7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step. `verify/opengrep/opengrep.sh` holds a byte copy of that part of the step, and `verify/body/results.py` holds the version: change them in the same pull request, and the hash of the runner bundle with them (see below). `tests/verify-opengrep.sh` fails when the copy differs. The constants are:
    - `OPENGREP_MAX_TARGET_BYTES`: the default `--max-target-bytes` in `cli/src/semgrep/constants.py`, and that a file of exactly that size is still scanned;
    - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANGS`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
    - `list_targets`: how the engine reads the first line of an executable file. `e2e` compares this too.
@@ -44,7 +44,7 @@ For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a releas
 1. Set the version in `requirements/bandit.in`. It must equal Verifix `packages/scanners/engines.json`, `engines.bandit.version`.
 2. Run the `docker` command at the top of `requirements/generate-bandit-lock.sh`. It resolves in `ubuntu:24.04`, which has the same Python, pip and glibc versions as the runner image, and checks every wheel against PyPI's JSON API. Any dependency version uploaded in the last 7 days is held back and named in the lock's header. If a version that recent fixes a vulnerability, name it exactly with `-e ALLOW_RECENT="name==version"`; the header records it. State the advisory and what you checked in the pull request.
 3. Commit the output unchanged as `requirements/bandit-<version>.lock.txt`. Review the diff: a new package or a new version is a supply-chain change.
-4. For a new Bandit version, update `BANDIT_VERSION` and the lock's file name in `verify/bandit/bandit.sh`, and the tests. Then re-check against Bandit's source what the script relies on: its default excluded paths, that an unparseable file appears in `errors`, and that a check that raises is reported only on standard error. `tests/bandit-e2e.sh` covers each of these.
+4. For a new Bandit version, update `BANDIT_VERSION` and the lock's file name in `verify/bandit/bandit.sh`, `BANDIT_VERSION` in `verify/body/results.py`, and the tests. Then re-check against Bandit's source what the script relies on: its default excluded paths, that an unparseable file appears in `errors`, and that a check that raises is reported only on standard error. `tests/bandit-e2e.sh` covers each of these.
 5. `verify/bandit/bandit.ini` must stay byte-identical to Verifix `packages/scanners/config/bandit.ini`. `tests/bandit-unit.sh` pins its SHA-256.
 6. Run `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` on Linux.
 7. The lock file is in the runner bundle: update its hash as described in the next section.
@@ -53,7 +53,7 @@ If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the 
 
 ## Changing a file in the runner bundle
 
-The runner bundle holds `verify/opengrep/opengrep.sh`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
+The runner bundle holds `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
 
 **The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
 

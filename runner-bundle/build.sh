@@ -22,6 +22,7 @@ FILES=(
   requirements/bandit-1.9.4.lock.txt
   verify/bandit/bandit.ini
   verify/bandit/bandit.sh
+  verify/body/results.py
   verify/limits.json
   verify/opengrep/opengrep.sh
 )
