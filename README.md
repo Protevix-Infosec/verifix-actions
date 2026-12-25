@@ -56,9 +56,15 @@ The output is first written as `<out.json>.part`. When Bandit reported no error,
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
+## Scripts of the verify job (not in use yet)
+
+These scripts are for the verify job of Verifix ADR-0035. **No workflow calls them.** The code that reads and applies a fix bundle does not exist yet.
+
+- `verify/opengrep/opengrep.sh <target> <covered.json> <out.json> <seconds>` scans the patched tree with Opengrep. Its checks and engine arguments are a byte copy of the scan step in `scan.yml`, and a test fails if the two differ. A covered file counts as scanned only if Opengrep lists it among the files it scanned.
+
 ### Runner bundle (not published or used yet)
 
-A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the four files a verify job will need into one plain tar, with their layout: `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
+A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the five files a verify job will need into one plain tar, with their layout: `verify/opengrep/opengrep.sh`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
 
 ## Verify workflow (dormant skeleton)
 
@@ -112,10 +118,10 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 `fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml` and `verify.yml`:
 - unit tests of `scan.yml` (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
 - tests of the `verify.yml` steps (payload and input checks, masking, the bundle fetch, the last step), in the same `unit` job;
-- a real Opengrep scan of `tests/fixtures/repo`;
+- a real Opengrep scan of `tests/fixtures/repo`, also with `verify/opengrep/opengrep.sh`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
-It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it and runs the Bandit script from it with a stub engine, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
+It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the Opengrep script of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -144,6 +150,7 @@ Required repository settings:
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the workflow scripts, run against the exact `run:` text in `scan.yml` and `verify.yml`.
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
+- `verify/opengrep/opengrep.sh`: the Opengrep scan of a verify job. `tests/verify-opengrep.sh` tests it; `tests/verify-unit.sh` runs that.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
 - `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.

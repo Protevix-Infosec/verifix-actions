@@ -23,7 +23,7 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
 4. Run `cosign verify-blob` in a Linux container with `--certificate-identity`, `--certificate-oidc-issuer` and `--certificate-github-workflow-sha` set to the commit the release tag points to.
 5. Record the commands and their output in the pull request.
 6. At run time the guarantee is the SHA-256 pin, not cosign.
-7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step:
+7. Re-check how the new version selects files, against its source, and update the constants in `scan.yml`'s scan step. `verify/opengrep/opengrep.sh` holds a byte copy of that part of the step: change it in the same pull request, and the hash of the runner bundle with it (see below). `tests/verify-opengrep.sh` fails when the copy differs. The constants are:
    - `OPENGREP_MAX_TARGET_BYTES`: the default `--max-target-bytes` in `cli/src/semgrep/constants.py`, and that a file of exactly that size is still scanned;
    - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANGS`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
    - `list_targets`: how the engine reads the first line of an executable file. `e2e` compares this too.
@@ -53,7 +53,7 @@ If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the 
 
 ## Changing a file in the runner bundle
 
-The runner bundle holds `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
+The runner bundle holds `verify/opengrep/opengrep.sh`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
 
 **The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
 
