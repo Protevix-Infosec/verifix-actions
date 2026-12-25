@@ -2,7 +2,8 @@
 # Tests of verify/verify.sh, the stages of a verify job, with stand-ins for
 # bundle.py (which does not exist yet), for the Bandit install and for both
 # engines. The rest is real: opengrep.sh, "bandit.sh run" and results.py. Needs
-# bash, jq, perl, coreutils, setsid and /usr/bin/python3; no network.
+# bash, jq, perl, coreutils, setsid, pkill and ps (procps) and /usr/bin/python3; no
+# network.
 # tests/verify-unit.sh runs this file.
 #
 # Usage: bash tests/verify-driver.sh   (from the repository root)
@@ -304,10 +305,37 @@ echo leaves-child > "${RT}/verifix-engine/mode"
 all
 body "Opengrep leaves a process behind" "$(statuses ok ok) and ${opengrep_clean} and ${bandit_clean}"
 all_ended "Opengrep leaves a process behind"
+# Ten processes that keep starting a copy of themselves and end, so a list of
+# processes misses some. Each start adds a byte to a file. They stop after a minute.
+# shellcheck disable=SC2016 # the variables of the script.
+hopping='hop() { printf . >> "${RUNNER_TEMP}/hops"; sleep 0.002; if (( SECONDS < 60 )); then hop & fi; }
+for _ in 1 2 3 4 5 6 7 8 9 10; do hop & done
+sleep 0.5
+: > "${RUNNER_TEMP}/busy"'
+# hops_ended <name>: they had started, and there are no more of them.
+hops_ended() {
+  local size
+  size="$(stat -c %s "${RT}/hops")"
+  sleep 0.5
+  check "$1: no process is left, also none that was started late" test "${size}" -gt 10 -a "$(stat -c %s "${RT}/hops")" -eq "${size}"
+}
+fresh
+printf '#!/bin/bash\n%s\n' "${hopping}" > "${V}/opengrep/opengrep.sh"
+all
+hops_ended "opengrep.sh ends, and processes keep starting others"
+# The driver sets no signal to "ignore" for what it starts.
+fresh
+# shellcheck disable=SC2016 # the variables of the script.
+printf '#!/bin/bash\ngrep SigIgn /proc/self/status > "${RUNNER_TEMP}/ignored"\n' > "${V}/opengrep/opengrep.sh"
+stage check
+stage apply
+RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" env --default-signal=PIPE bash "${V}/verify.sh" engines > /dev/null 2>&1
+ignored="$(cut -f 2 "${RT}/ignored")"
+check "an engine script does not start with SIGPIPE ignored" test $((16#${ignored:-ffff} & 16#1000)) -eq 0
 # A PATH with every command but one.
 mkdir "${T}/bin"
 find /usr/local/bin /usr/bin /bin/ -maxdepth 1 ! -type d -printf '%p\0' | xargs -0 ln -sf -t "${T}/bin"
-for tool in setsid pkill; do
+for tool in setsid pkill ps; do
   fresh
   rm "${T}/bin/${tool}"
   PATH="${T}/bin" all
@@ -316,9 +344,65 @@ for tool in setsid pkill; do
   engines_not_run "no ${tool}"
   check "no ${tool}: the log has the code" grep -qxF "::warning::verifix: verify_tools_missing" "${D}/log"
 done
+# replace <tool> <command>: the tool is there, but it only runs this command.
+# restore <tool>: the real one again.
+replace() {
+  rm "${T}/bin/$1"
+  printf '#!/bin/bash\n%s\n' "$2" > "${T}/bin/$1"
+  chmod 755 "${T}/bin/$1"
+}
+restore() { ln -sf "/usr/bin/$1" "${T}/bin/$1"; }
+# tool_does <tool> <name> <command>: with that, no engine starts.
+tool_does() {
+  fresh
+  replace "$1" "$3"
+  start=${SECONDS}
+  PATH="${T}/bin" all
+  TOOK=$((SECONDS - start))
+  restore "$1"
+  body "$1 $2" "$(statuses error error) and ${no_rescan} and $(no_bandit_result bandit_no_result)"
+  engines_not_run "$1 $2"
+  check "$1 $2: the log has the code" grep -qxF "::warning::verifix: verify_tools_missing" "${D}/log"
+  check "$1 $2: this is known soon" test "${TOOK}" -lt 15
+}
+ps_does() { tool_does ps "$@"; }
+ps_does "fails" 'exit 1'
+ps_does "prints nothing" 'exit 0'
+ps_does "hangs" 'exec sleep 30'
+tool_does pkill "fails" 'exit 1'
+tool_does pkill "hangs" 'exec sleep 30'
+# No process can have this id: it is above the highest limit of Linux.
+ps_does "also lists a group of another session" '/usr/bin/ps "$@"; echo 4194305'
 fresh
 PATH="${T}/bin" all
 body "every tool (control)" "$(statuses ok ok) and ${opengrep_clean} and ${bandit_clean}"
+# hangs_later <tool>: it works when it is tried, and hangs from then on.
+hangs_later() {
+  # shellcheck disable=SC2016 # the variables of the script.
+  replace "$1" 'if [[ -e "${RUNNER_TEMP}/tried" ]]; then exec sleep 60; fi
+: > "${RUNNER_TEMP}/tried"
+exec "/usr/bin/${0##*/}" "$@"'
+}
+fresh '.cross_engine = "none"'
+hangs_later ps
+start=${SECONDS}
+PATH="${T}/bin" all
+TOOK=$((SECONDS - start))
+restore ps
+body "ps hangs later" "$(statuses ok not_run)"
+check "ps hangs later: the driver does not wait for it" test "${TOOK}" -lt 20
+# There is always a group to end, as when nobody waits for a process that has ended.
+fresh '.cross_engine = "none"'
+# shellcheck disable=SC2016 # the variables of the script.
+replace ps 'if [[ -e "${RUNNER_TEMP}/tried" ]]; then echo 4194305; exit; fi
+: > "${RUNNER_TEMP}/tried"
+exec /usr/bin/ps "$@"'
+start=${SECONDS}
+PATH="${T}/bin" all
+TOOK=$((SECONDS - start))
+restore ps
+body "ps always lists a group" "$(statuses ok not_run)"
+check "ps always lists a group: the driver stops trying" test "${TOOK}" -lt 20
 
 echo "# One deadline"
 # with_time <name> <seconds left> <Opengrep mode> <Bandit mode>
@@ -438,9 +522,11 @@ stage results
 CODES="000${RC}"
 body "killed in engines, during Bandit" "$(statuses ok error) and ${opengrep_clean} and $(no_bandit_result bandit_no_result)"
 # SIGTERM, as for a cancelled job: only the driver gets it, but the engine ends too.
-# cancel <signal> <name> <file that shows that the engine is busy>
+# cancel <signal> <name> <file that shows that the engine is busy> [second signal]
+# The driver itself needs at most about 9 seconds. The rest is for a slow runner.
+# LIMIT is another limit than 15 seconds.
 cancel() {
-  local pid
+  local pid limit="${LIMIT:-15}"
   stage check
   stage apply
   # env: a background command of a script ignores SIGINT, and what it starts does too.
@@ -450,8 +536,9 @@ cancel() {
   check "$2: the engine is running (control)" test -e "$3" -a -n "$(processes)"
   start=${SECONDS}
   kill "-$1" "${pid}"
+  if [[ -n "${4:-}" ]]; then sleep 0.5; kill "-$4" "${pid}"; fi
   wait "${pid}"
-  check "$2: the driver ends within 8 seconds, with 143" test "$?:$((SECONDS - start < 8))" == "143:1"
+  check "$2: the driver ends within ${limit} seconds, with 143" test "$?:$((SECONDS - start < limit))" == "143:1"
   all_ended "$2"
   stage results
   CODES="000${RC}"
@@ -461,7 +548,7 @@ for signal in TERM INT HUP; do
   echo hang > "${RT}/verifix-engine/mode"
   cancel "${signal}" "SIG${signal} during Opengrep" "${RT}/verifix-engine/argv"
   body "SIG${signal} during Opengrep" "$(statuses error error) and ${no_rescan}"
-  check "SIG${signal} during Opengrep: opengrep.sh removed its files" test -z "$(find "${RT}" -maxdepth 1 -name 'verifix-opengrep.*')"
+  check "SIG${signal} during Opengrep: no private files are left" test -z "$(find "${RT}" -maxdepth 1 -name 'verifix-opengrep.*')"
 done
 fresh
 echo hang-ignoring-term > "${RT}/verifix-engine/mode"
@@ -473,8 +560,110 @@ cancel TERM "SIGTERM, and the cleanup takes a second" "${RT}/busy"
 check "SIGTERM, and the cleanup takes a second: it could finish" test -s "${RT}/cleaned"
 fresh
 # shellcheck disable=SC2016 # the variables of the script.
-printf '#!/bin/bash\ntrap "" TERM\n: > "${RUNNER_TEMP}/busy"\nsleep 600\n' > "${V}/opengrep/opengrep.sh"
+printf '#!/bin/bash\ntrap "" TERM\n: > "${RUNNER_TEMP}/busy"\nsleep 20\n' > "${V}/opengrep/opengrep.sh"
 cancel TERM "SIGTERM, and the script ignores it" "${RT}/busy"
+fresh
+printf '#!/bin/bash\ntrap "" TERM\n%s\nsleep 20\n' "${hopping}" > "${V}/opengrep/opengrep.sh"
+cancel TERM "SIGTERM, and processes keep starting others" "${RT}/busy"
+hops_ended "SIGTERM, and processes keep starting others"
+# A tool that hangs in the clean-up. The script ignores SIGTERM, so all of it runs.
+# If ps hangs, about 4 seconds are normal: the grace and one call of ps. The limit
+# is lower there, because 15 seconds would hide that ps is called again and again.
+for tool in ps pkill; do
+  limit=15
+  if [[ "${tool}" == ps ]]; then limit=9; fi
+  fresh
+  # shellcheck disable=SC2016 # the variables of the script.
+  printf '#!/bin/bash\ntrap "" TERM\n: > "${RUNNER_TEMP}/busy"\nsleep 40\n' > "${V}/opengrep/opengrep.sh"
+  hangs_later "${tool}"
+  LIMIT="${limit}" PATH="${T}/bin" cancel INT "SIGINT, and ${tool} hangs" "${RT}/busy"
+  restore "${tool}"
+  body "SIGINT, and ${tool} hangs" "$(statuses error error)"
+done
+# Only the two calls of rm by the driver hang, not that of opengrep.sh.
+fresh
+echo hang > "${RT}/verifix-engine/mode"
+# shellcheck disable=SC2016 # the variables of the script.
+replace rm 'case "$*" in *verifix-empty.* | *verifix-bandit-work.*) exec sleep 60 ;; esac
+exec /usr/bin/rm "$@"'
+PATH="${T}/bin" cancel INT "SIGINT, and rm hangs" "${RT}/verifix-engine/argv"
+restore rm
+body "SIGINT, and rm hangs" "$(statuses error error)"
+# The second signal comes in the grace. The script gets SIGTERM once, and still has
+# the time to finish.
+fresh
+# shellcheck disable=SC2016 # the variables of the script.
+printf '#!/bin/bash\ntrap "echo x >> ${RUNNER_TEMP}/terms" TERM\n: > "${RUNNER_TEMP}/busy"\nuntil [[ -e "${RUNNER_TEMP}/terms" ]]; do sleep 0.05; done\nfor i in 1 2 3 4 5; do sleep 0.3; done\n: > "${RUNNER_TEMP}/cleaned"\n' > "${V}/opengrep/opengrep.sh"
+cancel INT "SIGINT and then SIGTERM" "${RT}/busy" TERM
+check "SIGINT and then SIGTERM: the script got one signal and could finish" test "$(cat "${RT}/terms"):$(ls "${RT}/cleaned")" == "x:${RT}/cleaned"
+# The time of the script is over, and the signal comes while it is being ended.
+fresh
+# shellcheck disable=SC2016 # the variables of the script.
+printf '#!/bin/bash\ntrap "echo x >> ${RUNNER_TEMP}/busy" TERM\nwhile :; do sleep 0.05; done\n' > "${V}/opengrep/opengrep.sh"
+sed -i 's/^OPENGREP_GRACE_S=.*/OPENGREP_GRACE_S=1/' "${V}/verify.sh"
+time_left 0
+cancel TERM "SIGTERM while a late script is ended" "${RT}/busy"
+check "SIGTERM while a late script is ended: the script got one signal" test "$(cat "${RT}/busy")" == x
+check "SIGTERM while a late script is ended: nothing is started after it" test ! -e "${S}/engines/opengrep.exit" -a ! -e "${V}/bandit/calls"
+# The script is killed, but not by the driver, so it removes nothing itself.
+fresh '.cross_engine = "none"'
+# shellcheck disable=SC2016 # the variables of the script.
+printf '#!/bin/bash\nmkdir "${RUNNER_TEMP}/verifix-opengrep.x" "${RUNNER_TEMP}/verifix-bandit-work.x"\n: > "${RUNNER_TEMP}/made"\nkill -KILL $$\n' > "${V}/opengrep/opengrep.sh"
+all
+body "the script is killed from outside" "$(statuses error not_run)"
+check "the script is killed from outside: no private files are left" test -e "${RT}/made" -a ! -e "${RT}/verifix-opengrep.x" -a ! -e "${RT}/verifix-bandit-work.x"
+# The script removes its directory at SIGTERM, but a child of it makes it again.
+fresh
+# shellcheck disable=SC2016 # the variables of the script.
+printf '#!/bin/bash\nwork="$(mktemp -d "${RUNNER_TEMP}/verifix-opengrep.XXXXXXXX")"\ntrap %s EXIT\n%s\n: > "${RUNNER_TEMP}/busy"\nsleep 20\n' \
+  "'rm -rf -- \"\${work}\"; sleep 1'" '(trap "" TERM; while :; do mkdir -p "${work}/run"; : > "${RUNNER_TEMP}/written"; sleep 0.01; done) &' > "${V}/opengrep/opengrep.sh"
+cancel TERM "SIGTERM, and a child still writes" "${RT}/busy"
+check "SIGTERM, and a child still writes: it did (control)" test -e "${RT}/written"
+check "SIGTERM, and a child still writes: no private files are left" test -z "$(find "${RT}" -maxdepth 1 -name 'verifix-opengrep.*')"
+# The signal comes after the start of the script and before the driver has its id.
+fresh
+echo hang > "${RT}/verifix-engine/mode"
+# shellcheck disable=SC2016 # the variables of the script.
+sed -i 's/^  setsid "$@" < .*&$/&\n  kill -TERM $$/' "${V}/verify.sh"
+check "SIGTERM while the script starts: the copy sends it (control)" grep -qxF '  kill -TERM $$' "${V}/verify.sh"
+stage check
+stage apply
+stage engines
+check "SIGTERM while the script starts: the driver ends with 143" test "${RC}" -eq 143
+all_ended "SIGTERM while the script starts"
+check "SIGTERM while the script starts: no private files are left" test -z "$(find "${RT}" -maxdepth 1 -name 'verifix-opengrep.*')"
+# The signal comes while the tools are tried: ps is slow, or a tool hangs.
+# A slow ps needs less than its limit, so without the signal the engine would start.
+for try in "TERM ps 0.5" "INT ps 0.5" "HUP ps 0.5" "INT ps 60" "INT pkill 60"; do
+  read -r signal tool seconds <<< "${try}"
+  name="SIG${signal} while the tools are tried, and ${tool} takes ${seconds} s"
+  fresh
+  stage check
+  stage apply
+  # shellcheck disable=SC2016 # the variables of the script.
+  replace "${tool}" ': > "${RUNNER_TEMP}/trying"
+sleep '"${seconds}"'
+exec "/usr/bin/${0##*/}" "$@"'
+  PATH="${T}/bin" RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" env --default-signal=INT bash "${V}/verify.sh" engines >> "${D}/log" 2> /dev/null &
+  pid=$!
+  for _ in $(seq 1 200); do [[ ! -e "${RT}/trying" ]] || break; sleep 0.05; done
+  check "${name}: they are tried (control)" test -e "${RT}/trying"
+  start=${SECONDS}
+  kill "-${signal}" "${pid}"
+  wait "${pid}"
+  check "${name}: the driver ends within 15 seconds, with 143" test "$?:$((SECONDS - start < 15))" == "143:1"
+  restore "${tool}"
+  engines_not_run "${name}"
+done
+# setsid is slow, so the first process has no session yet when the signal comes.
+# The process is there under its id only. The call that tries the tools is normal.
+fresh
+# shellcheck disable=SC2016 # the variables of the script.
+replace setsid '[[ "$1" != --wait ]] || exec /usr/bin/setsid "$@"
+: > "${RUNNER_TEMP}/busy"
+exec sleep 20'
+PATH="${T}/bin" cancel TERM "SIGTERM before there is a session" "${RT}/busy"
+restore setsid
 fresh
 echo hang > "${V}/bandit/engine.mode"
 cancel TERM "SIGTERM during Bandit" "${RT}/verifix-bandit/bin/argv"
@@ -554,6 +743,10 @@ RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" results > /de
 check "a log that is full: results fails, and leaves no results file" test "$?:$(ls "${RT}/verifix-out")" == "1:"
 stage results
 check "a log that is full: a later results writes the file" test "${RC}:$(sha256sum < "${OUT}")" == "0:${before}"
+# The reader of the pipe has ended before results writes to it.
+{ sleep 0.5; RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" env --default-signal=PIPE bash "${V}/verify.sh" results 2> /dev/null; } | true
+check "a log that is a closed pipe: results fails, and leaves no results file" test "${PIPESTATUS[0]}:$(ls "${RT}/verifix-out")" == "1:"
+stage results
 touch "${OUT}.part"
 echo x > "${S}/applied"
 stage results
