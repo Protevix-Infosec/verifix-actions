@@ -56,12 +56,13 @@ The output is first written as `<out.json>.part`. When Bandit reported no error,
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
-Both commands take an optional last argument, a number of seconds, for a job with little time left. It lowers the time limit of pip (300 seconds) or of the Bandit engine (600 seconds) and can never raise it. The other steps come on top, and some of them have no limit of their own, so the caller must put a limit around the whole script.
+Both commands take an optional last argument, a number of seconds, for a job with little time left. It lowers the time limit of pip (300 seconds) or of the Bandit engine (600 seconds) and can never raise it. The other steps come on top, and some of them have no limit of their own, so `verify/verify.sh` puts a limit around the whole script.
 
 ## Scripts of the verify job (not in use yet)
 
-These scripts are for the verify job of Verifix ADR-0035. **No workflow calls them.** The code that reads and applies a fix bundle does not exist yet.
+These scripts are for the verify job of Verifix ADR-0035. **No workflow calls them.** The code that reads and applies a fix bundle does not exist yet, and until it does `verify.sh` refuses every bundle.
 
+- `verify/verify.sh check|apply|engines|results` runs the stages of the job. A refused bundle, a failed apply or a failed engine does not fail the job: the stage ends normally and the results file says what happened. All engines share one deadline, 20 minutes after the start of the job. An engine that has no time left is reported as a timeout. A script that reaches its outer limit has no result, which is an error.
 - `verify/opengrep/opengrep.sh <target> <covered.json> <out.json> <seconds>` scans the patched tree with Opengrep. Its checks and engine arguments are a byte copy of the scan step in `scan.yml`, and a test fails if the two differ. A covered file counts as scanned only if Opengrep lists it among the files it scanned.
 - `verify/body/results.py` builds the results file: the callback body of ADR-0035 §4 without the two fields that only the report job can add. A document of an engine that is missing, cut off, contradictory or not exactly as expected is an error in that file, never a pass. `differential` and `regression` are always `null`, because no such step exists. `tests/fixtures/verify/results/` has the exact file for every state and every Bandit code.
 
@@ -69,7 +70,7 @@ The results file holds the paths of the covered files, rule and check ids, CWE n
 
 ### Runner bundle (not published or used yet)
 
-A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the six files a verify job will need into one plain tar, with their layout: `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
+A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the seven files a verify job will need into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
 
 ## Verify workflow (dormant skeleton)
 
@@ -155,7 +156,7 @@ Required repository settings:
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the workflow scripts, run against the exact `run:` text in `scan.yml` and `verify.yml`.
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
-- `verify/opengrep/opengrep.sh` and `verify/body/results.py`: the Opengrep scan and the results file of a verify job. `tests/verify-opengrep.sh` and `tests/verify-results.sh` test them; `tests/verify-unit.sh` runs both.
+- `verify/verify.sh`, `verify/opengrep/opengrep.sh` and `verify/body/results.py`: the stages of a verify job, its Opengrep scan and its results file. `tests/verify-driver.sh`, `tests/verify-opengrep.sh` and `tests/verify-results.sh` test them; `tests/verify-unit.sh` runs all three.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
 - `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.

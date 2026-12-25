@@ -25,6 +25,7 @@ FILES=(
   verify/body/results.py
   verify/limits.json
   verify/opengrep/opengrep.sh
+  verify/verify.sh
 )
 
 [[ $# -eq 1 && -n "$1" ]] || fail "bundle_usage"
