@@ -187,6 +187,11 @@ head -c 1000001 /dev/zero | tr '\0' '/' > "${D}/src/other.js"
 run
 is_not_ok "a source file over the size limit" incomplete
 check "a source file over the size limit: the engine did not run" test ! -e "${RT}/verifix-engine/argv"
+fresh clean
+printf '#!/bin/tool\n# coding: latin-1\nx = 1\n' > "${D}/src/other.py"
+run
+is_not_ok "a Python file that declares another encoding" incomplete
+check "a Python file that declares another encoding: the engine did not run" test ! -e "${RT}/verifix-engine/argv"
 
 echo "# At most 2,000 results in the covered files"
 fresh "many 2000"
