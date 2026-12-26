@@ -31,9 +31,9 @@
 #   are required checks, so each must equal its job id;
 # - .github/workflows holds a file this check does not read, or a link;
 # - a workflow or a script under verify/ mentions pip, another Python
-#   installer, curl or wget outside the exact commands listed in rule 10, or
-#   verify/ holds an unknown file, or one of them pipes into a shell or an
-#   interpreter;
+#   installer, curl, wget or a download module of Python outside the exact
+#   commands listed in rule 10, or verify/ holds an unknown file, or one of them
+#   pipes into a shell or an interpreter;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
 #   (ADR-0011, ADR-0030 section 6). It also may not mention verify.yml, the
 #   runner bundle, the fix bundle or its capability, not even in a comment;
@@ -485,18 +485,19 @@ jobs:
           [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name verify.yml, the runner bundle, the fix bundle or its capability"
 
           # 10. Installers and downloads. The workflows and verify/ may mention
-          #     pip, another Python installer, curl or wget only in the exact
-          #     blocks listed below, each exactly once, and in plain comment
-          #     lines (no quote, backquote, dollar or backslash, which could end
-          #     a string or run something). Anything else that has one of these
-          #     words fails, whatever it does. verify/ holds only known files.
-          #     A new command means changing this list in the same review.
-          #     A pipe into a shell or an interpreter fails too.
+          #     pip, another Python installer, curl, wget or a download module of
+          #     Python only in the exact blocks listed below, each exactly once,
+          #     and in plain comment lines (no quote, backquote, dollar or
+          #     backslash, which could end a string or run something). Anything
+          #     else that has one of these words fails, whatever it does.
+          #     verify/ holds only known files. A new command means changing
+          #     this list in the same review. A pipe into a shell or an
+          #     interpreter fails too.
           #
           #     This catches mistakes, not intent: the controls against intent
           #     are the SHA allow-list on the Verifix side and the owner's
           #     review of each change.
-          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget'
+          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are
@@ -585,9 +586,10 @@ jobs:
           only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
 
           verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
-          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/limits.json' ]] \
-            || fail "verify/: only limits.json, bandit/bandit.ini and bandit/bandit.sh are expected, as regular files"
-          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/limits.json > "${work}/verify.text" || fail "verify/: cannot be read"
+          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/body/results.py\nf verify/limits.json\nf verify/opengrep/opengrep.sh\nf verify/verify.sh' ]] \
+            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py and opengrep/opengrep.sh are expected, as regular files"
+          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/limits.json \
+            verify/opengrep/opengrep.sh verify/verify.sh > "${work}/verify.text" || fail "verify/: cannot be read"
           cat > "${work}/verify.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---

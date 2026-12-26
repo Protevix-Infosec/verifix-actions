@@ -28,7 +28,9 @@
 #   verify-unit             the runner bundle: refused input, exact contents,
 #                           the same bytes in any environment, and the Bandit
 #                           script run from the extracted bundle with a stub
-#                           engine.
+#                           engine. Also the scripts of the verify job, which no
+#                           workflow calls yet: the stage driver, the Opengrep
+#                           script with a stub engine, and the results file.
 #   runner-bundle           builds the bundle twice and compares it with the
 #                           committed SHA-256 (runner-bundle/SHA256).
 # No job has secrets or write permissions, and none runs customer code.
@@ -60,7 +62,7 @@ jobs:
           set -euo pipefail
           shellcheck --version
           shellcheck -x -S warning tests/*.sh tests/fixtures/stubs/*.sh tests/fixtures/bandit/*.sh \
-            verify/bandit/*.sh requirements/*.sh runner-bundle/*.sh
+            tests/fixtures/verify/*.sh verify/*.sh verify/*/*.sh requirements/*.sh runner-bundle/*.sh
 
       - name: Unit tests
         run: bash tests/unit.sh

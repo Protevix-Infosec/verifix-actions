@@ -95,7 +95,7 @@ fixtures=.github/workflows/fixtures.yml
 bandit=verify/bandit/bandit.sh
 extra="outside the expected commands"
 changed="an expected install or download command was changed"
-unknown="only limits.json, bandit/bandit.ini and bandit/bandit.sh are expected"
+unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py and opengrep/opengrep.sh are expected"
 # add <file> <command>: adds a line to the first run script of a workflow
 # that has "set -euo pipefail". Used inside the mutation programs.
 export ADD='add() { L="$2" perl -0pi -e "s/( +)set -euo pipefail\n/\$1set -euo pipefail\n\$1\$ENV{L}\n/" "$1"; }'
@@ -217,6 +217,19 @@ mutate "the Bandit script replaced by a link" "${unknown}" "mv ${bandit} b.sh; l
 mutate "no limits.json" "${unknown}" "rm verify/limits.json"
 mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.json; ln -s ../l.json verify/limits.json"
 mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
+# Every other file under verify/ is read too, must be there and is no link.
+for f in verify/verify.sh verify/opengrep/opengrep.sh verify/body/results.py; do
+  mutate "an installer appended to ${f}" "verify/: pip, another installer" "echo 'pip install x' >> ${f}"
+  mutate "a pipe into a shell appended to ${f}" "verify/: ${piped}" "echo 'cat x | sh' >> ${f}"
+  mutate "no ${f}" "${unknown}" "rm ${f}"
+  mutate "${f} replaced by a link" "${unknown}" "mv ${f} moved; ln -s \"\${PWD}/moved\" ${f}"
+done
+for line in 'import urllib.request' 'from urllib import request' 'urlopen(x)' 'import http.client'; do
+  export LINE="${line}"
+  mutate "a download module of Python: ${line}" "${extra}" "printf '%s\n' \"\${LINE}\" >> verify/body/results.py"
+  mutate "a download module of Python in a workflow: ${line}" "${extra}" \
+    "eval \"\${ADD}\"; add ${fixtures} \"python3 -c '\${LINE}'\""
+done
 mutate "no verify/ directory" "verify/: cannot be listed" "rm -r verify"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"
