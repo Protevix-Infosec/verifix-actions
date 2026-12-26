@@ -224,7 +224,7 @@ for f in verify/verify.sh verify/opengrep/opengrep.sh verify/body/results.py; do
   mutate "no ${f}" "${unknown}" "rm ${f}"
   mutate "${f} replaced by a link" "${unknown}" "mv ${f} moved; ln -s \"\${PWD}/moved\" ${f}"
 done
-for line in 'import urllib.request' 'from urllib import request' 'urlopen(x)' 'import http.client'; do
+for line in 'import urllib.request' 'from urllib import request' 'urlopen(x)' 'import http.client' 'from http import client'; do
   export LINE="${line}"
   mutate "a download module of Python: ${line}" "${extra}" "printf '%s\n' \"\${LINE}\" >> verify/body/results.py"
   mutate "a download module of Python in a workflow: ${line}" "${extra}" \

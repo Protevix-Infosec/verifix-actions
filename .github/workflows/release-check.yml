@@ -31,7 +31,7 @@
 #   are required checks, so each must equal its job id;
 # - .github/workflows holds a file this check does not read, or a link;
 # - a workflow or a script under verify/ mentions pip, another Python
-#   installer, curl, wget or a download module of Python outside the exact
+#   installer, curl, wget, or urllib or http.client of Python outside the exact
 #   commands listed in rule 10, or verify/ holds an unknown file, or one of them
 #   pipes into a shell or an interpreter;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
@@ -485,9 +485,9 @@ jobs:
           [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name verify.yml, the runner bundle, the fix bundle or its capability"
 
           # 10. Installers and downloads. The workflows and verify/ may mention
-          #     pip, another Python installer, curl, wget or a download module of
-          #     Python only in the exact blocks listed below, each exactly once,
-          #     and in plain comment lines (no quote, backquote, dollar or
+          #     pip, another Python installer, curl, wget, or urllib or http.client
+          #     of Python only in the exact blocks listed below, each exactly
+          #     once, and in plain comment lines (no quote, backquote, dollar or
           #     backslash, which could end a string or run something). Anything
           #     else that has one of these words fails, whatever it does.
           #     verify/ holds only known files. A new command means changing
@@ -497,7 +497,7 @@ jobs:
           #     This catches mistakes, not intent: the controls against intent
           #     are the SHA allow-list on the Verifix side and the owner's
           #     review of each change.
-          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client'
+          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client|\bfrom\s+http\s+import\b'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are
@@ -520,7 +520,7 @@ jobs:
               ok) ;;
               missing) fail "$1: an expected install or download command was changed, removed or repeated" ;;
               piped) fail "$1: a pipe into a shell or an interpreter" ;;
-              *) fail "$1: pip, another installer, curl or wget outside the expected commands" ;;
+              *) fail "$1: pip, another installer, or a download command or module, outside the expected commands" ;;
             esac
           }
           # Every string and key of a workflow, so env values count too.
