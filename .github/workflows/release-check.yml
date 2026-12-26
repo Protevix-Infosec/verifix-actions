@@ -471,8 +471,8 @@ jobs:
           [[ "${found}" == "${want}" && ! -e .github/actions ]] \
             || fail "an unexpected file in .github/workflows, one that is not a regular file, or a local action"
 
-          # 9. Bandit is for verify jobs only. Its placement is decided by a
-          #    later ADR; until then no part of scan.yml may name it.
+          # 9. Bandit is for verify jobs only (ADR-0035 section 5). No part of
+          #    scan.yml may name it.
           n="$(jq '[.. | if type == "object" then keys[] elif type == "string" then . else empty end
             | select(test("bandit|(^|[^[:alnum:]_])pip[0-9.]*[^[:alnum:]_]"; "i"))] | length' "${scan_json}" 2> /dev/null)" \
             || fail "scan.yml: unexpected shape"

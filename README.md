@@ -83,7 +83,7 @@ A reusable workflow does not bring the other files of its repository along. `run
 
 It does not check out code, run an engine, upload results or send a callback, and no job in it can request an OIDC token. Later changes add those parts.
 
-Four things follow Verifix ADR-0035, which is proposed and not accepted, so they may change: that verify is a separate file, the Python-only profiles, the comparison of the inputs with the event, and the `status` output of the fetch step. The retries, including those on 5xx, are an owner decision of 2026-12-24 and are not in an ADR yet. They do not change ADR-0030's single successful fetch.
+Five things follow Verifix ADR-0035 (accepted): that verify is a separate file, the Python-only profiles, the comparison of the inputs with the event, the `status` output of the fetch step, and its retries (section 3.8), including those on 5xx. The retries do not change ADR-0030's single successful fetch.
 
 `release-check` fixes the structure of `verify.yml`, its step names, the fetch command and the last step. It does not check what the platform, validate and fetch scripts do. `tests/verify-workflow.sh` covers that, and `release-check` requires the `unit` job to run it.
 

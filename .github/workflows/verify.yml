@@ -5,11 +5,10 @@
 # caller template does not name it.
 # Design: Verifix ADR-0026 (Accepted) sections 1 to 4 and ADR-0030 (Accepted)
 # sections 3 to 6 (fix bundle, dispatch payload v2, bundle fetch, verify job).
-# Four things follow ADR-0035, which is proposed and not accepted, so they may
-# change: that this is a separate file, the Python-only language profiles, the
-# comparison of the inputs with the event, and the fetch step's output `status`.
-# The retries, including those on 5xx, are an owner decision of 2026-12-24 and
-# are not in an ADR yet. They do not change ADR-0030's single successful fetch.
+# Five things follow ADR-0035 (Accepted): that this is a separate file, the
+# Python-only language profiles, the comparison of the inputs with the event,
+# the fetch step's output `status`, and its retries (section 3.8), including
+# those on 5xx. The retries do not change ADR-0030's single successful fetch.
 #
 # One job today:
 #   verify  contents: read only. No id-token. Checks the runner platform, masks

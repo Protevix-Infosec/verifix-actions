@@ -192,6 +192,16 @@ printf '#!/bin/tool\n# coding: latin-1\nx = 1\n' > "${D}/src/other.py"
 run
 is_not_ok "a Python file that declares another encoding" incomplete
 check "a Python file that declares another encoding: the engine did not run" test ! -e "${RT}/verifix-engine/argv"
+# A check that fails, in a copy of the script, is an error and never ok.
+for part in sizes contents; do
+  fresh clean
+  SCRIPT="${D}/opengrep.sh"
+  sed "s/\"\$(check_target_${part} \"\${target}\")\"/\"\$(false)\"/" "${script}" > "${SCRIPT}"
+  check "check_target_${part} is replaced in the copy (control)" grep -qF 'status="$(false)" || status="error"' "${SCRIPT}"
+  run
+  is_not_ok "check_target_${part} fails" error
+  check "check_target_${part} fails: the engine did not run" test ! -e "${RT}/verifix-engine/argv"
+done
 
 echo "# At most 2,000 results in the covered files"
 fresh "many 2000"
