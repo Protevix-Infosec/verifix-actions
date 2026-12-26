@@ -448,6 +448,10 @@ jobs:
           #     regular expressions. Java is exempt because a test shows that
           #     the bundled Java rules lose nothing (e2e, on every Java fixture
           #     in the bundle), not because of how Opengrep works;
+          #   - a Python target that declares an encoding other than UTF-8 in
+          #     its first two lines, as Python 3 reads them. Opengrep reads
+          #     every file as UTF-8. Of the names Python has for UTF-8, only
+          #     the usual ones pass;
           #   - a target with a line break Opengrep does not see, so that a
           #     comment hides the code after it: a CR without an LF in any
           #     language, or U+2028 or U+2029 in JavaScript or TypeScript;
@@ -486,6 +490,17 @@ jobs:
                 incomplete() unless $language eq "java" || defined(text($data));
                 incomplete() if $data =~ /\r(?!\n)/;
                 incomplete() if $language =~ /\b[jt]s\b/ && $data =~ /\xE2\x80[\xA8\xA9]/;
+                next unless $language =~ /\bpython\b/;
+                # The second line counts only if the first has no code.
+                my ($first, $second) = $data =~ /\A(?:\xEF\xBB\xBF)?([^\n]*)(?:\n([^\n]*))?/;
+                for my $line ($first, $second // "") {
+                  if ($line =~ /\A[ \t\f]*#.*?coding[:=][ \t]*([A-Za-z0-9._-]+)/) {
+                    (my $encoding = lc $1) =~ tr/_/-/;
+                    incomplete() unless $encoding =~ /\A(?:u8|utf-?8-*|utf-8-.*)\z/;
+                    last;
+                  }
+                  last unless $line =~ /\A[ \t\f]*(?:#|\r?\z)/;
+                }
               }
               my $root = Cwd::realpath(".");
               defined($root) or die "root";

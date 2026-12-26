@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Unit tests for the scan.yml step scripts. Runs the exact run: text from
-# .github/workflows/scan.yml (see lib.sh). Needs bash, jq, yq v4, GNU tar,
-# coreutils and network access to github.com (one test downloads the pinned
-# rules asset to prove a wrong pin is refused).
+# .github/workflows/scan.yml (see lib.sh). Needs bash, jq, perl, yq v4, GNU tar,
+# coreutils, /usr/bin/python3 and network access to github.com (one test
+# downloads the pinned rules asset to prove a wrong pin is refused).
 #
 # Usage: bash tests/unit.sh   (from the repository root)
 set -uo pipefail
@@ -450,6 +450,91 @@ z_utf8_java_exec() { printf '// \351\nclass A {}\n' > "$1/A.java"; chmod 755 "$1
 content_case "an executable Latin-1 *.java without a shebang word is allowed" ok z_utf8_java_exec
 z_utf8_other() { printf '\351' | tee "$1/notes.txt" "$1/a.rb" > "$1/APP.PY"; }
 content_case "files that are not targets may have any encoding" ok z_utf8_other
+
+echo "# Python files that declare another encoding fail closed"
+# declares <name> <wanted> <printf format>: the contents of a Python file.
+declares() { utf8_case "$1" "$2" a.py "$3"; }
+for enc in utf-8 UTF-8 utf8 UTF8 utf_8 Utf_8 U8 utf-8-sig utf-8-unix utf_8_sig; do
+  declares "line 1 declares ${enc}" ok "# -*- coding: ${enc} -*-\nx = 1\n"
+  declares "line 2 declares ${enc}" ok "#!/usr/bin/env python3\n# coding=${enc}\nx = \"\303\251\"\n"
+done
+for name in 'utf8-*-' 'utf-8-*-' 'utf8_' 'UTF8--'; do
+  declares "a declaration that ends in ${name}" ok "# -*- coding:${name}\nx = 1\n"
+done
+for enc in ascii latin-1 latin1 iso-8859-15 cp1252 gbk big5 shift_jis euc-kr koi8-r utf-7 utf-16 utf-32 \
+  utf utf88 utf8-1 utf-80 utf8-sig xutf-8 no-such-name .; do
+  declares "line 1 declares ${enc}" incomplete "# -*- coding: ${enc} -*-\nx = 1\n"
+  declares "line 2 declares ${enc}" incomplete "#!/usr/bin/env python3\n# vim: set fileencoding=${enc} :\nx = 1\n"
+done
+for first in '' ' \t\f' '#' '# a comment' '\f# x' '\r' '# x\r' '\357\273\277' '\357\273\277# x' '# coding: ' '# coding : utf-8' '# Coding: utf-8'; do
+  declares "line 2 counts after $(printf '%q' "${first}")" incomplete "${first}\n# coding: latin-1\nx = 1\n"
+done
+for first in 'x = 1' '"""' '\\\\' '; # x' 'x # coding: latin-1' '\v# coding: latin-1' '# coding: utf-8' '\302\240'; do
+  declares "line 2 does not count after $(printf '%q' "${first}")" ok "${first}\n# coding: latin-1\n"
+done
+declares "line 3 does not count" ok '#\n#\n# coding: latin-1\nx = 1\n'
+declares "no line end after the declaration" incomplete '# coding: latin-1'
+declares "no line end after line 2" incomplete '\n# coding: latin-1'
+declares "CRLF line ends" incomplete '# x\r\n# coding: latin-1\r\nx = 1\r\n'
+declares "CRLF line ends, UTF-8" ok '# x\r\n# coding: utf-8\r\nx = 1\r\n'
+declares "a byte order mark and latin-1" incomplete '\357\273\277# coding: latin-1\nx = 1\n'
+declares "a byte order mark and utf-8" ok '\357\273\277# coding: utf-8\nx = 1\n'
+declares "space before the comment" incomplete ' \t\f # coding: latin-1\nx = 1\n'
+declares "the first of two names counts, latin-1" incomplete '# coding: latin-1 coding: utf-8\n'
+declares "the first of two names counts, utf-8" ok '# coding: utf-8 coding: latin-1\n'
+declares "a name after an empty one counts" incomplete '# coding: \302\240 coding=latin-1\n'
+declares "no space before the word" incomplete '#encoding=latin-1\n'
+declares "a tab before the name" incomplete '# coding:\t latin-1\n'
+declares "a colon with a space before it is no declaration" ok '# coding : latin-1\n'
+declares "the word without a name is no declaration" ok '# coding:\n# a comment on coding\nx = 1\n'
+declares "an empty file" ok ''
+declares "one line end" ok '\n'
+z_enc_long() { { printf '#'; head -c 999980 /dev/zero | tr '\0' 'x'; printf ' coding: latin-1\n'; } > "$1/a.py"; }
+content_case "a declaration at the end of a very long line" incomplete z_enc_long
+z_enc_late() { mkdir "$1/z"; echo 'x = 1' | tee "$1/a.py" "$1/b.js" > "$1/C.java"; printf '# coding: latin-1\n' > "$1/z/z.py"; }
+content_case "one such file among good ones" incomplete z_enc_late
+utf8_case "a declaration in *.pyi" incomplete a.pyi '# coding: latin-1\n'
+for sfx in .js .ts .java .txt; do
+  utf8_case "a declaration in *${sfx} means nothing" ok "f${sfx}" '# coding: latin-1\n'
+done
+for word in python python2 python3; do
+  script_nul "#!/usr/bin/env ${word}\n# coding: latin-1\n"; content_case "a declaration in a ${word} script" incomplete z_fmt
+done
+script_nul '#!/usr/bin/env node\n# coding: latin-1\n'; content_case "a declaration in a node script means nothing" ok z_fmt
+script_nul '#!/usr/bin/env python3\n# coding: utf-8\n'; content_case "a python script that declares UTF-8" ok z_fmt
+z_enc_both() { printf '#!/usr/bin/env python3\n# coding: latin-1\n' > "$1/a.js"; chmod 755 "$1/a.js"; }
+content_case "a declaration in an executable *.js that is also a python script" incomplete z_enc_both
+# The same answer as Python's own reader, on lines made of the pieces that
+# matter. Only the names of UTF-8 may differ, and none is used here but utf-8.
+z_enc_py='
+import io, os, random, sys, tokenize
+random.seed(221)
+parts = ["#", " ", "\t", "\f", "\v", "\r\n", "\n", "\n", "coding", "coding:", "coding=", ":", "=", "utf-8", "latin-1", "ascii", "-", ".",
+         "x", "_", "\u00e9", "\u00a0", "\ufeff", "# coding: latin-1", "# coding: utf-8", "# x\n"]
+for i in range(int(sys.argv[2])):
+    data = ("\ufeff" if random.random() < 0.1 else "") + "".join(random.choice(parts) for _ in range(random.randrange(1, 9)))
+    data = data.encode()
+    try:
+        ok = tokenize.detect_encoding(io.BytesIO(data).readline)[0] in ("utf-8", "utf-8-sig")
+    except SyntaxError:
+        ok = False
+    folder = os.path.join(sys.argv[1], "ok" if ok else "not")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "%05d.py" % i), "wb") as file:
+        file.write(data)
+'
+z_enc_dir="${T}/declared"
+/usr/bin/python3 -I -c "${z_enc_py}" "${z_enc_dir}" 6000
+check "random lines: enough of each kind (control)" test "$(find "${z_enc_dir}/ok" -type f | wc -l)" -ge 1000 -a "$(find "${z_enc_dir}/not" -type f | wc -l)" -ge 300
+z_enc_ok() { cp -r "${z_enc_dir}/ok" "$1/ok"; }
+content_case "random lines that Python reads as UTF-8 are all allowed" ok z_enc_ok
+wrong=0
+for f in "${z_enc_dir}/not"/*.py; do
+  rm -rf "${T}/one"; mkdir "${T}/one"; cp "${f}" "${T}/one/a.py"
+  [[ "$(RUNNER_TEMP="${T}" bash -c 'source "$1"; check_target_contents "$2"' _ "${T}/scan-lib.sh" "${T}/one")" == incomplete ]] || wrong=$((wrong + 1))
+  tried=$((${tried:-0} + 1)); (( tried < 300 )) || break
+done
+check "random lines that Python reads as something else: 300 tried, all refused" test "${tried}:${wrong}" == "300:0"
 
 echo "# Target files the engine would misread fail closed: line breaks"
 for sfx in .py .pyi .js .jsx .cjs .mjs .ts .tsx .java .min.js .d.ts; do
