@@ -39,22 +39,53 @@ The callback URL and the audience are constants baked into each release. They ar
 
 ## Bandit for verify jobs (not in use yet)
 
-`verify/bandit/bandit.sh` runs Bandit 1.9.4, the second engine for Python findings (Verifix ADR-0011, ADR-0020 and ADR-0030 §7). **It is dormant:** no workflow calls it, and scan jobs never run Bandit. Verifix RC2-b0 decides where the verify job lives and what its callback carries.
+`verify/bandit/bandit.sh` runs Bandit 1.9.4, the second engine for Python findings (Verifix ADR-0011, ADR-0020 and ADR-0030 §7). **It is dormant:** no workflow calls it, and scan jobs never run Bandit. Verifix ADR-0035 describes where the verify job lives and what its callback carries.
 
 - `bandit.sh install` checks for CPython 3.12 on x86_64. It then installs `requirements/bandit-1.9.4.lock.txt` from PyPI into a new virtual environment under `RUNNER_TEMP`, with `--require-hashes` and wheels only. If PyPI is unreachable or a hash differs, it fails.
 - `bandit.sh run <target> <covered.json> <out.json>` scans the target with the Verifix `engines.json` arguments and `verify/bandit/bandit.ini`. `# nosec` comments, `.bandit` files and other configuration in the repository have no effect.
 
-The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. These make the whole run an error, never a run with no results: a crash, a timeout, too much memory or output, malformed output, a file Bandit could not read or parse, a check that failed inside Bandit, or a `.py` or `.pyw` file that Bandit did not scan.
+The output lists each covered file with the check ids, CWE numbers and line numbers Bandit reported. It is a local, interim format, not the callback contract. These make the whole run an error, never a run with no results: a crash, a timeout, too much memory or output, malformed output, a file Bandit could not read or parse, a check that failed inside Bandit, or a `.py` or `.pyw` file that Bandit did not scan. The output of such a run has the same fixed `error_code` as the log. If the target cannot be read, or if one of the two walks of it before Bandit starts takes over 30 seconds, the run is refused and there is no output file.
 
-There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is skipped. That does not fail the run, because many ordinary repositories have such files, but the output names and counts every skipped file, and the log gives the count. When the run is an error, the output says `null` instead of a list.
+There is one exception. By default Bandit leaves out every path that contains `.git`, `.hg`, `.svn`, `.bzr`, `.tox`, `.eggs`, `CVS` or `__pycache__`, which includes `.github/`. A covered file there is an error. Any other Python file there is skipped. That does not fail the run, because many ordinary repositories have such files, but the job log names every skipped file and gives the count. The output has only the count, `skipped_count`. When `run_status` is `error`, no name is printed and the count is `null`. Files below a directory named exactly `.git` are Git's own files, not files of the repository, so they are neither named nor counted.
 
-`verify/limits.json` limits the skipped files: how many there are, the bytes of one name and of all names together, and the seconds for the whole step that finds them, which reads Bandit's output, walks the target and compares the two. Over any limit the whole run is an error (`bandit_skipped_limit`), and the list is never cut short. No input, environment variable or repository file changes the limits. If `limits.json` is missing or invalid, the run is refused. `docs/bandit-skipped-limits.md` has the measurements behind the values.
+Each name is on its own line after `verifix: bandit skipped: `, sorted by its bytes. ASCII letters, digits, `.`, `_`, `-` and `/` are printed as they are. Every other byte is written as `\xHH`, so a file name cannot start a workflow command or hide text in the log.
+
+The output is first written as `<out.json>.part`. When Bandit reported no error, the script prints the names and the counts, and renames the file to `<out.json>` as its last step. If the log cannot be written, or the script is stopped before that step, there is no `<out.json>`. The line with the counts therefore does not say that the run is ok. Use the exit code and `<out.json>`.
+
+`verify/limits.json` limits the skipped files: how many there are, the bytes of one name and of all printed lines together, and the seconds for the whole step that finds them, which reads Bandit's output, walks the target and compares the two. Over any limit the whole run is an error (`bandit_skipped_limit`), and the list is never cut short. No input, environment variable or repository file changes the limits. If `limits.json` is missing or invalid, the run is refused. `docs/bandit-skipped-limits.md` has the measurements behind the values.
 
 Bandit reads source with the parser of the Python it runs on, which is always 3.12, also for `python-3.11` repositories. The Verifix report must disclose this.
 
+Both commands take an optional last argument, a number of seconds, for a job with little time left. It lowers the time limit of pip (300 seconds) or of the Bandit engine (600 seconds) and can never raise it. The other steps come on top, and some of them have no limit of their own, so `verify/verify.sh` puts a limit around the whole script.
+
+## Scripts of the verify job (not in use yet)
+
+These scripts are for the verify job of Verifix ADR-0035. **No workflow calls them.** The code that reads and applies a fix bundle does not exist yet, and until it does `verify.sh` refuses every bundle.
+
+- `verify/verify.sh check|apply|engines|results` runs the stages of the job. A refused bundle, a failed apply or a failed engine does not fail the job: the stage ends normally and the results file says what happened. All engines share one deadline, 20 minutes after the start of the job. An engine that has no time left is reported as a timeout. A script that reaches its outer limit has no result, which is an error.
+- `verify/opengrep/opengrep.sh <target> <covered.json> <out.json> <seconds>` scans the patched tree with Opengrep. Its checks and engine arguments are a byte copy of the scan step in `scan.yml`, and a test fails if the two differ. A covered file counts as scanned only if Opengrep lists it among the files it scanned.
+- `verify/body/results.py` builds the results file: the callback body of ADR-0035 §4 without the two fields that only the report job can add. A document of an engine that is missing, cut off, contradictory or not exactly as expected is an error in that file, never a pass. `differential` and `regression` are always `null`, because no such step exists. `tests/fixtures/verify/results/` has the exact file for every state and every Bandit code.
+
+The results file holds the paths of the covered files, rule and check ids, CWE numbers, line numbers and one count. It has no source text, engine message or name of any other file. The log has fixed codes and counts, and the names of skipped files as described above.
+
 ### Runner bundle (not published or used yet)
 
-A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the four files a verify job will need into one plain tar, with their layout: `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
+A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the seven files a verify job will need into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. No asset is published, and no workflow downloads or uses the bundle.
+
+## Verify workflow (dormant skeleton)
+
+`.github/workflows/verify.yml` will check a proposed fix in the customer's own GitHub Actions (Verifix ADR-0030). **Today it is a dormant skeleton:** no workflow calls it, the caller template does not name it, and a run always ends in failure with `verify_not_available`. It has one job, `verify`, with `contents: read` only:
+
+1. Checks that the runner is Linux X64.
+2. Reads the nonce and the bundle capability from the dispatch event, checks their exact form and masks both in the job log before it prints anything else. It then checks the event, the eight payload fields (`schema_version` 2, `kind` `verify`, `python-3.11` or `python-3.12`) and that the four inputs equal the dispatched values.
+3. Fetches the fix bundle with an empty POST to `https://verifix-cb.protevixinfosec.com/v1/actions/bundle`, a constant baked into the file. It tries again at most 3 times, after 2, 5 and 8 seconds, only when there was no HTTP status or the status was 404 or 5xx, and never after a 200. Redirects are not followed. The bundle is kept only if it is at most 1 MiB and has the dispatched SHA-256. It is not parsed. The step's output is `ok` or `bundle_fetch_failed`.
+4. Fails with `verify_not_available`.
+
+It does not check out code, run an engine, upload results or send a callback, and no job in it can request an OIDC token. Later changes add those parts.
+
+Five things follow Verifix ADR-0035 (accepted): that verify is a separate file, the Python-only profiles, the comparison of the inputs with the event, the `status` output of the fetch step, and its retries (section 3.8), including those on 5xx. The retries do not change ADR-0030's single successful fetch.
+
+`release-check` fixes the structure of `verify.yml`, its step names, the fetch command and the last step. It does not check what the platform, validate and fetch scripts do. `tests/verify-workflow.sh` covers that, and `release-check` requires the `unit` job to run it.
 
 ## Releasing
 
@@ -77,21 +108,26 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - a job lacks the expected explicit permissions or a timeout, or `runs-on` is not `ubuntu-24.04`;
 - `overwrite: true` is used;
 - an expression appears inside a `run:` script;
-- the caller template drifts;
+- the caller template drifts, or `templates/` holds anything else;
+- a job in `fixtures.yml` is added, removed or renamed, does not run exactly its own test scripts, the triggers of `fixtures.yml` change, or a job name in `release-check.yml` changes;
+- `.github/workflows` holds an unknown file or a link;
 - the scan supply chain drifts:
   - the Opengrep and rules URLs are not the two github.com literals;
   - a pin is not a literal, or the Opengrep pin is not the `engines.json` value;
   - a `chmod` or `tar` comes before the hash check;
   - another scan step downloads, extracts or runs `chmod`;
 - the scan job does not start with the platform gate, the timeouts or concurrency change, or the report job checks out code;
+- `verify.yml` does not have the structure of the dormant skeleton, its bundle URL is not on the callback host, or its step names, fetch command or last step change;
+- `scan.yml` names Bandit or pip outside YAML comments, or names `verify.yml`, the runner bundle, the fix bundle or its capability, also in a comment;
 - actionlint, which is pinned by version and checksum, reports a problem.
 
-`fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml`:
-- unit tests (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
-- a real Opengrep scan of `tests/fixtures/repo`;
+`fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml` and `verify.yml`:
+- unit tests of `scan.yml` (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
+- tests of the `verify.yml` steps (payload and input checks, masking, the bundle fetch, the last step), in the same `unit` job;
+- a real Opengrep scan of `tests/fixtures/repo`, also with `verify/opengrep/opengrep.sh`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
-It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it and runs the Bandit script from it with a stub engine, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
+It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the other scripts of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -114,11 +150,13 @@ Required repository settings:
 ## Files
 
 - `.github/workflows/scan.yml`: the reusable workflow.
+- `.github/workflows/verify.yml`: the dormant skeleton of the verify workflow. `tests/verify-workflow.sh` tests its steps.
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
-- `.github/workflows/fixtures.yml` and `tests/`: tests of the scan and report scripts, run against the exact `run:` text in `scan.yml`.
+- `.github/workflows/fixtures.yml` and `tests/`: tests of the workflow scripts, run against the exact `run:` text in `scan.yml` and `verify.yml`.
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
+- `verify/verify.sh`, `verify/opengrep/opengrep.sh` and `verify/body/results.py`: the stages of a verify job, its Opengrep scan and its results file. `tests/verify-driver.sh`, `tests/verify-opengrep.sh` and `tests/verify-results.sh` test them; `tests/verify-unit.sh` runs all three.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
 - `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.

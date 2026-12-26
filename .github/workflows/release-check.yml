@@ -6,26 +6,37 @@
 #   paired with that list's audience: `local_hosts` with `local`,
 #   `prod_hosts` with `prod`. `prod_hosts` is empty until a production
 #   hostname exists, so every prod pairing fails today;
+# - the bundle URL in verify.yml is not /v1/actions/bundle on that hostname;
 # - the parsed workflows have any shape other than the expected one: exact
 #   top-level and job keys, explicit per-job permissions, a timeout on every
 #   job, runs-on ubuntu-24.04, steps that are block-style mappings with known
 #   keys, GitHub-owned actions pinned by full SHA with a version comment, no
 #   overwrite, no expression inside a run script, no secrets, no anchors or
 #   aliases (ADR-0026 sections 1 to 3);
-# - the caller template differs in shape from the expected one;
+# - verify.yml does not have the structure of the dormant skeleton: one
+#   read-only job with exactly four steps, by id and name, no action, no
+#   expression outside its expected places, the exact fetch command, a last
+#   step that always fails, and the nonce, the capability and the payload
+#   named only inside run scripts. What the platform, validate and fetch
+#   scripts do is NOT checked here: tests/verify-workflow.sh covers it;
+# - the caller template differs in shape from the expected one, or templates/
+#   holds anything else;
 # - the scan job's supply chain drifts: the Opengrep and rules URLs are not
 #   the two github.com literals, a pin is not literal, the Opengrep pin is not
 #   the engines.json value, or a chmod or tar comes before the hash check;
 # - the scan job's first step is not the platform gate, its timeouts or
 #   concurrency change, or the report job checks out code;
-# - fixtures.yml (the test workflow) has an unexpected shape;
-# - .github/workflows holds a file this check does not read;
+# - fixtures.yml (the test workflow) has an unexpected shape, or its jobs are
+#   not exactly the expected ones. Job names in fixtures.yml and in this file
+#   are required checks, so each must equal its job id;
+# - .github/workflows holds a file this check does not read, or a link;
 # - a workflow or a script under verify/ mentions pip, another Python
-#   installer, curl or wget outside the exact commands listed in rule 10, or
-#   verify/ holds an unknown file, or one of them pipes into a shell or an
-#   interpreter;
+#   installer, curl, wget, or urllib or http.client of Python outside the exact
+#   commands listed in rule 10, or verify/ holds an unknown file, or one of them
+#   pipes into a shell or an interpreter;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
-#   (ADR-0011, ADR-0030 section 6);
+#   (ADR-0011, ADR-0030 section 6). It also may not mention verify.yml, the
+#   runner bundle, the fix bundle or its capability, not even in a comment;
 # - actionlint (pinned by version and SHA-256) reports a problem.
 # It also checks ADR-0026 G4: a job without id-token: write has no OIDC
 # request variables.
@@ -36,8 +47,8 @@
 # pull request cannot inject workflow commands through this job's log.
 #
 # A pull request can change this file too. This check is a guard against
-# mistakes; the control is the reusable-workflow SHA allow-list on the
-# Verifix side, plus code-owner review on main.
+# mistakes; the controls are the reusable-workflow SHA allow-list on the
+# Verifix side and the owner's review of each change.
 
 name: release-check
 
@@ -75,6 +86,7 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::release-check: $1"; exit 1; }
           scan=.github/workflows/scan.yml
+          verify=.github/workflows/verify.yml
           check=.github/workflows/release-check.yml
           caller=templates/caller-verifix.yml
           fixtures=.github/workflows/fixtures.yml
@@ -111,7 +123,7 @@ jobs:
           echo "release-check: anchor self-test passed"
 
           # 1b. Parse each file. No anchors or aliases; no flow style under jobs.
-          for f in "${scan}" "${check}" "${caller}" "${fixtures}"; do
+          for f in "${scan}" "${verify}" "${check}" "${caller}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
             yq -o=json '.' "${f}" > "${json}" 2> /dev/null || fail "${f}: not valid YAML"
             n="$(yq "${anchor_query}" "${f}" 2> /dev/null)" \
@@ -122,6 +134,7 @@ jobs:
             [[ "${n}" == "0" ]] || fail "${f}: flow-style YAML is not allowed under jobs"
           done
           scan_json="${work}/scan.yml.json"
+          verify_json="${work}/verify.yml.json"
           check_json="${work}/release-check.yml.json"
           caller_json="${work}/caller-verifix.yml.json"
           fixtures_json="${work}/fixtures.yml.json"
@@ -209,7 +222,77 @@ jobs:
                then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end)
           '
 
-          # 3. release-check.yml structure.
+          # 2b. verify.yml structure: the dormant skeleton. This fixes the
+          #     keys, the permissions, the step ids and names, the values
+          #     that expressions fill in, the output, and the last script.
+          #     Rule 10 fixes the fetch command. The content of the platform,
+          #     validate and fetch scripts is covered by
+          #     tests/verify-workflow.sh, not here. A later change that adds a
+          #     job, a step or an output changes this list in the same review.
+          #     A step name is shown before any step can mask a value in the
+          #     job log, so the names are exact too.
+          # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
+          report_problems verify.yml "${verify_json}" '
+            def expr(x): "$" + "{{ \(x) }}";
+            (if keys != ["defaults", "jobs", "name", "on", "permissions"] then "verify.yml: unexpected top-level keys" else empty end),
+            (if .name != "verifix-verify" then "verify.yml: the workflow name must stay verifix-verify" else empty end),
+            (if .permissions != {} then "verify.yml: top-level permissions must be {}" else empty end),
+            (if .defaults != {"run": {"shell": "bash"}} then "verify.yml: defaults must be run.shell bash" else empty end),
+            (if (.on | type) != "object" or (.on | keys) != ["workflow_call"] then "verify.yml: the only trigger must be workflow_call"
+             elif (.on.workflow_call | type) != "object" or (.on.workflow_call | keys) != ["inputs"]
+                or (.on.workflow_call.inputs | map_values(del(.description)))
+                  != ({"type": "string", "required": true}
+                      | {"commit_sha": ., "language_profile": ., "scan_job_id": ., "schema_version": .})
+               then "verify.yml: workflow_call must have exactly the four required string inputs, and nothing else"
+             else empty end),
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["verify"] then "verify.yml: the only job must be verify"
+             else
+               (.jobs.verify
+                | job_problems("verify.yml verify";
+                    ["concurrency", "env", "name", "permissions", "runs-on", "steps", "timeout-minutes"];
+                    {"contents": "read"}),
+                  (if .name != "verify" then "verify.yml verify: the job name must stay verify" else empty end),
+                  (if .["timeout-minutes"] != 22 then "verify.yml verify: timeout-minutes must stay 22" else empty end),
+                  (if .concurrency != {"group": ("verifix-verify-" + expr("inputs.scan_job_id")), "cancel-in-progress": false}
+                     then "verify.yml verify: concurrency must stay one group per job id, never cancelled" else empty end),
+                  (if (.env | type) != "object" or (.env | keys) != ["VERIFIX_BUNDLE_URL"]
+                     then "verify.yml verify: job env must hold exactly the bundle URL" else empty end),
+                  (if [.steps[] | has("uses")] | any then "verify.yml verify: no step may use an action" else empty end),
+                  (if [.steps[].id] != ["platform", "validate", "fetch", "stop"]
+                     then "verify.yml verify: the steps must be exactly platform, validate, fetch and stop, in this order" else empty end),
+                  (if [.steps[].name] != ["Check runner platform", "Validate and mask", "Fetch the fix bundle", "Stop: verify is not available yet"]
+                     then "verify.yml verify: the step names must stay exactly as they are" else empty end),
+                  (if [.steps[] | del(.id, .name, .run)] != [{}, {"env": {
+                         "SCHEMA_VERSION": expr("inputs.schema_version"), "SCAN_JOB_ID": expr("inputs.scan_job_id"),
+                         "COMMIT_SHA": expr("inputs.commit_sha"), "LANGUAGE_PROFILE": expr("inputs.language_profile"),
+                         "EVENT_ACTION": expr("github.event.action"), "RUNNER_ENV": expr("runner.environment")}}, {}, {}]
+                     then "verify.yml verify: only validate has an env, with exactly the six expected values" else empty end),
+                  (if .steps[-1].run != "echo \"::error::verifix: verify_not_available\"\nexit 1\n"
+                     then "verify.yml verify: the last step must be exactly the one that always fails" else empty end),
+                  (if [.steps[] | .run // "" | select(test("GITHUB_(ENV|PATH|STATE|STEP_SUMMARY)\\b|::(set-env|add-path|save-state)"))] | length > 0
+                     then "verify.yml verify: no script may write to GITHUB_ENV, GITHUB_PATH, GITHUB_STATE or the summary" else empty end),
+                  (if [.steps[] | .id as $id | .run // "" | split("\n")[] | select(test("GITHUB_OUTPUT|::set-output")) | [$id, .]]
+                       != [["fetch", "echo \"status=${status}\" >> \"${GITHUB_OUTPUT}\""]]
+                     then "verify.yml verify: the only output must be the status of the fetch step" else empty end))
+             end),
+            no_secrets("verify.yml"),
+            (if [.. | strings, (objects | keys[]) | select(contains("$" + "{{"))] | sort
+                 != ([("inputs.schema_version", "inputs.scan_job_id", "inputs.commit_sha", "inputs.language_profile",
+                       "github.event.action", "runner.environment") | expr(.)]
+                     + ["verifix-verify-" + expr("inputs.scan_job_id")] | sort)
+               then "verify.yml: an expression outside the env of validate and the concurrency group" else empty end),
+            (if [.. | strings, (objects | keys[]) | select(test("\\bsecrets\\b|github\\.token|GITHUB_TOKEN"; "i"))] | length > 0
+               then "verify.yml: secrets and tokens are not allowed" else empty end),
+            (if [.. | strings, (objects | keys[]) | select(test("https?://"; "i"))] != [.jobs.verify.env.VERIFIX_BUNDLE_URL]
+               then "verify.yml: a URL appears outside VERIFIX_BUNDLE_URL" else empty end),
+            (if [.. | strings, (objects | keys[]) | select(test("self-hosted|pull_request_target"))] | length > 0
+               then "verify.yml: self-hosted and pull_request_target are not allowed" else empty end),
+            (if [del(.jobs[]?.steps[]?.run?) | .. | strings, (objects | keys[])
+                 | select(test("nonce|capability|client_payload|toJSON"; "i"))] | length > 0
+               then "verify.yml: the nonce, the capability and the payload may be named only in a run script" else empty end)
+          '
+
+          # 3. release-check.yml structure. The job names are required checks.
           report_problems release-check.yml "${check_json}" '
             (if keys != ["concurrency", "defaults", "jobs", "name", "on", "permissions"] then "release-check.yml: unexpected top-level keys" else empty end),
             (if .permissions != {} then "release-check.yml: top-level permissions must be {}" else empty end),
@@ -218,12 +301,13 @@ jobs:
                (.jobs.policy | job_problems("release-check.yml policy";
                   ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
                (.jobs["g4-no-id-token"] | job_problems("release-check.yml g4-no-id-token";
-                  ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"}))
+                  ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
+               (if .jobs | to_entries | any(.value.name != .key) then "release-check.yml: each job name must equal its job id" else empty end)
              end),
             no_secrets("release-check.yml")
           '
 
-          # 4. Caller template: exact shape.
+          # 4. Caller template: exact shape, and the only file in templates/.
           report_problems caller-verifix.yml "${caller_json}" '
             (if keys != ["jobs", "name", "on", "permissions"] then "caller: unexpected top-level keys" else empty end),
             (if .on != {"repository_dispatch": {"types": ["verifix-scan"]}} then "caller: the only trigger must be repository_dispatch of type verifix-scan" else empty end),
@@ -241,16 +325,33 @@ jobs:
              end),
             no_secrets("caller")
           '
+          found="$(find templates -mindepth 1 -printf '%y %p\n' 2> /dev/null)" || fail "templates/: cannot be listed"
+          [[ "${found}" == "f ${caller}" ]] || fail "templates/: only caller-verifix.yml is expected, as a regular file"
 
-          # 4b. fixtures.yml: the test workflow. Read-only jobs only.
+          # 4b. fixtures.yml: the test workflow. Read-only jobs only. Its job
+          #     names are required checks, so each job must run its own test
+          #     scripts, in plain steps whose failure fails the job. The unit
+          #     job runs the tests of the verify.yml scripts, which rule 2b
+          #     relies on.
           # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems fixtures.yml "${fixtures_json}" '
             (if keys != ["jobs", "name", "on", "permissions"] then "fixtures.yml: unexpected top-level keys" else empty end),
             (if .permissions != {} then "fixtures.yml: top-level permissions must be {}" else empty end),
-            (if (.on | type) != "object" or (.on | keys) != ["pull_request", "push"] then "fixtures.yml: triggers must be pull_request and push" else empty end),
+            (if .on != {"push": {"branches": ["main"]}, "pull_request": null}
+               then "fixtures.yml: the triggers must be exactly push to main and a plain pull_request" else empty end),
             (if (.jobs | type) != "object" or (.jobs | length) == 0 then "fixtures.yml: jobs must be a non-empty mapping"
-             else (.jobs | to_entries[] | .key as $k | .value | job_problems("fixtures.yml \($k)";
-                    ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})) end),
+             else
+               (.jobs | to_entries[] | .key as $k | .value | job_problems("fixtures.yml \($k)";
+                    ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
+               (if (.jobs | keys) != ["bandit-e2e", "bandit-install", "bandit-unit", "e2e", "release-check-selftest",
+                                      "runner-bundle", "unit", "verify-unit"]
+                  then "fixtures.yml: the jobs must be exactly the eight required checks" else empty end),
+               (if .jobs | to_entries | any(.value.name != .key) then "fixtures.yml: each job name must equal its job id" else empty end),
+               (.jobs | to_entries[]
+                | (if .key == "unit" then ["unit", "verify-workflow"] else [.key] end | map([["name", "run"], "bash tests/\(.).sh"])) as $want
+                | if [.value.steps[]? | select(.run? // "" | test("bash tests/")) | [keys, .run]] != $want
+                    then "fixtures.yml \(.key): the job must run exactly its own test scripts, each once in a plain step" else empty end)
+             end),
             no_secrets("fixtures.yml"),
             (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
                then "fixtures.yml: self-hosted and pull_request_target are not allowed" else empty end)
@@ -258,8 +359,9 @@ jobs:
 
           # 5. Version comments on uses lines. yq reads the comment; jq
           #    cannot see comments, so this is the one check made on yq output.
+          #    verify.yml has no uses today, so it must have no comment either.
           comment_re='^(# ?)?v[0-9]+\.[0-9]+\.[0-9]+$'
-          for f in "${scan}" "${check}" "${fixtures}"; do
+          for f in "${scan}" "${verify}" "${check}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
             want="$(jq '[.jobs[].steps[] | select(has("uses"))] | length' "${json}" 2> /dev/null)" \
               || fail "${f}: unexpected shape"
@@ -270,7 +372,8 @@ jobs:
             done
           done
 
-          # 6. Callback hostname and audience environment pair up.
+          # 6. Callback hostname and audience environment pair up, and the
+          #    bundle URL is on the callback host.
           local_hosts=("verifix-cb.protevixinfosec.com")
           prod_hosts=()
           in_list() {
@@ -306,6 +409,10 @@ jobs:
               fail "unknown audience environment" ;;
           esac
           echo "release-check: callback host ${host} pairs with audience ${aud_env}"
+          jq -e --arg want "https://${host}/v1/actions/bundle" '.jobs.verify.env.VERIFIX_BUNDLE_URL == $want' \
+            "${verify_json}" > /dev/null 2>&1 \
+            || fail "verify.yml: VERIFIX_BUNDLE_URL is not https://<callback host>/v1/actions/bundle"
+          echo "release-check: the bundle URL is on the callback host"
 
           # 7. Supply chain of the scan job (ADR-0030 section 7, RC1 AC-12).
           #    The engine and the rules come only from two literal github.com
@@ -353,31 +460,44 @@ jobs:
           [[ "${n}" == "0" ]] || fail "scan.yml: only the fetch step may download, extract or chmod"
           echo "release-check: scan supply chain pinned (opengrep ${opengrep_sha256})"
 
-          # 8. Every workflow file is one that this check reads, so no other
-          #    file can hold an unpinned action or an unchecked script.
-          extra="$(find .github/workflows -mindepth 1 ! -path "${scan}" ! -path "${check}" ! -path "${fixtures}" -print -quit)" \
+          # 8. Every workflow file is a regular file that this check reads, so
+          #    no other file can hold an unpinned action or an unchecked
+          #    script. It also means that nothing calls verify.yml: rules 2 to
+          #    4b allow a job with uses only in the caller template, which
+          #    calls scan.yml.
+          found="$(find .github/workflows -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
             || fail "the workflow directory cannot be listed"
-          [[ -z "${extra}" && ! -e .github/actions ]] || fail "an unexpected file in .github/workflows, or a local action"
+          want="$(printf 'f %s\n' "${scan}" "${verify}" "${check}" "${fixtures}" | LC_ALL=C sort)"
+          [[ "${found}" == "${want}" && ! -e .github/actions ]] \
+            || fail "an unexpected file in .github/workflows, one that is not a regular file, or a local action"
 
-          # 9. Bandit is for verify jobs only. Its placement is decided by a
-          #    later ADR; until then no part of scan.yml may name it.
+          # 9. Bandit is for verify jobs only (ADR-0035 section 5). No part of
+          #    scan.yml may name it.
           n="$(jq '[.. | if type == "object" then keys[] elif type == "string" then . else empty end
             | select(test("bandit|(^|[^[:alnum:]_])pip[0-9.]*[^[:alnum:]_]"; "i"))] | length' "${scan_json}" 2> /dev/null)" \
             || fail "scan.yml: unexpected shape"
           [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not use Bandit or pip"
+          #    Nor the verify workflow, either bundle or the capability. This
+          #    reads the file itself as well, so YAML comments count too.
+          #    The change that routes to verify.yml relaxes this rule.
+          verify_words='verify\.ya?ml|fix[ _-]*bundle|runner[ _-]*bundle|verifix[ _-]*(runner|verify)|actions/bundle|bundle_(url|sha256)|capability'
+          n="$(cat "${scan}" "${scan_json}" | grep -ciE -e "${verify_words}" || true)"
+          [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name verify.yml, the runner bundle, the fix bundle or its capability"
 
           # 10. Installers and downloads. The workflows and verify/ may mention
-          #     pip, another Python installer, curl or wget only in the exact
-          #     blocks listed below, each exactly once, and in plain comment
-          #     lines (no quote, backquote, dollar or backslash, which could end
-          #     a string or run something). Anything else that has one of these
-          #     words fails, whatever it does. verify/ holds only known files.
-          #     A new command means changing this list in the same review.
-          #     A pipe into a shell or an interpreter fails too.
+          #     pip, another Python installer, curl, wget, or urllib or http.client
+          #     of Python only in the exact blocks listed below, each exactly
+          #     once, and in plain comment lines (no quote, backquote, dollar or
+          #     backslash, which could end a string or run something). Anything
+          #     else that has one of these words fails, whatever it does.
+          #     verify/ holds only known files. A new command means changing
+          #     this list in the same review. A pipe into a shell or an
+          #     interpreter fails too.
           #
           #     This catches mistakes, not intent: the controls against intent
-          #     are code-owner review and the SHA allow-list.
-          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget'
+          #     are the SHA allow-list on the Verifix side and the owner's
+          #     review of each change.
+          words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client|\bfrom\s+http\s+import\b'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are
@@ -400,7 +520,7 @@ jobs:
               ok) ;;
               missing) fail "$1: an expected install or download command was changed, removed or repeated" ;;
               piped) fail "$1: a pipe into a shell or an interpreter" ;;
-              *) fail "$1: pip, another installer, curl or wget outside the expected commands" ;;
+              *) fail "$1: pip, another installer, or a download command or module, outside the expected commands" ;;
             esac
           }
           # Every string and key of a workflow, so env values count too.
@@ -433,6 +553,22 @@ jobs:
           BLOCKS
           only_expected scan.yml "${work}/scan.text" "${work}/scan.blocks"
 
+          # The fix bundle is the one download without a pinned SHA-256: its
+          # hash comes with the dispatch, and the fetch step checks it.
+          jq -r "${texts}" "${verify_json}" > "${work}/verify-yml.text" 2> /dev/null || fail "verify.yml: unexpected shape"
+          cat > "${work}/verify-yml.blocks" << 'BLOCKS'
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "${capability}" \
+                | curl --disable --config - --silent --fail \
+                    --proto '=https' --tlsv1.2 --noproxy '*' \
+                    --max-filesize "${BUNDLE_MAX_BYTES}" --connect-timeout 10 --max-time 45 \
+                    --data '' --header 'Content-Type:' \
+                    --output "${file}" --write-out '%{http_code}' \
+                    "${VERIFIX_BUNDLE_URL}" 2> /dev/null)" || rc=$?
+          ---
+              echo "verifix: bundle fetch attempt ${attempt}: HTTP ${status}, curl exit ${rc}"
+          BLOCKS
+          only_expected verify.yml "${work}/verify-yml.text" "${work}/verify-yml.blocks"
+
           n="$(jq '[.jobs[].steps[] | select(.name? == "Policy checks")] | length' "${check_json}" 2> /dev/null)" \
             || fail "release-check.yml: unexpected shape"
           [[ "${n}" == "1" ]] || fail "release-check.yml: exactly one step may be named Policy checks"
@@ -450,9 +586,10 @@ jobs:
           only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
 
           verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
-          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/limits.json' ]] \
-            || fail "verify/: only limits.json, bandit/bandit.ini and bandit/bandit.sh are expected, as regular files"
-          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/limits.json > "${work}/verify.text" || fail "verify/: cannot be read"
+          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/body/results.py\nf verify/limits.json\nf verify/opengrep/opengrep.sh\nf verify/verify.sh' ]] \
+            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py and opengrep/opengrep.sh are expected, as regular files"
+          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/limits.json \
+            verify/opengrep/opengrep.sh verify/verify.sh > "${work}/verify.text" || fail "verify/: cannot be read"
           cat > "${work}/verify.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---
@@ -486,8 +623,8 @@ jobs:
       - name: actionlint
         run: |
           set -euo pipefail
-          "${RUNNER_TEMP}/actionlint/actionlint" -color .github/workflows/scan.yml .github/workflows/release-check.yml \
-            .github/workflows/fixtures.yml
+          "${RUNNER_TEMP}/actionlint/actionlint" -color .github/workflows/scan.yml .github/workflows/verify.yml \
+            .github/workflows/release-check.yml .github/workflows/fixtures.yml
           # The caller template carries a placeholder: lint a copy with a dummy SHA.
           lint_dir="${RUNNER_TEMP}/lint/.github/workflows"
           mkdir -p "${lint_dir}"

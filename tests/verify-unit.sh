@@ -2,8 +2,10 @@
 # Tests of the runner bundle: what runner-bundle/build.sh refuses, exactly what
 # is in the tar, that nothing around the build changes its bytes, and that
 # bandit.sh works from the extracted bundle, with a stub in place of Bandit.
-# tests/bandit-unit.sh tests bandit.sh itself. Needs bash, jq, coreutils, GNU
-# tar and /usr/bin/python3; no network.
+# tests/bandit-unit.sh tests bandit.sh itself. The other scripts in the bundle
+# have their own files, which this one runs at the end: verify-opengrep.sh,
+# verify-results.sh and verify-driver.sh. Needs bash, jq, perl, yq v4,
+# coreutils, GNU tar and /usr/bin/python3; no network.
 #
 # Usage: bash tests/verify-unit.sh   (from the repository root)
 set -uo pipefail
@@ -22,7 +24,10 @@ files=(
   requirements/bandit-1.9.4.lock.txt
   verify/bandit/bandit.ini
   verify/bandit/bandit.sh
+  verify/body/results.py
   verify/limits.json
+  verify/opengrep/opengrep.sh
+  verify/verify.sh
 )
 
 n=0
@@ -176,7 +181,7 @@ for file in "${files[@]}"; do
   build "${D}/out.tar"
   refused "${file} a FIFO" bundle_file_invalid
 done
-for dir in requirements verify verify/bandit; do
+for dir in requirements verify verify/bandit verify/body verify/opengrep; do
   tree
   mv "${D}/tree/${dir}" "${D}/moved"
   ln -s "${D}/moved" "${D}/tree/${dir}"
@@ -248,7 +253,10 @@ run_bundled() {
 run_bundled clean "${B}"
 check "a clean run: exit 0" test "${RC}" -eq 0
 check "a clean run: the document" jq -e '.run_status == "ok" and [.files[].status] == ["scanned", "scanned"]
-  and .skipped == {count: 2, paths: [".github/one.py", ".github/two.py"]}' "${T}/out.json"
+  and .error_code == null and .skipped_count == 2' "${T}/out.json"
+check "a clean run: the log names the skipped files" test "$(cat "${T}/log")" == "$(printf '%s\n' \
+  "verifix: bandit skipped: .github/one.py" "verifix: bandit skipped: .github/two.py" \
+  "verifix: bandit 1.9.4: 2 covered files, 0 results, 2 skipped files")"
 check "the engine gets the bundle's bandit.ini" grep -qxF "${B}/verify/bandit/bandit.ini" "${RT}/verifix-bandit/bin/argv"
 run_bundled findings "${B}"
 check "a run with results: exit 0" test "${RC}" -eq 0
@@ -264,4 +272,20 @@ rm "${T}/altered/verify/limits.json"
 run_bundled clean "${T}/altered"
 expect_code "without limits.json in the bundle, the run is refused" bandit_limits_invalid "${T}/log" "${RC}"
 check "and no document is written" test ! -e "${T}/out.json"
+
+# The tests of the other scripts, all at the same time. One that cannot start, or
+# that ends early, has no "failed 0" as its last line, so it fails here.
+suites=(verify-opengrep verify-results verify-driver)
+for suite in "${suites[@]}"; do
+  bash "${here}/${suite}.sh" > "${T}/${suite}.log" 2>&1 &
+  pids["$!"]="${suite}"
+done
+for pid in "${!pids[@]}"; do
+  suite="${pids[${pid}]}"
+  wait "${pid}"
+  rc=$?
+  echo "# tests/${suite}.sh"
+  cat "${T}/${suite}.log"
+  check "tests/${suite}.sh passes" test "${rc}" -eq 0 -a -n "$(tail -n 1 "${T}/${suite}.log" | grep -xE '# passed [1-9][0-9]*, failed 0')"
+done
 finish
