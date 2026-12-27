@@ -1,0 +1,6 @@
+import os
+import db
+name = "é"
+q = "SELECT ?"
+run(q, (name,))
+print("done")

@@ -7,8 +7,8 @@
 #   verify.sh engines   Opengrep and then Bandit, both on the patched tree
 #   verify.sh results   writes the results file
 #
-# Not in use yet: no workflow calls it. The bundle's own code, bundle/bundle.py,
-# does not exist yet either. Until it does, every bundle is refused.
+# Not in use yet: no workflow calls it. Only bundle/bundle.py knows the format of
+# a bundle (Verifix ADR-0036 section 6).
 #
 # Input: SCAN_JOB_ID, COMMIT_SHA, BUNDLE_SHA256 (all three from the dispatch) and
 # GITHUB_RUN_ATTEMPT from the environment, and
@@ -96,6 +96,7 @@ TOOLS_TIMEOUT_S=5
 # them there would be no result at all.
 CHECK_TIMEOUT_S=30
 APPLY_TIMEOUT_S=60
+CLEANUP_TIMEOUT_S=30
 RESULTS_TIMEOUT_S=30
 INSTALL_CODES="bandit_temp_invalid|bandit_python_version|bandit_venv_exists|bandit_venv_failed|bandit_install_failed|bandit_lock_incomplete|bandit_version"
 
@@ -279,6 +280,10 @@ stage_apply() {
     # against the rules, such as a patched file over the size limit.
     if [[ "${rc}" -eq 10 ]]; then code=bundle_rejected; fi
     mark failure "${code}"
+    # bundle.py removes its unfinished tree itself, unless it was killed or the tree
+    # has very many levels. No stage reads that directory, so a failure here changes
+    # nothing.
+    timeout --kill-after=5 "${CLEANUP_TIMEOUT_S}" rm -rf -- "${patched}.partial" 2> /dev/null || true
     echo "::warning::verifix: ${code}"
     return
   fi

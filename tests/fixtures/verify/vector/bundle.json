@@ -1,0 +1,1 @@
+{"commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","covered_files":["app/é.py"],"cross_engine":"bandit","schema":1,"source_files":[{"blob_sha":"371b6fb254c591433e39d103f3b8f9cd12d81bc1","edits":[{"end_line":1,"new_lines":["import db"],"start_line":2},{"end_line":4,"new_lines":["q = \"SELECT ?\"","run(q, (name,))"],"start_line":3}],"path":"app/é.py"}],"test_files":[]}

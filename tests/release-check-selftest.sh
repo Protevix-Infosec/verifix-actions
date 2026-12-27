@@ -95,7 +95,7 @@ fixtures=.github/workflows/fixtures.yml
 bandit=verify/bandit/bandit.sh
 extra="outside the expected commands"
 changed="an expected install or download command was changed"
-unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py and opengrep/opengrep.sh are expected"
+unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json and opengrep/opengrep.sh are expected"
 # add <file> <command>: adds a line to the first run script of a workflow
 # that has "set -euo pipefail". Used inside the mutation programs.
 export ADD='add() { L="$2" perl -0pi -e "s/( +)set -euo pipefail\n/\$1set -euo pipefail\n\$1\$ENV{L}\n/" "$1"; }'
@@ -218,7 +218,7 @@ mutate "no limits.json" "${unknown}" "rm verify/limits.json"
 mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.json; ln -s ../l.json verify/limits.json"
 mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
 # Every other file under verify/ is read too, must be there and is no link.
-for f in verify/verify.sh verify/opengrep/opengrep.sh verify/body/results.py; do
+for f in verify/verify.sh verify/opengrep/opengrep.sh verify/body/results.py verify/bundle/bundle.py; do
   mutate "an installer appended to ${f}" "verify/: pip, another installer" "echo 'pip install x' >> ${f}"
   mutate "a pipe into a shell appended to ${f}" "verify/: ${piped}" "echo 'cat x | sh' >> ${f}"
   mutate "no ${f}" "${unknown}" "rm ${f}"
@@ -230,6 +230,18 @@ for line in 'import urllib.request' 'from urllib import request' 'urlopen(x)' 'i
   mutate "a download module of Python in a workflow: ${line}" "${extra}" \
     "eval \"\${ADD}\"; add ${fixtures} \"python3 -c '\${LINE}'\""
 done
+# The fix bundle's script and its limits.
+bundle=verify/bundle/bundle.py
+mutate "no limits.json of the fix bundle" "${unknown}" "rm verify/bundle/limits.json"
+mutate "limits.json of the fix bundle replaced by a link" "${unknown}" \
+  "mv verify/bundle/limits.json l.json; ln -s ../../l.json verify/bundle/limits.json"
+mutate "a download word in limits.json of the fix bundle" "${extra}" "echo '{\"curl\": 1}' > verify/bundle/limits.json"
+mutate "another file of the fix bundle" "${unknown}" "echo 'x = 1' > verify/bundle/helper.py"
+mutate "setup.py is no longer a refused name" "${changed}" "sed -i '/^REFUSED_NAMES = /s/ \"setup.py\",//' ${bundle}"
+mutate "the line of refused names repeated" "${changed}" \
+  "sed -n '/^REFUSED_NAMES = /p' ${bundle} > l; cat l >> ${bundle}; rm l"
+mutate "setup.py run by bundle.py" "${extra}" "echo 'python3 setup.py install' >> ${bundle}"
+mutate "a download module in bundle.py" "${extra}" "echo 'import urllib.request' >> ${bundle}"
 mutate "no verify/ directory" "verify/: cannot be listed" "rm -r verify"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"

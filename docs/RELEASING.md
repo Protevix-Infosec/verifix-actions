@@ -28,6 +28,8 @@ The bundle's `meta/ruleset.json` must also equal the two rule-set versions baked
    - `OPENGREP_TARGET_SUFFIXES` and `OPENGREP_SHEBANGS`: `exts` and `shebangs` in `lang.json`, at the `semgrep-interfaces` commit the version pins, for every language in the rules bundle. The `e2e` test compares them with the real binary; add any new extension to its list.
    - `list_targets`: how the engine reads the first line of an executable file. `e2e` compares this too.
    - If an `e2e` check of what "the engine alone gives" fails, the engine or the rules have changed how those files are treated. Review `check_target_contents` before relaxing anything.
+
+   Then check two limits in `verify/bundle/limits.json`, which is not in `scan.yml`. `patched_file_bytes` must be at most `OPENGREP_MAX_TARGET_BYTES`, so that a patched file is not one the engine skips. `source_file_bytes` must be equal to it, so that every file that can have a finding can be fixed. `tests/verify-bundle.sh` checks both.
 8. Repeat the network/telemetry check with the exact scan arguments.
 
 For Opengrep 1.33.1 (RC1), the owner accepted a certificate identity on a release branch, not a tag. It is bound to the tagged commit:
@@ -53,7 +55,7 @@ If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the 
 
 ## Changing a file in the runner bundle
 
-The runner bundle holds `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
+The runner bundle holds `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). No asset is published and no workflow uses the bundle yet. A pull request that changes one of these files, in any byte, must also update the hash.
 
 **The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
 
