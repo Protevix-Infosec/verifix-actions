@@ -55,10 +55,9 @@
 #
 # Each engine script runs in a session of its own. When it ends, takes too long,
 # or this script gets SIGTERM, SIGINT or SIGHUP, everything still running in that
-# session is ended. A process that starts its own session escapes this. After
-# SIGKILL of this script nothing here can do that. Without a working setsid, pkill
-# and ps no engine starts: the log has verify_tools_missing, and results reports an error
-# for each engine.
+# session is ended. Ending the session is best effort and is not a sandbox. It
+# needs setsid, pkill and ps. Without a working one of each no engine starts: the
+# log has verify_tools_missing, and results reports an error for each engine.
 #
 # Logs carry fixed codes and counts, and the names of skipped files that
 # bandit.sh prints (see there). Everything the tools write to standard error is

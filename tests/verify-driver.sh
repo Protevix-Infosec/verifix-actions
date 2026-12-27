@@ -213,6 +213,11 @@ all
 body "a file that Opengrep would misread" "$(statuses incomplete ok) and ${no_rescan} and ${bandit_clean}"
 engines_ran="$(ls "${RT}/verifix-engine")"
 check "a file that Opengrep would misread: the engine did not run" test "${engines_ran}" == $'mode\nopengrep'
+fresh
+echo 'def f(:' > "${WS}/original/pkg/b.py"
+all
+body "a covered .py file that does not parse" "$(statuses incomplete ok) and ${no_rescan} and ${bandit_clean}"
+check "a covered .py file that does not parse: the engine did not run" test "$(ls "${RT}/verifix-engine")" == $'mode\nopengrep'
 # script_does <name> <script text> <seconds>: opengrep.sh itself misbehaves.
 script_does() {
   fresh
@@ -596,13 +601,22 @@ fresh
 printf '#!/bin/bash\ntrap "echo x >> ${RUNNER_TEMP}/terms" TERM\n: > "${RUNNER_TEMP}/busy"\nuntil [[ -e "${RUNNER_TEMP}/terms" ]]; do sleep 0.05; done\nfor i in 1 2 3 4 5; do sleep 0.3; done\n: > "${RUNNER_TEMP}/cleaned"\n' > "${V}/opengrep/opengrep.sh"
 cancel INT "SIGINT and then SIGTERM" "${RT}/busy" TERM
 check "SIGINT and then SIGTERM: the script got one signal and could finish" test "$(cat "${RT}/terms"):$(ls "${RT}/cleaned")" == "x:${RT}/cleaned"
-# The time of the script is over, and the signal comes while it is being ended.
+# The time of the script is over, and the signal comes while it is being ended: the
+# script itself sends it to the driver, its parent, when it gets SIGTERM. A signal
+# from here could come too late on a slow runner, after the grace of 3 seconds.
 fresh
 # shellcheck disable=SC2016 # the variables of the script.
-printf '#!/bin/bash\ntrap "echo x >> ${RUNNER_TEMP}/busy" TERM\nwhile :; do sleep 0.05; done\n' > "${V}/opengrep/opengrep.sh"
-sed -i 's/^OPENGREP_GRACE_S=.*/OPENGREP_GRACE_S=1/' "${V}/verify.sh"
+printf '#!/bin/bash\ntrap "echo x >> ${RUNNER_TEMP}/busy; kill -TERM $PPID && echo x >> ${RUNNER_TEMP}/sent" TERM\nwhile :; do sleep 0.05; done\n' > "${V}/opengrep/opengrep.sh"
+sed -i 's/^OPENGREP_GRACE_S=.*/OPENGREP_GRACE_S=3/' "${V}/verify.sh"
 time_left 0
-cancel TERM "SIGTERM while a late script is ended" "${RT}/busy"
+stage check
+stage apply
+start=${SECONDS}
+stage engines
+TOOK=$((SECONDS - start))
+check "SIGTERM while a late script is ended: it was sent (control)" test -s "${RT}/sent"
+check "SIGTERM while a late script is ended: the driver ends within 20 seconds, with 143" test "${RC}:$((TOOK < 20))" == "143:1"
+all_ended "SIGTERM while a late script is ended"
 check "SIGTERM while a late script is ended: the script got one signal" test "$(cat "${RT}/busy")" == x
 check "SIGTERM while a late script is ended: nothing is started after it" test ! -e "${S}/engines/opengrep.exit" -a ! -e "${V}/bandit/calls"
 # The script is killed, but not by the driver, so it removes nothing itself.
