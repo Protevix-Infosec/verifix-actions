@@ -1,0 +1,279 @@
+# Verifix reusable verify workflow: a DORMANT SKELETON.
+#
+# Nothing calls this workflow, and a run can never succeed: its last step
+# always fails with verify_not_available. scan.yml does not route to it and the
+# caller template does not name it.
+# Design: Verifix ADR-0026 (Accepted) sections 1 to 4 and ADR-0030 (Accepted)
+# sections 3 to 6 (fix bundle, dispatch payload v2, bundle fetch, verify job).
+# Five things follow ADR-0035 (Accepted): that this is a separate file, the
+# Python-only language profiles, the comparison of the inputs with the event,
+# the fetch step's output `status`, and its retries (section 3.8), including
+# those on 5xx. The retries do not change ADR-0030's single successful fetch.
+#
+# One job today:
+#   verify  contents: read only. No id-token. Checks the runner platform, masks
+#           the nonce and the bundle capability in the job log, checks the
+#           dispatched payload and the inputs, and fetches the fix bundle once
+#           into RUNNER_TEMP. The bundle is checked by size and SHA-256 and is
+#           not parsed.
+#
+# Missing, each added by a later change: parsing the bundle, the checkout, the
+# engines, the re-scan, the tests, the results artifact, and the report job.
+# There is no report job yet on purpose: no job holds id-token: write before
+# there is a callback body to send.
+#
+# Untrusted input rule: no GitHub expression appears inside a `run:` script.
+# Inputs and context values reach scripts only through `env:`, quoted, and are
+# checked before use. release-check enforces this.
+#
+# The nonce and the bundle capability are deliberately NOT workflow inputs.
+# Step `env:` and action `with:` values are printed in the job log before any
+# step can mask them. The validate step reads both from the dispatch event
+# file, checks them without printing them, and masks them in the job log before
+# that step prints anything else. They never go into `env:`, `with:`, an
+# output, a file or a command line.
+#
+# The fetch script keeps its functions above a "# ---- verifix: main ----" line
+# and its top-level work below it, so the tests run this exact text.
+
+name: verifix-verify
+
+on:
+  workflow_call:
+    inputs:
+      schema_version:
+        description: Dispatch payload schema version. Must be "2".
+        type: string
+        required: true
+      scan_job_id:
+        description: Verifix job id (lowercase UUID).
+        type: string
+        required: true
+      commit_sha:
+        description: Commit the fix applies to (40 lowercase hex).
+        type: string
+        required: true
+      language_profile:
+        description: python-3.11 or python-3.12.
+        type: string
+        required: true
+
+# Every job narrows this explicitly (ADR-0026 G5).
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 22
+    concurrency:
+      group: verifix-verify-${{ inputs.scan_job_id }}
+      cancel-in-progress: false
+    env:
+      # Baked into this release and never read from the event (ADR-0030
+      # section 4). release-check fails unless it is on the callback host.
+      VERIFIX_BUNDLE_URL: "https://verifix-cb.protevixinfosec.com/v1/actions/bundle"
+    steps:
+      # The pinned engines are linux-x64 only. This runs before any download,
+      # so another platform fails here and never silently skips.
+      - name: Check runner platform
+        id: platform
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" != "Linux" || "${RUNNER_ARCH:-}" != "X64" ]]; then
+            echo "::error::verifix: unsupported_runner_arch"
+            exit 1
+          fi
+          echo "verifix: runner is Linux X64"
+
+      # The first thing this prints is the two mask commands for the job log. A
+      # value that is not in its exact form is refused with a fixed code and
+      # never printed.
+      - name: Validate and mask
+        id: validate
+        env:
+          SCHEMA_VERSION: ${{ inputs.schema_version }}
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          LANGUAGE_PROFILE: ${{ inputs.language_profile }}
+          EVENT_ACTION: ${{ github.event.action }}
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          event="${GITHUB_EVENT_PATH:-}"
+
+          # payload_field <name> <regex>: prints the payload's string <name>
+          # if the whole string matches, and nothing otherwise. The check is
+          # made in jq, on the JSON string: \z is the very end, while $ would
+          # accept a final newline, which the shell would then drop.
+          payload_field() {
+            jq -r -s --arg name "$1" --arg re "\\A(${2})\\z" '
+              if length == 1 then .[0].client_payload[$name] else empty end
+              | strings | select(test($re))
+            ' "${event}" 2> /dev/null || true
+          }
+
+          # 256 random bits each, base64url without padding: 43 characters,
+          # and the last one carries 2 zero bits. If only one is well formed,
+          # it is still masked in the job log before the other one is refused.
+          # A variable that was already exported would stay exported when it
+          # is assigned, so both names are cleared first.
+          unset nonce capability
+          token_re='[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]'
+          nonce="$(payload_field nonce "${token_re}")"
+          capability="$(payload_field bundle_capability "${token_re}")"
+          if [[ -n "${nonce}" ]]; then echo "::add-mask::${nonce}"; fi
+          if [[ -n "${capability}" ]]; then echo "::add-mask::${capability}"; fi
+
+          jq -e -s 'length == 1 and (.[0] | type == "object" and (.client_payload | type == "object"))' \
+            "${event}" > /dev/null 2>&1 || fail "event_payload_invalid"
+          [[ -n "${nonce}" ]] || fail "nonce_invalid"
+          [[ -n "${capability}" ]] || fail "bundle_capability_invalid"
+          [[ "${nonce}" != "${capability}" ]] || fail "bundle_capability_equals_nonce"
+          unset nonce capability
+
+          [[ "${GITHUB_EVENT_NAME:-}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
+          [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
+          # ADR-0026 G4: this job must not be able to request an OIDC token.
+          if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            fail "verify_job_has_id_token_access"
+          fi
+
+          # Payload v2 (ADR-0030 section 4): exactly these eight fields.
+          jq -e -s '.[0].client_payload | keys == ["bundle_capability", "bundle_sha256", "commit_sha",
+            "kind", "language_profile", "nonce", "scan_job_id", "schema_version"]' \
+            "${event}" > /dev/null 2>&1 || fail "payload_fields_invalid"
+          # Verifix sends the number 2. The text "2" is accepted as well.
+          jq -e -s '.[0].client_payload.schema_version | . == 2 or . == "2"' \
+            "${event}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          [[ -n "$(payload_field kind 'verify')" ]] || fail "kind_invalid"
+          sent_job_id="$(payload_field scan_job_id '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')"
+          [[ -n "${sent_job_id}" ]] || fail "scan_job_id_invalid"
+          sent_commit="$(payload_field commit_sha '[0-9a-f]{40}')"
+          [[ -n "${sent_commit}" ]] || fail "commit_sha_invalid"
+          [[ -n "$(payload_field bundle_sha256 '[0-9a-f]{64}')" ]] || fail "bundle_sha256_invalid"
+          sent_profile="$(payload_field language_profile 'python-3\.(11|12)')"
+          [[ -n "${sent_profile}" ]] || fail "language_profile_invalid"
+
+          # The inputs must be the dispatched values, not edited by the caller.
+          [[ "${SCHEMA_VERSION}" == "2" ]] || fail "schema_version_not_dispatched"
+          [[ "${SCAN_JOB_ID}" == "${sent_job_id}" ]] || fail "scan_job_id_not_dispatched"
+          [[ "${COMMIT_SHA}" == "${sent_commit}" ]] || fail "commit_sha_not_dispatched"
+          [[ "${LANGUAGE_PROFILE}" == "${sent_profile}" ]] || fail "language_profile_not_dispatched"
+          echo "verifix: payload and inputs valid"
+
+      # Fetches the fix bundle (ADR-0030 section 5). The capability works for
+      # one response only. The step succeeds whether or not the bundle arrives
+      # and says which in its output `status`: ok or bundle_fetch_failed. A
+      # later change reports that failure, which a failed job could not do.
+      - name: Fetch the fix bundle
+        id: fetch
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          BUNDLE_MAX_BYTES=1048576
+          RETRY_WAITS_S=(2 5 8)
+
+          # payload_field <name> <regex>: as in the step above.
+          payload_field() {
+            jq -r -s --arg name "$1" --arg re "\\A(${2})\\z" '
+              if length == 1 then .[0].client_payload[$name] else empty end
+              | strings | select(test($re))
+            ' "${GITHUB_EVENT_PATH:-}" 2> /dev/null || true
+          }
+
+          # fetch_bundle <file>: an empty POST with the capability, which is
+          # passed on standard input, never on a command line. Redirects are
+          # not followed and no proxy is used. Succeeds when a 200 response
+          # arrived completely.
+          # Tried again, 3 times at most, only without any HTTP status or on
+          # a 404 or a 5xx. Verifix may send the dispatch before the bundle
+          # row is stored, so a very early request can get a 404, and a
+          # refusal changes nothing there. A 200 is never followed by another
+          # try, whatever happened to its body: the capability is spent. A
+          # request whose answer was lost may have spent it as well. The
+          # retries are then refused, and the step fails closed.
+          fetch_bundle() {
+            local file="$1" attempt=1 status rc
+            while :; do
+              rm -f "${file}"
+              rc=0
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "${capability}" \
+                | curl --disable --config - --silent --fail \
+                    --proto '=https' --tlsv1.2 --noproxy '*' \
+                    --max-filesize "${BUNDLE_MAX_BYTES}" --connect-timeout 10 --max-time 45 \
+                    --data '' --header 'Content-Type:' \
+                    --output "${file}" --write-out '%{http_code}' \
+                    "${VERIFIX_BUNDLE_URL}" 2> /dev/null)" || rc=$?
+              [[ "${status}" =~ ^[0-9]{3}$ ]] || status="unknown"
+              echo "verifix: bundle fetch attempt ${attempt}: HTTP ${status}, curl exit ${rc}"
+              case "${status}" in
+                200) if [[ "${rc}" -eq 0 ]]; then return 0; else return 1; fi ;;
+                000 | 404 | 5[0-9][0-9]) ;;
+                *) return 1 ;;
+              esac
+              if (( attempt > ${#RETRY_WAITS_S[@]} )); then return 1; fi
+              sleep "${RETRY_WAITS_S[attempt - 1]}"
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
+          # check_bundle <file> <sha256>: a regular file within the size
+          # limit, with the SHA-256 that came with the dispatch.
+          check_bundle() {
+            local file="$1" want="$2" size got
+            if [[ ! -f "${file}" || -L "${file}" ]]; then
+              echo "verifix: the bundle response has no body"
+              return 1
+            fi
+            size="$(stat -c %s "${file}")" || return 1
+            if (( size < 1 || size > BUNDLE_MAX_BYTES )); then
+              echo "verifix: the bundle is empty or too large"
+              return 1
+            fi
+            got="$(sha256sum "${file}" | cut -d ' ' -f 1)" || return 1
+            if [[ "${got}" != "${want}" ]]; then
+              echo "verifix: the bundle does not have the dispatched SHA-256"
+              return 1
+            fi
+          }
+
+          # ---- verifix: main ----
+          # An exported variable of this name would stay exported when it is
+          # assigned. SSLKEYLOGFILE would make TLS keys go to a file.
+          unset capability SSLKEYLOGFILE
+          capability="$(payload_field bundle_capability '[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]')"
+          [[ -n "${capability}" ]] || fail "bundle_capability_invalid"
+          bundle_sha256="$(payload_field bundle_sha256 '[0-9a-f]{64}')"
+          [[ -n "${bundle_sha256}" ]] || fail "bundle_sha256_invalid"
+          umask 077
+          dest="${RUNNER_TEMP}/verifix-bundle"
+          [[ ! -e "${dest}" && ! -L "${dest}" ]] || fail "bundle_dest_exists"
+          work="$(mktemp -d "${RUNNER_TEMP}/verifix-fetch.XXXXXXXX")" || fail "bundle_workdir_failed"
+          trap 'rm -rf "${work}"' EXIT
+          status="bundle_fetch_failed"
+          if fetch_bundle "${work}/download" && check_bundle "${work}/download" "${bundle_sha256}"; then
+            # Only a checked file gets the final name. It is not parsed here.
+            { mkdir "${dest}" && mv "${work}/download" "${dest}/bundle.json"; } || fail "bundle_store_failed"
+            status="ok"
+            echo "verifix: fix bundle fetched, size and SHA-256 checked"
+          else
+            echo "::warning::verifix: bundle_fetch_failed"
+          fi
+          unset capability
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+
+      # Always the last step while this workflow is a skeleton.
+      - name: "Stop: verify is not available yet"
+        id: stop
+        run: |
+          echo "::error::verifix: verify_not_available"
+          exit 1

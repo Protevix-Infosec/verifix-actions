@@ -1,6 +1,6 @@
 # Measurements for the limits on skipped files
 
-`verify/limits.json` limits the Python files that Bandit skips by default (see "Bandit for verify jobs" in the README). This file records what the limits were measured against, on 2026-12-23, with Bandit 1.9.4 from the lock and the script at the change that added the limits.
+`verify/limits.json` limits the Python files that Bandit skips by default (see "Bandit for verify jobs" in the README). This file records what the limits were measured against, with Bandit 1.9.4 from the lock. Unless another date is given, that was on 2026-12-23, with the script at the change that added the limits.
 
 Environment: Ubuntu 24.04 in Docker on a 12-core laptop, not a GitHub runner. Times on a runner will differ.
 
@@ -17,7 +17,7 @@ The repositories were only scanned. No code from them was run, and nothing from 
 | `django/django`          | `bb4be85f88aa6535bcebf2cf2f7ea5661d8b45b5` | BSD-3-Clause            | 2,943        | 0       | -            | 0 bytes     | 130 ms, 171 ms                   |
 | `pytorch/pytorch`        | `40769101ec3e1170ce9ecbda5a26c64edb2d8823` | BSD-3-Clause style text | 5,070        | 57      | 59 bytes     | 2,223 bytes | 150 ms, 179 ms                   |
 
-"All names" is the total that `skipped_total_bytes` limits. The listing step was run on its own, on Bandit's real output for each repository, and its list matched a separate count.
+"All names" is each escaped name plus one byte, which is what `skipped_total_bytes` limited on that day. It now limits the whole lines in the log: the 25 bytes of `verifix: bandit skipped: `, the escaped name and a line feed. For `pytorch/pytorch` that is 3,648 bytes, calculated from the measured list (57 × 25 more). The repositories were not measured again. The listing step was run on its own, on Bandit's real output for each repository, and its list matched a separate count.
 
 The whole script ends with `ok` for the first four. For the last two it ends with an error before the listing step, whatever the limits are:
 
@@ -35,4 +35,10 @@ The whole script with real Bandit, except for the time limit:
 | `skipped_total_bytes`, 262,144            | 262,143: ok    | 262,144: ok  | 262,145: `bandit_skipped_limit`                  |
 | `skipped_seconds`, 30 (listing step only) | 28 s delay: ok | Not measured | 32 s delay: over the limit, stopped after 30.0 s |
 
-Each `ok` run listed every skipped file. Each run over a limit named none. For the time limit, `find` was held up on purpose, because no real tree came close: walking a tree of 1,000,000 other files took 0.7 to 0.8 s.
+The first three rows were measured again on 2026-12-25, in the same kind of environment, with the script that counts whole lines and prints the names in the log. The results are the same. Each `ok` run printed every skipped file. Each run over a limit printed none.
+
+For the time limit, `find` was held up on purpose, because no real tree came close: walking a tree of 1,000,000 other files took 0.7 to 0.8 s.
+
+## The two walks before Bandit starts
+
+The script also walks the target twice before it starts Bandit: once to see that every directory can be read, and once to look for special files. Each walk has 30 seconds (`BANDIT_WALK_TIMEOUT_S` in the script). On 2026-12-25, in a tree of 1,000,000 other files, the first took 0.6 to 0.8 s and the second 0.6 to 1.1 s, in three runs.

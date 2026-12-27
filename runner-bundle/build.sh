@@ -16,13 +16,16 @@
 set -euo pipefail
 fail() { echo "::error::verifix: $1"; exit 1; }
 
-# Every file, in the order of the tar. The layout matters: bandit.sh finds
-# ../limits.json and ../../requirements/ from its own directory.
+# Every file, in the order of the tar. The layout matters: the scripts find each
+# other, limits.json and requirements/ from their own directories.
 FILES=(
   requirements/bandit-1.9.4.lock.txt
   verify/bandit/bandit.ini
   verify/bandit/bandit.sh
+  verify/body/results.py
   verify/limits.json
+  verify/opengrep/opengrep.sh
+  verify/verify.sh
 )
 
 [[ $# -eq 1 && -n "$1" ]] || fail "bundle_usage"

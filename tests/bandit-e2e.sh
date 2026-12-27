@@ -41,6 +41,20 @@ engine_on() {
   rc=$?
   ENGINE="${rc} $(jq -r '"\(.errors | length) \(.metrics | length - 1) \(.results | length)"' "${T}/raw.json")"
 }
+# error_doc <code>: OUT has this code, and does not say what was skipped.
+error_doc() {
+  jq -e --arg code "$1" '.run_status == "error" and .error_code == $code and has("skipped_count") and .skipped_count == null' "${OUT}"
+}
+# log_is <covered files> <results> [escaped name...]: LOG holds one line for
+# each name and the counts, byte for byte, and OUT has the number of names.
+log_is() {
+  local counts="$1 covered files, $2 results"
+  shift 2
+  {
+    [[ $# -eq 0 ]] || printf 'verifix: bandit skipped: %s\n' "$@"
+    echo "verifix: bandit 1.9.4: ${counts}, $# skipped files"
+  } | cmp - "${LOG}" && jq -e --argjson count $# '.run_status == "ok" and .skipped_count == $count' "${OUT}"
+}
 mapped='[.files[] | .path as $p | .results[] | select(.check_id | IN("B602", "B605", "B608")) | [$p, .line, .check_id, .cwe]]'
 
 echo "# AC-7: vulnerable and patched samples"
@@ -49,8 +63,8 @@ check "vulnerable: the run is ok" test "${RC}" -eq 0
 check "vulnerable: B608, B602 and B605 at the expected lines, despite nosec" jq -e "${mapped} == [
   [\"pkg/shell.py\", 8, \"B602\", 78], [\"pkg/shell.py\", 12, \"B605\", 78],
   [\"sql.py\", 9, \"B608\", 89], [\"sql.py\", 14, \"B608\", 89]]" "${OUT}"
-check "vulnerable: closed fields only" jq -e 'keys == ["engine", "engine_version", "files", "run_status", "skipped"]
-  and .skipped == {count: 0, paths: []}
+check "vulnerable: closed fields only" jq -e 'keys == ["engine", "engine_version", "error_code", "files", "run_status", "skipped_count"]
+  and .error_code == null and .skipped_count == 0
   and all(.files[]; keys == ["path", "results", "status"] and all(.results[]; keys == ["check_id", "cwe", "line"]))' "${OUT}"
 check "no source, file name or path in the document or the log" bash -c \
   '! grep -qE "VFXCANARY|SELECT|nslookup" "$1" && ! grep -qE "VFXCANARY|sql|shell|/" "$2"' _ "${OUT}" "${LOG}"
@@ -117,16 +131,24 @@ for d in .github .gitlab __pycache__ .tox .hg .svn .bzr .eggs CVS my.github.io; 
   printf '%b' "${sink}" > "${SRC}/${d}/a.py"
   scan "${SRC}" "${d}/a.py"
   expect_code "a covered file under ${d} is not scanned, which is an error" bandit_file_not_scanned "${LOG}" "${RC}"
-  check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${OUT}"
+  check "and its document has the code and does not say what was skipped" error_doc bandit_file_not_scanned
 done
 printf '%b' "${sink}" > "${SRC}/a.py"
-for f in w.pyw $'\xff.py' $'x\ny.py'; do printf '%b' "${sink}" > "${SRC}/.github/${f}"; done
+for f in w.pyw $'\xff.py' $'x\n::error::y.py' '##[error]%0A.py' $'\x1b[2J.py' $'\xe2\x80\xae.py' $'caf\xc3\xa9 .py'; do
+  printf '%b' "${sink}" > "${SRC}/.github/${f}"
+done
+# Git's own files, which Bandit does not list either.
+mkdir -p "${SRC}/.git/refs/heads"
+printf '%b' "${sink}" | tee "${SRC}/.git/x.py" > "${SRC}/.git/refs/heads/fix.py"
 scan "${SRC}" a.py
-check "uncovered files there are skipped: each is named and counted" jq -e '.run_status == "ok" and .skipped == {count: 13, paths: ([
-  (".github", ".gitlab", "__pycache__", ".tox", ".hg", ".svn", ".bzr", ".eggs", "CVS", "my.github.io") + "/a.py",
-  ".github/w.pyw", ".github/\\xff.py", ".github/x\\x0ay.py"] | sort)}' "${OUT}"
-check "and the log only counts them" test "$(cat "${LOG}")" \
-  == "verifix: bandit 1.9.4 ok, 1 covered files, 1 results, 13 skipped files"
+check "uncovered files there are skipped: the log names each, but none below .git" log_is 1 1 .bzr/a.py .eggs/a.py \
+  '.github/\x1b\x5b2J.py' '.github/\x23\x23\x5berror\x5d\x250A.py' .github/a.py '.github/caf\xc3\xa9\x20.py' .github/w.pyw \
+  '.github/x\x0a\x3a\x3aerror\x3a\x3ay.py' '.github/\xe2\x80\xae.py' '.github/\xff.py' .gitlab/a.py .hg/a.py .svn/a.py .tox/a.py \
+  CVS/a.py __pycache__/a.py my.github.io/a.py
+check "and the document names only the covered file" jq -e '[.files[].path] == ["a.py"]
+  and ([.. | strings | select(contains("/"))] == [])' "${OUT}"
+scan "${SRC}" .git/x.py
+expect_code "a covered file under .git is not scanned, which is an error" bandit_file_not_scanned "${LOG}" "${RC}"
 for d in node_modules venv .venv build .hidden x.egg "a b" $'caf\xc3\xa9'; do
   mkdir "${SRC}/${d}"
   printf '%b' "${sink}" > "${SRC}/${d}/a.py"
@@ -138,12 +160,26 @@ printf '%b' "${sink}" > "${SRC}/a.py"
 mkdir "${SRC}/.github"
 (cd "${SRC}/.github" && seq -f '%04g.py' 1000 | xargs touch)
 scan "${SRC}" a.py
-check "1000 skipped files, the limit, are all named" jq -e \
-  '.run_status == "ok" and .skipped.count == 1000 and (.skipped.paths | unique | length) == 1000' "${OUT}"
+mapfile -t want < <(seq -f '.github/%04g.py' 1000)
+check "1000 skipped files, the limit, are all named" log_is 1 1 "${want[@]}"
 touch "${SRC}/.github/1001.py"
 scan "${SRC}" a.py
-expect_code "one more is an error" bandit_skipped_limit "${LOG}" "${RC}"
-check "and its document does not say what was skipped" jq -e '.run_status == "error" and has("skipped") and .skipped == null' "${OUT}"
+check "one more is an error, and nothing else is in the log" test "${RC}:$(cat "${LOG}")" == "1:::error::verifix: bandit_skipped_limit"
+check "and its document has the code and does not say what was skipped" error_doc bandit_skipped_limit
+# 256 lines of 1024 bytes: 25 of fixed text, a name of 998 and a line feed.
+fresh
+printf '%b' "${sink}" > "${SRC}/a.py"
+part="$(printf 'd%.0s' $(seq 200))"
+long=".github/${part}/${part}/${part}/${part}"
+mkdir -p "${SRC}/${long}"
+mapfile -t want < <(seq -f "${long}/%03g${part::180}.py" 256)
+(cd "${SRC}" && printf '%s\n' "${want[@]}" | xargs touch)
+scan "${SRC}" a.py
+check "printed lines of 262144 bytes, the limit, are all there" log_is 1 1 "${want[@]}"
+check "and that is their size" test "$(grep '^verifix: bandit skipped: ' "${LOG}" | wc -c)" -eq 262144
+mv "${SRC}/${want[255]}" "${SRC}/${want[255]}w"
+scan "${SRC}" a.py
+check "one byte more is an error, and nothing else is in the log" test "${RC}:$(cat "${LOG}")" == "1:::error::verifix: bandit_skipped_limit"
 
 echo "# File contents: the sink is reported, or the run is an error"
 # content <name> <wanted: line of the B605 result, "none" or a code> <printf format>
@@ -262,6 +298,6 @@ bash "${script}" run "${SRC}" "${T}/names.json" "${OUT}" > "${T}/names.log" 2>&1
 check "leading dashes, globs and spaces are scanned as names" jq -e --slurpfile want "${T}/names.json" \
   '[.files[].path] == ($want[0] | sort) and all(.files[]; [.results[].check_id] == ["B605"])' "${OUT}"
 check "and the log holds counts only" test "$(cat "${T}/names.log")" \
-  == "verifix: bandit 1.9.4 ok, 5 covered files, 5 results, 0 skipped files"
+  == "verifix: bandit 1.9.4: 5 covered files, 5 results, 0 skipped files"
 check "only the environment is left in RUNNER_TEMP" test "$(ls -A "${RUNNER_TEMP}")" == "verifix-bandit"
 finish

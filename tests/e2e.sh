@@ -79,6 +79,33 @@ check "snippet canary absent from the step logs" bash -c '! grep -q VFXCANARY "$
 check "rules bundle came from the pinned asset, not the checkout" \
   test "$(jq -c . "${RT}/verifix-rules/meta/ruleset.json")" == '{"verifix":"verifix-rules-2026.12.1","gitlab":"gitlab-sast-rules-83144bd2+verifix.1"}'
 
+echo "# verify/opengrep/opengrep.sh with the real engine: the same results in the covered files"
+# rescan <target> <covered> <name>: with the engine and rules fetched above.
+rescan() {
+  echo "$2" > "${T}/$3.covered"
+  RUNNER_TEMP="${RT}" bash "${repo}/verify/opengrep/opengrep.sh" "$1" "${T}/$3.covered" "${T}/$3.json" 900 > "${T}/$3.log" 2>&1
+}
+cp -a "${here}/fixtures/repo" "${T}/patched"
+echo 'nothing to scan' > "${T}/patched/notes.txt"
+rescan "${T}/patched" '["server.js","notes.txt","app.py"]' rescan
+check "the re-scan gives a document" test $? -eq 0
+check "it is ok, with exactly the results of the scan" jq -e --argjson want "${want}" '
+  .engine_version == "1.33.1" and .run_status == "ok"
+  and [.files[] | .path as $path | .results[] | [$path, .start_line, .end_line, .rule_id]] == $want' "${T}/rescan.json"
+check "files with a scanner are scanned, and a text file is not" jq -e \
+  '[.files[] | [.path, .status]] == [["app.py", "scanned"], ["notes.txt", "not_scanned"], ["server.js", "scanned"]]' "${T}/rescan.json"
+check "its log is one line" test "$(cat "${T}/rescan.log")" == "verifix: opengrep ok, 3 covered files, 1 not scanned, 7 results"
+printf 'x = 1\n' > "${T}/patched/server.js"
+printf 'x = 1\n' > "${T}/patched/app.py"
+rescan "${T}/patched" '["app.py"]' rescan-clean
+check "a covered file without a finding is scanned and has no results" jq -e \
+  '.run_status == "ok" and .files == [{path: "app.py", status: "scanned", results: []}]' "${T}/rescan-clean.json"
+# The file has a sink.
+printf 'def broken(:\n  )))\nimport subprocess\n\ndef f(h):\n    subprocess.run("ping " + h, shell=True)\n' > "${T}/patched/broken.py"
+rescan "${T}/patched" '["app.py"]' rescan-partial
+check "a file that is only partly parsed: incomplete, and no covered file counts as scanned" jq -e \
+  '.run_status == "incomplete" and .files == [{path: "app.py", status: "not_scanned", results: []}]' "${T}/rescan-partial.json"
+
 echo "# Report body from the real results"
 mkdir -p "${T}/b/verifix-in" "${T}/ev"
 cp "${RESULTS}" "${T}/b/verifix-in/verifix-results-1.json"
