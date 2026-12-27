@@ -5,3 +5,5 @@ tests/** text eol=lf
 requirements/** text eol=lf
 verify/** text eol=lf
 runner-bundle/** text eol=lf
+# The shared test vector has CRLF line endings, and its hashes are fixed.
+tests/fixtures/verify/vector/** -text

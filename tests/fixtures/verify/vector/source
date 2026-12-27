@@ -1,0 +1,5 @@
+import os
+name = "é"
+q = "SELECT " + name
+run(q)
+print("done")

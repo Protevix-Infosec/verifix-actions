@@ -1,6 +1,6 @@
-# Stands in for verify/bundle/bundle.py, which does not exist yet, in
-# tests/verify-driver.sh. It checks nothing. The "bundle" is a plan that says
-# what to do:
+# Stands in for verify/bundle/bundle.py in tests/verify-driver.sh, where a stage
+# must fail, hang or be killed on demand. It checks nothing. The "bundle" is a
+# plan that says what to do:
 #   {"check": <action>, "apply": <action>, "covered": [...], "cross_engine": "..."}
 # <action> is an exit code, "hang", "kill", "nothing" (exit 0, but none of the
 # files that the stage must leave) or, for check, "no-covered" (only that file is

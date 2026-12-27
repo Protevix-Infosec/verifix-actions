@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Tests of verify/verify.sh, the stages of a verify job, with stand-ins for
-# bundle.py (which does not exist yet), for the Bandit install and for both
-# engines. The rest is real: opengrep.sh, "bandit.sh run" and results.py. Needs
-# bash, jq, perl, coreutils, setsid, pkill and ps (procps) and /usr/bin/python3; no
-# network.
+# Tests of verify/verify.sh, the stages of a verify job, with stand-ins for the
+# Bandit install, for both engines and, where a case does not call "real", for
+# bundle.py. The rest is real: opengrep.sh, "bandit.sh run" and results.py. Needs
+# bash, git, jq, perl, coreutils, setsid, pkill and ps (procps) and
+# /usr/bin/python3; no network.
 # tests/verify-unit.sh runs this file.
 #
 # Usage: bash tests/verify-driver.sh   (from the repository root)
@@ -105,6 +105,21 @@ log_is() {
 engines_not_run() {
   check "$1: no engine ran" test ! -e "${RT}/verifix-engine/argv" -a ! -e "${V}/bandit/calls"
 }
+# kill_in <stage> <file that shows that the stage is busy> [wait]: SIGKILL for the
+# driver, and then for everything it started: timeout has its own process group.
+# That is one pkill, because the copy of a tree could be done before a slower way
+# has found its process.
+kill_in() {
+  local pid i
+  RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" setsid bash "${V}/verify.sh" "$1" >> "${D}/log" 2> /dev/null &
+  pid=$!
+  for i in $(seq 1 1000); do [[ ! -e "$2" ]] || break; sleep 0.01; done
+  [[ -e "$2" ]] || flunk "killed in $1: the stage never got there (${i})"
+  sleep "${3:-0.3}"
+  kill -KILL -- "-${pid}" 2> /dev/null || kill -KILL "${pid}"
+  wait "${pid}" 2> /dev/null
+  pkill -KILL -f -- "${D}/"
+}
 opengrep_clean='[.rescan.files[] | [.path, .status, .results]] == [["a.py", "scanned", []], ["pkg/b.py", "scanned", []]]'
 bandit_clean='[.cross_engine.files[] | [.path, .status, .results]] == [["a.py", "scanned", []], ["pkg/b.py", "scanned", []]]'
 statuses() { printf '.verify_status == "ok" and [.engines[].status] == ["%s", "%s"]' "$1" "$2"; }
@@ -199,8 +214,85 @@ fails "apply: 10, a patched file over the limit" '.apply = 10' bundle_rejected
 fresh
 rm -r "${V}/bundle"
 all
-body "no bundle.py, as today" '.failure_code == "bundle_rejected"'
-engines_not_run "no bundle.py, as today"
+body "no bundle.py" '.failure_code == "bundle_rejected"'
+engines_not_run "no bundle.py"
+
+echo "# The real bundle.py"
+# real [jq program]: a new job with the real script, and a bundle that changes
+# pkg/b.py, changed by the program.
+real() {
+  fresh
+  cp "${repo}/verify/bundle/bundle.py" "${V}/bundle/bundle.py"
+  jq -n -c --arg blob "$(git hash-object --no-filters "${WS}/original/pkg/b.py")" '{schema: 1, commit_sha: env.COMMIT_SHA,
+    source_files: [{path: "pkg/b.py", blob_sha: $blob, edits: [{start_line: 1, end_line: 1, new_lines: ["y = 2", "z = 3"]}]}],
+    test_files: [], covered_files: ["a.py", "pkg/b.py"], cross_engine: "bandit"}' | jq -c "${1:-.}" > "${RT}/verifix-bundle/bundle.json"
+  BUNDLE_SHA256="$(sha256sum < "${RT}/verifix-bundle/bundle.json")"
+  BUNDLE_SHA256="${BUNDLE_SHA256%% *}"
+}
+no_trees() { check "$1: no patched tree is left, not even a part" test "$(ls "${WS}")" == "original"; }
+real
+all
+body "a real bundle" "$(statuses ok ok) and ${opengrep_clean} and ${bandit_clean}"
+check "a real bundle: the edit is in the patched tree only" test \
+  "$(cat "${WS}/patched/pkg/b.py")|$(cat "${WS}/original/pkg/b.py")" == $'y = 2\nz = 3|VFXCANARY = 1'
+log_is "a real bundle" "verifix: bundle check ok, 1 edits in 1 source files, 2 covered files" "verifix: bundle accepted" \
+  "verifix: bundle apply ok, 1 files patched" "verifix: bundle applied" "verifix: opengrep ok, 2 covered files, 0 not scanned, 0 results" \
+  "verifix: bandit installed" "verifix: bandit skipped: .github/one.py" "verifix: bandit 1.9.4: 2 covered files, 0 results, 1 skipped files" \
+  "verifix: verify ok, opengrep ok, bandit ok"
+real '.cross_engine = "none"'
+all
+body "a real bundle without a cross engine" "$(statuses ok not_run) and .cross_engine == null"
+# real_fails <name> <jq program> <code> <log line of bundle.py>
+real_fails() {
+  real "$2"
+  all
+  body "$1" ".verify_status == \"failed\" and .failure_code == \"$3\" and .bundle_sha256 == env.BUNDLE_SHA256"
+  engines_not_run "$1"
+  no_trees "$1"
+  check "$1: the reason is in the log" grep -qxF "$4" "${D}/log"
+}
+real_fails "a bundle for another commit" '.commit_sha = "f" * 40' bundle_rejected "verifix: bundle rejected, reason commit"
+real_fails "a patched file over the limit" '.source_files[0].edits[0].new_lines = ["x" * 1000000]' bundle_rejected \
+  "verifix: bundle rejected, reason size"
+real_fails "another version of the file" '.source_files[0].blob_sha = "f" * 40' apply_failed "verifix: apply failed, reason blob"
+# Copying this many files takes longer than the limit set here. SIGSTOP would not
+# show that the time limit works, so the tree is really large.
+echo "# A tree that takes too long to copy"
+large() {
+  real
+  mkdir -p "${WS}/original/large"
+  (cd "${WS}/original/large" && seq 1 9900 | xargs touch)
+  head -c 150000000 /dev/zero > "${WS}/original/large/data"
+}
+large
+sed -i 's/^APPLY_TIMEOUT_S=.*/APPLY_TIMEOUT_S=0.15/' "${V}/verify.sh"
+all
+body "a slow copy" '.verify_status == "failed" and .failure_code == "apply_failed"'
+engines_not_run "a slow copy"
+# Whether the copy had begun by then depends on the machine, so this says nothing
+# about the clean-up. The next case does.
+check "a slow copy: there is no patched tree" test ! -e "${WS}/patched"
+large
+stage check
+RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" apply >> "${D}/log" 2> "${D}/stderr.apply" &
+pid=$!
+for _ in $(seq 1 1000); do [[ ! -d "${WS}/patched.partial/large" ]] || break; sleep 0.01; done
+check "bundle.py killed: a part of the tree is there (control)" test -d "${WS}/patched.partial/large"
+pkill -KILL -f -- "python3 -I -B ${V}/bundle/bundle.py apply "
+wait "${pid}"
+CODES="0$?"
+for name in engines results; do stage "${name}"; CODES+="${RC}"; done
+body "bundle.py killed" '.failure_code == "apply_failed"'
+no_trees "bundle.py killed"
+large
+stage check
+kill_in apply "${WS}/patched.partial/large" 0
+check "killed in a real copy: only a part of the tree is there (control)" test -d "${WS}/patched.partial" -a ! -e "${WS}/patched"
+CODES=0
+for name in apply engines results; do stage "${name}"; CODES+="${RC}"; done
+body "killed in a real copy" '.verify_status == "failed" and .failure_code == "apply_failed"'
+engines_not_run "killed in a real copy"
+check "killed in a real copy: another apply does not use or finish it" test ! -e "${WS}/patched"
 
 echo "# An engine that fails"
 fresh
@@ -455,7 +547,8 @@ check "with 700 seconds left, the install gets about 610 and the run about 510" 
 check "the deadline is 1,200 seconds after the start" grep -qxF JOB_SECONDS=1200 "${repo}/verify/verify.sh"
 # value <name> [file]: a constant of a script.
 value() { sed -n "s/^$1=//p" "${repo}/verify/${2:-verify.sh}"; }
-check "Python gets 30 seconds for check and for results" test "$(value CHECK_TIMEOUT_S) $(value RESULTS_TIMEOUT_S)" == "30 30"
+check "Python gets 30 seconds for check and for results, and 60 for apply" test \
+  "$(value CHECK_TIMEOUT_S) $(value RESULTS_TIMEOUT_S) $(value APPLY_TIMEOUT_S) $(value CLEANUP_TIMEOUT_S)" == "30 30 60 30"
 kill_after="$(sed -n 's/^ *timeout --kill-after=\([0-9]*\) "${OPENGREP_TIMEOUT_S}".*/\1/p' "${repo}/verify/opengrep/opengrep.sh")"
 check "opengrep.sh gets more time than its engine may need to stop" test "$(value OPENGREP_GRACE_S)" -ge $((kill_after + 5))
 check "the limit of the whole install is that of pip and the reserve" test "$(value INSTALL_MAX_S)" -eq \
@@ -484,18 +577,6 @@ for start_time in "" x -5 "1 2" 1.5 007 $'1\n2' "$((${up%%.*} + 1000))" 99999999
 done
 
 echo "# The driver itself is killed"
-# kill_in <stage> <file that shows that the stage is busy>: SIGKILL for the
-# driver and all processes of its group.
-kill_in() {
-  local pid i
-  RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" setsid bash "${V}/verify.sh" "$1" >> "${D}/log" 2> /dev/null &
-  pid=$!
-  for i in $(seq 1 100); do [[ ! -e "$2" ]] || break; sleep 0.1; done
-  [[ -e "$2" ]] || flunk "killed in $1: the stage never got there (${i})"
-  sleep 0.3
-  kill -KILL -- "-${pid}" 2> /dev/null || kill -KILL "${pid}"
-  wait "${pid}" 2> /dev/null
-}
 fresh '.check = "hang"'
 kill_in check "${V}/bundle/calls"
 CODES=0

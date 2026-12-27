@@ -586,9 +586,9 @@ jobs:
           only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
 
           verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
-          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/body/results.py\nf verify/limits.json\nf verify/opengrep/opengrep.sh\nf verify/verify.sh' ]] \
-            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py and opengrep/opengrep.sh are expected, as regular files"
-          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/limits.json \
+          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/body/results.py\nf verify/bundle/bundle.py\nf verify/bundle/limits.json\nf verify/limits.json\nf verify/opengrep/opengrep.sh\nf verify/verify.sh' ]] \
+            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json and opengrep/opengrep.sh are expected, as regular files"
+          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/bundle/bundle.py verify/bundle/limits.json verify/limits.json \
             verify/opengrep/opengrep.sh verify/verify.sh > "${work}/verify.text" || fail "verify/: cannot be read"
           cat > "${work}/verify.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
@@ -600,6 +600,8 @@ jobs:
           ---
             (cd "${home}" && clean_env "${home}" "${venv}/bin/python" -I -m pip check --isolated \
               --disable-pip-version-check) > /dev/null 2>&1 || fail "bandit_lock_incomplete"
+          ---
+          REFUSED_NAMES = ("conftest.py", "noxfile.py", "setup.py", "sitecustomize.py", "usercustomize.py")
           BLOCKS
           only_expected verify/ "${work}/verify.text" "${work}/verify.blocks"
 

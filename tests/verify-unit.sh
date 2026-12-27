@@ -4,7 +4,7 @@
 # bandit.sh works from the extracted bundle, with a stub in place of Bandit.
 # tests/bandit-unit.sh tests bandit.sh itself. The other scripts in the bundle
 # have their own files, which this one runs at the end: verify-opengrep.sh,
-# verify-results.sh and verify-driver.sh. Needs bash, jq, perl, yq v4,
+# verify-results.sh, verify-bundle.sh and verify-driver.sh. Needs bash, git, jq, perl, yq v4,
 # coreutils, GNU tar and /usr/bin/python3; no network.
 #
 # Usage: bash tests/verify-unit.sh   (from the repository root)
@@ -25,6 +25,8 @@ files=(
   verify/bandit/bandit.ini
   verify/bandit/bandit.sh
   verify/body/results.py
+  verify/bundle/bundle.py
+  verify/bundle/limits.json
   verify/limits.json
   verify/opengrep/opengrep.sh
   verify/verify.sh
@@ -89,14 +91,14 @@ for mask in 000 077; do
   same "umask ${mask}"
 done
 for var in LC_ALL=C.UTF-8 LC_ALL=C TZ=Pacific/Kiritimati TZ=America/St_Johns POSIXLY_CORRECT=1 \
-  TAPE=/nonexistent/tape "TAR_OPTIONS=--format=pax --mtime=@1 --owner=7 --mode=0777 --gzip" TAR_OPTIONS=--exclude=limits.json; do
+  TAPE=/nonexistent/tape "TAR_OPTIONS=--format=pax --mtime=@1 --owner=7 --mode=0777 --gzip" TAR_OPTIONS=--exclude=bandit.ini; do
   tree
   (export "${var?}"; build "${D}/out.tar"; exit "${RC}")
   RC=$?
   same "${var}"
 done
 # The setting above does change a tar made without the builder's protection.
-TAR_OPTIONS=--exclude=limits.json tar -C "${repo}" -cf "${T}/plain.tar" "${files[@]}"
+TAR_OPTIONS=--exclude=bandit.ini tar -C "${repo}" -cf "${T}/plain.tar" "${files[@]}"
 check "TAR_OPTIONS matters to a plain tar" test "$(tar -tf "${T}/plain.tar" | wc -l)" -eq "$((${#files[@]} - 1))"
 for mode in 0600 0755 0777 4755; do
   tree
@@ -181,7 +183,7 @@ for file in "${files[@]}"; do
   build "${D}/out.tar"
   refused "${file} a FIFO" bundle_file_invalid
 done
-for dir in requirements verify verify/bandit verify/body verify/opengrep; do
+for dir in requirements verify verify/bandit verify/body verify/bundle verify/opengrep; do
   tree
   mv "${D}/tree/${dir}" "${D}/moved"
   ln -s "${D}/moved" "${D}/tree/${dir}"
@@ -275,7 +277,7 @@ check "and no document is written" test ! -e "${T}/out.json"
 
 # The tests of the other scripts, all at the same time. One that cannot start, or
 # that ends early, has no "failed 0" as its last line, so it fails here.
-suites=(verify-opengrep verify-results verify-driver)
+suites=(verify-opengrep verify-results verify-bundle verify-driver)
 for suite in "${suites[@]}"; do
   bash "${here}/${suite}.sh" > "${T}/${suite}.log" 2>&1 &
   pids["$!"]="${suite}"

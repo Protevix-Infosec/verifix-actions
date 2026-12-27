@@ -1,0 +1,11 @@
+{
+  "bundle_bytes": 1048576,
+  "source_files": 3,
+  "edits": 20,
+  "covered_files": 4,
+  "source_file_bytes": 1000000,
+  "patched_file_bytes": 1000000,
+  "tree_files": 10000,
+  "tree_entries": 30000,
+  "tree_bytes": 200000000
+}
