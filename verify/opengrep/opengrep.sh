@@ -7,9 +7,10 @@
 #       already be in $RUNNER_TEMP/verifix-engine and $RUNNER_TEMP/verifix-rules,
 #       fetched and checked as in scan.yml. <covered.json> is a JSON array of
 #       repository-relative paths; the caller has checked them, and here they
-#       are only compared, never opened. <out.json> and <out.json>.part must not
-#       exist yet. <seconds> is the time left for the engine, 0 or more. It can
-#       only lower the engine's own limit. With 0 the engine does not run.
+#       are compared, and the Python files among them are read. <out.json> and
+#       <out.json>.part must not exist yet. <seconds> is the time left for the
+#       engine and the checks before it, 0 or more. It can only lower the
+#       engine's own limit. With 0 the engine does not run.
 #
 # Exit 0 means that <out.json> was written, not that the scan is ok. On any
 # other exit there is no usable result. <out.json> is a local, interim format,
@@ -21,6 +22,20 @@
 # it among the files it scanned: no result is not proof of a scan. Unless
 # run_status is "ok", every file is "not_scanned" and has no results. Clean or
 # not clean is decided elsewhere.
+#
+# Every covered file that Opengrep scans as Python must be UTF-8 and parse with the
+# Python 3 of the runner, /usr/bin/python3. These are the names that end in .py or
+# .pyi, and the executable files that Opengrep selects as Python by their first
+# line. An executable file that it does not select is not a Python file here. A
+# script for Python 2 that does not parse with Python 3 does not pass. Unless
+# every one of them passes, the engine does not run, and run_status is
+#   "timeout"     if no time is left before, during or right after a check,
+#   "incomplete"  if there is time left and a file does not pass, its check crashes
+#                 or reaches its own limit of time or memory, or the check cannot
+#                 run: Python is not there, or a limit cannot be set,
+#   "error"       after a fault of this script itself, such as a list of the files
+#                 that is cut short.
+# No file of the target is ever executed.
 #
 # Logs carry fixed codes and counts only. Opengrep's output holds source text
 # and file names, so it stays in a private directory that is removed at the end.
@@ -358,6 +373,66 @@ project_findings() {
 # At most this many results in the covered files (ADR-0035 section 4.3). One
 # more is an error, never a cut list.
 MAX_COVERED_RESULTS=2000
+# The check of one covered Python file: its size, seconds, and KiB of memory.
+PYTHON_MAX_BYTES=1000000
+PYTHON_TIMEOUT_S=10
+PYTHON_MEMORY_KIB=1048576
+# Perl: which of the covered files are checked. Reads the output of list_targets
+# with the entry "end" after it, so that a list that is cut short is noticed, and
+# <covered>, NUL-terminated names that must be as many as <total>. Writes the names
+# to <out>, NUL-terminated too, and prints how many there are. A .py or .pyi name is
+# one of them even if list_targets does not have it: it may be a link, for example.
+PYTHON_FILES='
+  use strict; use warnings;
+  my ($total, $covered, $out) = @ARGV;
+  $/ = "\0";
+  my (%python, $end);
+  while (defined(my $entry = <STDIN>)) {
+    die "after the end" if $end;
+    if ($entry eq "end\0") { $end = 1; next; }
+    my ($languages, $name) = $entry =~ m{\A([a-z,]+):\./(.+)\0\z}s or die "entry";
+    $python{$name} = 1 if grep { $_ eq "python" } split /,/, $languages;
+  }
+  die "cut short" unless $end;
+  open(my $in, "<:raw", $covered) or die "open";
+  open(my $list, ">:raw", $out) or die "open";
+  my ($read, $count) = (0, 0);
+  while (defined(my $name = <$in>)) {
+    chomp($name) or die "name";
+    $read++;
+    next unless $name =~ /\.pyi?\z/ || $python{$name};
+    print $list "$name\0" or die "write";
+    $count++;
+  }
+  close($list) or die "write";
+  die "names" unless $read == $total;
+  print $count or die "write";
+  close(STDOUT) or die "write";
+'
+# Ends with 0 only if the file is UTF-8 and parses. compile() makes code from the
+# text but does not run it. It does not check the bytes of a comment, so decode()
+# does. Python also ends a line at a CR, and detect_encoding does not, so it gets
+# the lines as Python sees them. Python has several names for UTF-8, such as utf8,
+# so the codec is compared.
+# shellcheck disable=SC2016
+PYTHON_CHECK='
+import codecs, io, os, stat, sys, tokenize
+path, most = sys.argv[1], int(sys.argv[2])
+if os.path.realpath(path) != path:
+    sys.exit(1)
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as file:
+    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        sys.exit(1)
+    source = file.read(most + 1)
+if len(source) > most:
+    sys.exit(1)
+lines = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+encoding = tokenize.detect_encoding(io.BytesIO(lines).readline)[0]
+if encoding != "utf-8-sig" and codecs.lookup(encoding).name != "utf-8":
+    sys.exit(1)
+source.decode("utf-8")
+compile(source, "x", "exec", dont_inherit=True)
+'
 
 # covered_results <raw> <target> <covered.json> <findings> <out>: the entry of
 # each covered file. <findings> are the items of project_findings, which has
@@ -380,6 +455,38 @@ covered_results() {
   ' > "$5" 2> /dev/null
 }
 
+# check_covered_python <target> <covered.json> <work> <seconds>: prints ok if every
+# covered file that Opengrep scans as Python is UTF-8 and parses with the Python 3
+# of the runner, timeout if no time is left, and incomplete if a file did not pass.
+# Each file gets a process of its own, with nothing from the environment and an
+# empty working directory. One that crashes, reaches a limit or cannot start did not
+# pass. It may leave no core file, which would hold the text of the file. Fails after
+# a fault of its own, also if not as many files passed as PYTHON_FILES counted.
+check_covered_python() {
+  local target="$1" work="$3" seconds="$4" file left total count passed=0
+  mkdir -- "${work}/empty" || return 1
+  total="$(jq length "$2")" || return 1
+  jq -j '.[] + "\u0000"' "$2" > "${work}/covered.list" || return 1
+  list_targets "${target}" "${work}/targets.list" exact || return 1
+  printf 'end\0' >> "${work}/targets.list" || return 1
+  count="$(LC_ALL=C perl -e "${PYTHON_FILES}" "${total}" "${work}/covered.list" "${work}/python.list" \
+    < "${work}/targets.list")" || return 1
+  while IFS= read -r -d '' file; do
+    left=$((seconds - SECONDS))
+    (( left > 0 )) || { echo timeout; return; }
+    if (( left > PYTHON_TIMEOUT_S )); then left="${PYTHON_TIMEOUT_S}"; fi
+    if ! (cd "${work}/empty" && ulimit -c 0 && ulimit -v "${PYTHON_MEMORY_KIB}" && env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+      timeout -s KILL "${left}" /usr/bin/python3 -I -B -c "${PYTHON_CHECK}" "${target}/${file}" "${PYTHON_MAX_BYTES}") \
+      < /dev/null > /dev/null 2>&1; then
+      if (( SECONDS < seconds )); then echo incomplete; else echo timeout; fi
+      return
+    fi
+    passed=$((passed + 1))
+  done < "${work}/python.list" || return 1
+  [[ "${passed}" == "${count}" ]] || return 1
+  echo ok
+}
+
 # scan_status <engine> <rules> <target> <covered.json> <work> <seconds>: prints
 # ok, error, timeout or incomplete. Only with ok is <work>/files.json complete.
 # SECONDS counts from the start of this script.
@@ -391,6 +498,9 @@ scan_status() {
   status="$(check_target_sizes "${target}")" || status="error"
   if [[ "${status}" == "ok" ]]; then
     status="$(check_target_contents "${target}")" || status="error"
+  fi
+  if [[ "${status}" == "ok" ]]; then
+    status="$(check_covered_python "${target}" "${covered}" "${work}" "${seconds}")" || status="error"
   fi
   if [[ "${status}" == "ok" ]]; then
     left=$((seconds - SECONDS))
