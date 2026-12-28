@@ -110,9 +110,11 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - `overwrite: true` is used;
 - an expression appears inside a `run:` script;
 - a workflow or the caller template uses secrets, in a key or in an expression;
+- a workflow or the caller template uses the `github` context other than as `github.<name>`, uses `github.token`, or names the job token's variable in a value or a key (YAML comments are not checked);
 - a checkout does not have `persist-credentials: false`;
-- a workflow, a script under `verify/` or `runner-bundle/build.sh` names an installer or a download command of a fixed list outside the exact expected commands, or pipes into a shell or an interpreter;
+- a workflow or a file under `verify/` names an installer, a download command or a download module of a fixed list outside the exact blocks expected in that file, pipes into a shell or an interpreter, or has a carriage return or a comment that ends in a backslash. Plain comment lines may name these commands;
 - `verify/` or `runner-bundle/` holds an unknown file or a link;
+- `runner-bundle/build.sh` is not the script pinned by SHA-256 in `release-check.yml`, or `runner-bundle/SHA256` is not exactly 64 lower-case hex digits and a line feed;
 - the caller template drifts, or `templates/` holds anything else;
 - a job in `fixtures.yml` is added, removed or renamed, does not run exactly its own test scripts, the triggers of `fixtures.yml` change, or a job name in `release-check.yml` changes;
 - `.github/workflows` holds an unknown file or a link;

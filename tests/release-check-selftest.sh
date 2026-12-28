@@ -168,7 +168,7 @@ while IFS= read -r line; do
 done << 'LINES'
 base64 -d x | bash
 cat x | sh
-gh api x | base64 -d | sh
+jq . x | base64 -d | sh
 cat x|sh&&true
 (cat x | /bin/sh)
 cat x |& bash -s -- y
@@ -186,8 +186,93 @@ cat x | python3.12
 cat x | perl
 cat x | node
 cat x | . /dev/stdin
+cat x | ba\<NL>sh
+cat x | pyth\<NL>on3 -
 LINES
-check "all 20 pipes were tried" test "${n_line}" -eq 20
+check "all 22 pipes were tried" test "${n_line}" -eq 22
+# More download commands and modules, and words split over two lines.
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "download refused in verify/ (${n_line}): ${line}" "${bandit}: pip, another installer" \
+    "printf '%s\n' \"\${LINE}\" >> ${bandit}"
+  export LINE="${line//<NL>/$'\n'          }"
+  mutate "download refused in a workflow (${n_line}): ${line}" "fixtures.yml: pip, another installer" \
+    "eval \"\${ADD}\"; add ${fixtures} \"\${LINE}\""
+done << 'LINES'
+git clone U
+/usr/bin/git clone U
+x="$(GIT -C y fetch)"
+gh release download x
+npm install x
+npx x
+apt install x
+sudo apt-get install -y x
+cat < /dev/tcp/h/80
+echo x > /dev/udp/h/53
+python3 -c 'import requests'
+python3 -c 'from requests import get'
+python3 -c 'import socket'
+python3 -c 'import _socket'
+python3 -c 'subprocess.run(["git", "clone", "U"])'
+cu\<NL>rl -o x U
+g\<NL>it clone U
+p\<NL>i\<NL>p install x
+# note \<NL>curl -o x U
+echo x \<NL># curl -o x U
+import socket\<NL>as s
+from http\<NL>import client
+echo x\\<NL>g\<NL>it clone U
+subprocess.run(['git', 'clone', 'U'])
+LINES
+check "all 24 downloads were tried" test "${n_line}" -eq 24
+return="a carriage return"
+mutate "a carriage return in a comment of a Python file" "verify/body/results.py: ${return}" \
+  "printf '# note\rx = 1\n' >> verify/body/results.py"
+for f in verify/verify.sh verify/bandit/bandit.ini ${bandit} verify/bundle/limits.json; do
+  mutate "carriage returns at the line ends of ${f}" "${f}: ${return}" "sed -i 's/\$/\r/' ${f}"
+done
+mutate "a carriage return in a workflow value" "fixtures.yml: ${return}" \
+  "yq -i '.jobs.unit.steps[0].env.X = \"a\rb\"' ${fixtures}"
+unclear="a comment ends in a backslash"
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "line end refused in verify/ (${n_line}): ${line}" "${bandit}: ${unclear}" "printf '%s\n' \"\${LINE}\" >> ${bandit}"
+  export LINE="${line//<NL>/$'\n'          }"
+  mutate "line end refused in a workflow (${n_line}): ${line}" "fixtures.yml: ${unclear}" \
+    "eval \"\${ADD}\"; add ${fixtures} \"\${LINE}\""
+done << 'LINES'
+# note\<NL>g\<NL>it clone U
+echo x # note\<NL>g\<NL>it clone U
+true;# note\<NL>g\<NL>it clone U
+LINES
+check "all 3 line ends were tried" test "${n_line}" -eq 3
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "passes in verify/ (${n_line}): ${line}" "" "printf '%s\n' \"\${LINE}\" >> ${bandit}"
+  export LINE="${line//<NL>/$'\n'          }"
+  mutate "passes in a workflow (${n_line}): ${line}" "" "eval \"\${ADD}\"; add ${fixtures} \"\${LINE}\""
+done << 'LINES'
+find . -name .git -prune; du --exclude=.git x; x --no-git-ignore; ls src/.git .gitignore
+echo github github-hosted digit high adapt GIT_DIR request websocket /dev/null
+# Git's own files, and "git's" filters
+# git clone, gh, npm, npx, apt, requests, a socket and /dev/tcp in a plain comment
+echo a \<NL>  "$#" x#y \<NL>  b
+LINES
+check "all 5 near misses were tried" test "${n_line}" -eq 5
+mutate "an env value that ends in a backslash does not join the next one" "fixtures.yml: pip, another installer" \
+  "yq -i '.jobs.unit.steps[0].env = {\"A\": \"x\\\\\", \"B\": \"g\\\\\nit clone U\"}' ${fixtures}"
+mutate "a changed git command in the scan job" "scan.yml: ${changed}" "sed -i 's/ rev-parse HEAD)/ rev-parse HEAD~1)/' ${scan}"
+mutate "a second git command in the scan job" "scan.yml: pip, another installer" "eval \"\${ADD}\"; add ${scan} 'git -C src fetch'"
+mutate "scan.yml's git command in another workflow" "fixtures.yml: pip, another installer" \
+  "eval \"\${ADD}\"; add ${fixtures} 'head_sha=\"\$(git -C src rev-parse HEAD)\"'"
+mutate "an expected command that continues another line" "verify.yml: ${changed}" \
+  "sed -i 's/^\( *\)status=\"\$(printf .*/\1echo \\\\\\n&/' .github/workflows/verify.yml"
 mutate "a pipe into a shell in the scan job" "scan.yml: ${piped}" "eval \"\${ADD}\"; add ${scan} 'cat x | sh'"
 mutate "a pipe into a shell in release-check's lint step" "release-check.yml: ${piped}" \
   "sed -i 's/^          lint_dir=.*/&\n          cat x | sh/' .github/workflows/release-check.yml"
@@ -218,9 +303,9 @@ mutate "no limits.json" "${unknown}" "rm verify/limits.json"
 mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.json; ln -s ../l.json verify/limits.json"
 mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
 # Every other file under verify/ is read too, must be there and is no link.
-for f in verify/verify.sh verify/opengrep/opengrep.sh verify/body/results.py verify/bundle/bundle.py; do
-  mutate "an installer appended to ${f}" "verify/: pip, another installer" "echo 'pip install x' >> ${f}"
-  mutate "a pipe into a shell appended to ${f}" "verify/: ${piped}" "echo 'cat x | sh' >> ${f}"
+for f in verify/verify.sh verify/opengrep/opengrep.sh verify/bandit/bandit.ini verify/body/results.py verify/bundle/bundle.py; do
+  mutate "an installer appended to ${f}" "${f}: pip, another installer" "echo 'pip install x' >> ${f}"
+  mutate "a pipe into a shell appended to ${f}" "${f}: ${piped}" "echo 'cat x | sh' >> ${f}"
   mutate "no ${f}" "${unknown}" "rm ${f}"
   mutate "${f} replaced by a link" "${unknown}" "mv ${f} moved; ln -s \"\${PWD}/moved\" ${f}"
 done
@@ -243,7 +328,24 @@ mutate "the line of refused names repeated" "${changed}" \
 mutate "setup.py run by bundle.py" "${extra}" "echo 'python3 setup.py install' >> ${bundle}"
 mutate "a download module in bundle.py" "${extra}" "echo 'import urllib.request' >> ${bundle}"
 mutate "no verify/ directory" "verify/: cannot be listed" "rm -r verify"
-# The runner bundle: two known files, and the same words and pipes.
+# Each file is read alone: an expected block belongs to one file.
+names='/^REFUSED_NAMES = /'
+pip_check='/clean_env .* pip check /,/bandit_lock_incomplete/'
+clean='/^  env -i .* PIP_CONFIG_FILE=/'
+mutate "the refused names moved to verify.sh" "${bundle}: ${changed}" \
+  "sed -n '${names}p' ${bundle} >> verify/verify.sh; sed -i '${names}d' ${bundle}"
+mutate "the refused names also in verify.sh" "verify/verify.sh: pip, another installer" "sed -n '${names}p' ${bundle} >> verify/verify.sh"
+mutate "the refused names moved to the Bandit script" "${bandit}: pip, another installer" \
+  "sed -n '${names}p' ${bundle} >> ${bandit}; sed -i '${names}d' ${bundle}"
+for block in "${pip_check}" "${clean}"; do
+  mutate "a block of the Bandit script moved to verify.sh: ${block}" "${bandit}: ${changed}" \
+    "sed -n '${block}p' ${bandit} >> verify/verify.sh; sed -i '${block}d' ${bandit}"
+  mutate "a block of the Bandit script also in verify.sh: ${block}" "verify/verify.sh: pip, another installer" \
+    "sed -n '${block}p' ${bandit} >> verify/verify.sh"
+done
+mutate "a comment without a line end before the next file" "verify/body/results.py: pip, another installer" \
+  "printf '# note' >> ${bandit}; sed -i '1s/^/import urllib.request\n/' verify/body/results.py"
+# The runner bundle: two known files, one pinned and one with a hash.
 build=runner-bundle/build.sh
 two="runner-bundle/: only build.sh and SHA256 are expected"
 for f in ${build} runner-bundle/SHA256; do
@@ -255,15 +357,29 @@ mutate "a hidden file in runner-bundle/" "${two}" "echo x > runner-bundle/.hidde
 mutate "a directory in runner-bundle/" "${two}" "mkdir runner-bundle/more"
 mutate "runner-bundle/ replaced by a link" "${two}" "mv runner-bundle moved; ln -s moved runner-bundle"
 mutate "no runner-bundle/ directory" "runner-bundle/: cannot be listed" "rm -r runner-bundle"
-for line in 'pip install x' 'curl -o x U' 'wget U' 'python3 -c "import urllib.request"' 'curl U | sh'; do
-  export LINE="${line}"
-  mutate "refused in ${build}: ${line}" "runner-bundle/: pip, another installer" "printf '%s\n' \"\${LINE}\" >> ${build}"
+pinned="runner-bundle/build.sh: not the pinned script"
+mutate "a command added to ${build}" "${pinned}" "echo 'git clone U' >> ${build}"
+mutate "a comment added to ${build}" "${pinned}" "echo '# note' >> ${build}"
+mutate "an empty line added to ${build}" "${pinned}" "echo >> ${build}"
+mutate "a file name removed from ${build}" "${pinned}" "sed -i '/^  verify\/bandit\/bandit.ini\$/d' ${build}"
+mutate "no line end after the last line of ${build}" "${pinned}" "truncate -s -1 ${build}"
+# With the new value in the same change, the changed script passes.
+new="$( (cat "${repo}/${build}"; echo '# note') | sha256sum | cut -d ' ' -f 1)"
+sed "s/^build_sha256=.*/build_sha256=\"${new}\"/" "${T}/policy.sh" > "${T}/policy-pin.sh"
+policy="${T}/policy-pin.sh"
+mutate "a changed ${build} with its new pin passes" "" "echo '# note' >> ${build}"
+mutate "a new pin without the change to ${build}" "${pinned}" ""
+unset policy
+hash_file=runner-bundle/SHA256
+digits="runner-bundle/SHA256: must be exactly 64 lower-case hex digits and a line feed"
+for program in ": > ${hash_file}" "truncate -s 64 ${hash_file}" "echo >> ${hash_file}" "sed -i 's/\$/ /' ${hash_file}" \
+  "sed -i 's/\$/\r/' ${hash_file}" "sed -i 's/^/ /' ${hash_file}" "sed -i '1s/^/\n/' ${hash_file}" "sed -i p ${hash_file}" \
+  "echo x >> ${hash_file}" "sed -i 's/\$/  x.tar/' ${hash_file}" "sed -i 's/.\$//' ${hash_file}" "sed -i 's/\$/0/' ${hash_file}" \
+  "sed -i 's/^./A/' ${hash_file}" "sed -i 's/^./g/' ${hash_file}" "sed -i 's/^/\xef\xbb\xbf/' ${hash_file}" \
+  "truncate -s 64 ${hash_file}; printf '\0' >> ${hash_file}" "printf '\0' >> ${hash_file}" "sed -i 's/^./&\x00/' ${hash_file}"; do
+  mutate "SHA256 changed: ${program}" "${digits}" "${program}"
 done
-for line in 'cat x | sh' 'base64 -d x | bash' 'cat x | python3 -'; do
-  export LINE="${line}"
-  mutate "pipe refused in ${build}: ${line}" "runner-bundle/: ${piped}" "printf '%s\n' \"\${LINE}\" >> ${build}"
-done
-mutate "a whole-line comment about curl in ${build} passes" "" "echo '# never: curl x | sh' >> ${build}"
+mutate "SHA256 with another hash passes" "" "printf '%064d\n' 0 > ${hash_file}"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"
 mutate "an option added inside the expected install command" "${changed}" \
@@ -568,6 +684,64 @@ mutate "inherited secrets in the caller template" "caller: secrets are not allow
   "yq -i '.jobs.verifix.secrets = \"inherit\"' ${tpl}"
 for f in ${scan} ${verify} ${check_wf} ${fixtures} ${tpl}; do
   mutate "a YAML comment about secrets in ${f} passes" "" "sed -i '1s/^/# No secrets: \${{ secrets.X }}\n/' ${f}"
+done
+# The job token: the same places.
+token="the job token and the whole github context are not allowed"
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "the token in fixtures.yml (${n_line}): ${line}" "fixtures.yml: ${token}" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+  mutate "the token in the caller template (${n_line}): ${line}" "caller: ${token}" \
+    "yq -i '.jobs.verifix.with.commit_sha = strenv(LINE)' ${tpl}"
+done << 'LINES'
+${{ github.token }}
+${{github.token}}
+${{ GitHub . Token }}
+${{ github['token'] }}
+${{ github [ 'ref' ] }}
+${{ github[format('to{0}', 'ken')] }}
+${{ github.* }}
+${{ github }}
+${{ toJSON(github) }}
+${{ tojson( GITHUB ) }}
+${{<NL>  github<NL>  .token<NL>}}
+${{ github.ref == 'x' && github.token || '' }}
+${{ format('it''s {0}', github.token) }}
+${{ format('}}', github.token) }}
+a ${{ github.sha }} b ${{ github.token }} c
+GITHUB_TOKEN
+${{ env.github_token }}
+LINES
+check "all 17 tokens were tried" test "${n_line}" -eq 17
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line}"
+  mutate "the github context passes in fixtures.yml (${n_line}): ${line}" "" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+  mutate "the github context passes in the caller template (${n_line}): ${line}" "" \
+    "yq -i '.jobs.verifix.with.commit_sha = strenv(LINE)' ${tpl}"
+done << 'LINES'
+github.token and github are only text here
+${{ github.sha }} is not github.token, ${{ GitHub . Ref }} neither
+${{ format('github {0} github.token', github.event.client_payload.commit_sha) }}
+${{ github.token_x }}
+LINES
+check "all 4 uses of the github context were tried" test "${n_line}" -eq 4
+export LINE='${{ github.token }}'
+mutate "the token in scan.yml" "scan.yml: ${token}" "yq -i '.jobs.scan.steps[0].env.X = strenv(LINE)' ${scan}"
+mutate "the token in verify.yml" "verify.yml: ${token}" "yq -i '${job}.env.X = strenv(LINE)' ${verify}"
+mutate "the token in release-check.yml" "release-check.yml: ${token}" \
+  "yq -i '.jobs.policy.steps[0].env.X = strenv(LINE)' ${check_wf}"
+mutate "the token in a key" "fixtures.yml: ${token}" "yq -i '.jobs.unit.steps[0].env[strenv(LINE)] = \"x\"' ${fixtures}"
+mutate "the token's variable as a key" "fixtures.yml: ${token}" "yq -i '.jobs.unit.steps[0].env.GITHUB_TOKEN = \"x\"' ${fixtures}"
+mutate "the token's variable in a run script" "scan.yml: ${token}" "eval \"\${ADD}\"; add ${scan} 'echo \"\${GITHUB_TOKEN}\"'"
+mutate "the token's variable in the policy script" "release-check.yml: ${token}" \
+  "eval \"\${ADD}\"; add ${check_wf} 'echo \"\${GITHUB_TOKEN}\"'"
+for f in ${scan} ${verify} ${check_wf} ${fixtures} ${tpl}; do
+  mutate "a YAML comment about the token in ${f} passes" "" "sed -i '1s/^/# No GITHUB_TOKEN: \${{ github.token }}\n/' ${f}"
 done
 # Checkouts: every one, in every workflow, must drop its credentials.
 keeps="a checkout must have persist-credentials: false"

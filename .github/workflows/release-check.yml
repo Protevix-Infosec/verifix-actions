@@ -31,11 +31,17 @@
 #   not exactly the expected ones. Job names in fixtures.yml and in this file
 #   are required checks, so each must equal its job id;
 # - .github/workflows holds a file this check does not read, or a link;
-# - a workflow or a script under verify/ mentions pip, another Python
-#   installer, curl, wget, or urllib or http.client of Python outside the exact
-#   commands listed in rule 10, or verify/ holds an unknown file, or one of them
-#   pipes into a shell or an interpreter. The same for runner-bundle/, which
-#   holds only build.sh and SHA256;
+# - a workflow or the caller template uses the github context other than as
+#   github.<name>, uses github.token, or names the job token's variable in a
+#   value or a key (YAML comments are not checked);
+# - a workflow or a file under verify/ names an installer, a download command
+#   or a download module of Python (the list is in rule 10) outside the exact
+#   blocks listed there for that file, or pipes into a shell or an interpreter,
+#   or has a carriage return or a comment that ends in a backslash, or verify/
+#   holds an unknown file. One block is data, a list of file names; the
+#   others are commands;
+# - runner-bundle/ holds anything but build.sh and SHA256, build.sh is not the
+#   pinned one, or SHA256 is not one line with a SHA-256;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
 #   (ADR-0011, ADR-0030 section 6). It also may not mention verify.yml, the
 #   runner bundle, the fix bundle or its capability, not even in a comment;
@@ -178,6 +184,16 @@ jobs:
                 or ([.. | strings, (objects | keys[])
                      | select(test("\\$\\{\\{(\u0027[^\u0027]*\u0027|[^\u0027}]|\\}(?!\\}))*\\bsecrets\\b"; "i"))] | length > 0)
                 then "\(file): secrets are not allowed" else empty end;
+            # The job token. In an expression, outside its string literals, the
+            # github context may be used only as github.<name>, and the name is
+            # not token. The name of the token variable may be nowhere. [_] is
+            # a plain _ and keeps these patterns from matching themselves.
+            def no_token(file):
+              if [.. | strings, (objects | keys[])
+                  | select(test("GITHUB[_]TOKEN"; "i")
+                      or test("\\$\\{\\{(\u0027[^\u0027]*\u0027|[^\u0027}]|\\}(?!\\}))*\\bgithub\\b(?!\\s*\\.\\s*(?!token\\b)[a-z_])"; "i"))]
+                | length > 0
+                then "\(file): the job token and the whole github context are not allowed" else empty end;
           '
 
           report_problems() {
@@ -223,7 +239,7 @@ jobs:
                (if [.jobs[].steps[]? | .env? // {} | keys[] | select(startswith("VERIFIX_CALLBACK") or startswith("VERIFIX_OIDC"))] | length > 0
                   then "scan.yml: callback constants may be set only in the report job env" else empty end)
              end),
-            no_secrets("scan.yml"),
+            no_secrets("scan.yml"), no_token("scan.yml"),
             (.jobs.report.env.VERIFIX_CALLBACK_URL) as $cb
             | ([.jobs.scan.steps[]? | select(.id? == "fetch") | .run]) as $fetch
             | (if [.. | strings | select(test("https?://")) | select(. != $cb and (. as $s | $fetch | index([$s]) == null))] | length > 0
@@ -285,13 +301,13 @@ jobs:
                        != [["fetch", "echo \"status=${status}\" >> \"${GITHUB_OUTPUT}\""]]
                      then "verify.yml verify: the only output must be the status of the fetch step" else empty end))
              end),
-            no_secrets("verify.yml"),
+            no_secrets("verify.yml"), no_token("verify.yml"),
             (if [.. | strings, (objects | keys[]) | select(contains("$" + "{{"))] | sort
                  != ([("inputs.schema_version", "inputs.scan_job_id", "inputs.commit_sha", "inputs.language_profile",
                        "github.event.action", "runner.environment") | expr(.)]
                      + ["verifix-verify-" + expr("inputs.scan_job_id")] | sort)
                then "verify.yml: an expression outside the env of validate and the concurrency group" else empty end),
-            (if [.. | strings, (objects | keys[]) | select(test("\\bsecrets\\b|github\\.token|GITHUB_TOKEN"; "i"))] | length > 0
+            (if [.. | strings, (objects | keys[]) | select(test("\\bsecrets\\b|github\\.token|GITHUB[_]TOKEN"; "i"))] | length > 0
                then "verify.yml: secrets and tokens are not allowed" else empty end),
             (if [.. | strings, (objects | keys[]) | select(test("https?://"; "i"))] != [.jobs.verify.env.VERIFIX_BUNDLE_URL]
                then "verify.yml: a URL appears outside VERIFIX_BUNDLE_URL" else empty end),
@@ -314,7 +330,7 @@ jobs:
                   ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
                (if .jobs | to_entries | any(.value.name != .key) then "release-check.yml: each job name must equal its job id" else empty end)
              end),
-            no_secrets("release-check.yml")
+            no_secrets("release-check.yml"), no_token("release-check.yml")
           '
 
           # 4. Caller template: exact shape, and the only file in templates/.
@@ -333,7 +349,7 @@ jobs:
                (if (.jobs.verifix.with | type) != "object" or (.jobs.verifix.with | keys) != ["commit_sha", "language_profile", "scan_job_id", "schema_version"]
                   then "caller: with must pass exactly the four inputs" else empty end)
              end),
-            no_secrets("caller")
+            no_secrets("caller"), no_token("caller")
           '
           found="$(find templates -mindepth 1 -printf '%y %p\n' 2> /dev/null)" || fail "templates/: cannot be listed"
           [[ "${found}" == "f ${caller}" ]] || fail "templates/: only caller-verifix.yml is expected, as a regular file"
@@ -362,7 +378,7 @@ jobs:
                 | if [.value.steps[]? | select(.run? // "" | test("bash tests/")) | [keys, .run]] != $want
                     then "fixtures.yml \(.key): the job must run exactly its own test scripts, each once in a plain step" else empty end)
              end),
-            no_secrets("fixtures.yml"),
+            no_secrets("fixtures.yml"), no_token("fixtures.yml"),
             (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
                then "fixtures.yml: self-hosted and pull_request_target are not allowed" else empty end)
           '
@@ -494,24 +510,36 @@ jobs:
           n="$(cat "${scan}" "${scan_json}" | grep -ciE -e "${verify_words}" || true)"
           [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name verify.yml, the runner bundle, the fix bundle or its capability"
 
-          # 10. Installers and downloads. The workflows and verify/ may mention
-          #     pip, another Python installer, curl, wget, or urllib or http.client
-          #     of Python only in the exact blocks listed below, each exactly
-          #     once, and in plain comment lines (no quote, backquote, dollar or
-          #     backslash, which could end a string or run something). Anything
-          #     else that has one of these words fails, whatever it does.
-          #     verify/ holds only known files. A new command means changing
-          #     this list in the same review. A pipe into a shell or an
-          #     interpreter fails too.
+          # 10. Installers and downloads. The workflows and the files of verify/
+          #     may name an installer, a download command or a download module
+          #     of Python (`words` below) only in the exact blocks listed for
+          #     that file, each exactly once, and in plain comment lines (no
+          #     quote, backquote, dollar or backslash, which could end a string
+          #     or run something). Anything else that has one of these words
+          #     fails, whatever it does. All blocks but one are commands; the
+          #     REFUSED_NAMES line of bundle.py is data. verify/ holds only
+          #     known files. A new command means changing this list in the same
+          #     review. A pipe into a shell or an interpreter fails too.
+          #     runner-bundle/ holds two known files: build.sh is pinned by its
+          #     SHA-256, and SHA256 holds one hash.
           #
           #     This catches mistakes, not intent: the controls against intent
           #     are the SHA allow-list on the Verifix side and the owner's
           #     review of each change.
           words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client|\bfrom\s+http\s+import\b'
+          # Not .git, --no-git-ignore or "Git's"; a path before the name counts.
+          words+='|(^|[^\w.-])(git(?!\x27s\b)|gh|npm|npx|apt)(?!\w)|/dev/(tcp|udp)\b|\brequests\b|\b_?socket\b'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are
-          # whole lines, separated by a line "---".
+          # whole lines, separated by a line "---". They are cut out first. Then a
+          # backslash at the end of a line joins it to the next one. A shell
+          # joins them with nothing between, Python with a break between two
+          # words, so both readings are checked. A shell does not join a
+          # comment to the next line, so a comment that ends in a backslash is
+          # refused. A line that is joined to the one before it is never taken
+          # for a comment. A carriage return is refused: a shell and Python do not
+          # read it alike.
           only_expected() {
             local verdict
             # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
@@ -519,25 +547,33 @@ jobs:
               ($blocks | rtrimstr("\n") | if . == "" then [] else split("\n---\n") end) as $blocks
               | reduce $blocks[] as $block ({text: ("\n" + $text + "\n"), ok: true};
                   (.text | split("\n" + $block + "\n")) as $parts
-                  | if ($parts | length) == 2 then .text = ($parts | join("\n\n")) else .ok = false end)
-              | if .ok | not then "missing"
-                else [.text | split("\n")[] | select(test("^[ \t]*#[^\"\u0027`$\\\\]*$") | not)]
-                  | if any(.[]; test($words; "i")) then "extra"
-                    elif join("\n") | gsub("\\\\\n"; " ") | test($piped) then "piped"
+                  | if ($parts | length) == 2 and ($parts[0] | endswith("\\") | not) then .text = ($parts | join("\n\n")) else .ok = false end)
+              | if $text | contains("\r") then "return"
+                elif .ok | not then "missing"
+                else .text | gsub("(?<!\\\\)\n[ \t]*#[^\"\u0027`$\\\\\n]*(?=\n)"; "")
+                  | [gsub("\\\\\n"; " "), gsub("\\\\\n"; "")] as $readings
+                  | if any($readings[]; test($words; "i")) then "extra"
+                    elif any($readings[]; test($piped)) then "piped"
+                    elif test("(^|[\\s;&|()<>])#[^\n]*\\\\\n") then "unclear"
                     else "ok" end
                 end' 2> /dev/null)" || fail "$1: could not be checked"
             case "${verdict}" in
               ok) ;;
               missing) fail "$1: an expected install or download command was changed, removed or repeated" ;;
               piped) fail "$1: a pipe into a shell or an interpreter" ;;
+              unclear) fail "$1: a comment ends in a backslash" ;;
+              return) fail "$1: a carriage return" ;;
               *) fail "$1: pip, another installer, or a download command or module, outside the expected commands" ;;
             esac
           }
-          # Every string and key of a workflow, so env values count too.
-          texts='[.. | strings, (objects | keys[])] | .[]'
+          # Every string and key of a workflow, so env values count too. The
+          # empty line after each one keeps it apart from the next.
+          texts='[.. | strings, (objects | keys[])] | .[] + "\n"'
 
           jq -r "${texts}" "${scan_json}" > "${work}/scan.text" 2> /dev/null || fail "scan.yml: unexpected shape"
           cat > "${work}/scan.blocks" << 'BLOCKS'
+          head_sha="$(git -C src rev-parse HEAD)"
+          ---
             curl --silent --show-error --fail --location \
               --proto '=https' --proto-redir '=https' --tlsv1.2 \
               --max-filesize "${max_bytes}" --connect-timeout 10 --max-time 120 \
@@ -595,12 +631,13 @@ jobs:
           : > "${work}/fixtures.blocks"
           only_expected fixtures.yml "${work}/fixtures.text" "${work}/fixtures.blocks"
 
-          verify_files="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
-          [[ "${verify_files}" == $'f verify/bandit/bandit.ini\nf verify/bandit/bandit.sh\nf verify/body/results.py\nf verify/bundle/bundle.py\nf verify/bundle/limits.json\nf verify/limits.json\nf verify/opengrep/opengrep.sh\nf verify/verify.sh' ]] \
+          # Each file of verify/ is read alone, with its own blocks.
+          verify_files=(verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/bundle/bundle.py
+            verify/bundle/limits.json verify/limits.json verify/opengrep/opengrep.sh verify/verify.sh)
+          found="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
+          [[ "${found}" == "$(printf 'f %s\n' "${verify_files[@]}")" ]] \
             || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json and opengrep/opengrep.sh are expected, as regular files"
-          cat verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/bundle/bundle.py verify/bundle/limits.json verify/limits.json \
-            verify/opengrep/opengrep.sh verify/verify.sh > "${work}/verify.text" || fail "verify/: cannot be read"
-          cat > "${work}/verify.blocks" << 'BLOCKS'
+          cat > "${work}/bandit.sh.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---
             (cd "${home}" && clean_env "${home}" timeout --kill-after=10 "${BANDIT_INSTALL_TIMEOUT_S}" \
@@ -610,19 +647,33 @@ jobs:
           ---
             (cd "${home}" && clean_env "${home}" "${venv}/bin/python" -I -m pip check --isolated \
               --disable-pip-version-check) > /dev/null 2>&1 || fail "bandit_lock_incomplete"
-          ---
+          BLOCKS
+          # Not a command: file names that bundle.py refuses.
+          cat > "${work}/bundle.py.blocks" << 'BLOCKS'
           REFUSED_NAMES = ("conftest.py", "noxfile.py", "setup.py", "sitecustomize.py", "usercustomize.py")
           BLOCKS
-          only_expected verify/ "${work}/verify.text" "${work}/verify.blocks"
+          : > "${work}/no.blocks"
+          for f in "${verify_files[@]}"; do
+            case "${f}" in
+              verify/bandit/bandit.sh | verify/bundle/bundle.py) blocks="${work}/${f##*/}.blocks" ;;
+              *) blocks="${work}/no.blocks" ;;
+            esac
+            only_expected "${f}" "${f}" "${blocks}"
+          done
 
           # The build script of the runner bundle decides which files a verify
-          # job gets. The same rule holds for it, with no expected command.
+          # job gets, so its whole text is pinned: a change to it also changes
+          # this value, in the same review. SHA256 is 64 lower-case hex digits
+          # and a line feed; tests/runner-bundle.sh compares it with the bundle.
+          build_sha256="b90da635f392f0dc48c810d523268a64927b05304d6521b76ecf9bcad21963a7"
           bundle_files="$(find runner-bundle -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
             || fail "runner-bundle/: cannot be listed"
           [[ "${bundle_files}" == $'f runner-bundle/SHA256\nf runner-bundle/build.sh' ]] \
             || fail "runner-bundle/: only build.sh and SHA256 are expected, as regular files"
-          : > "${work}/runner-bundle.blocks"
-          only_expected runner-bundle/ runner-bundle/build.sh "${work}/runner-bundle.blocks"
+          [[ "$(sha256sum < runner-bundle/build.sh)" == "${build_sha256}  -" ]] \
+            || fail "runner-bundle/build.sh: not the pinned script; a change to it must also change build_sha256 in release-check.yml"
+          jq -e -Rs 'test("\\A[0-9a-f]{64}\n\\z")' runner-bundle/SHA256 > /dev/null 2>&1 \
+            || fail "runner-bundle/SHA256: must be exactly 64 lower-case hex digits and a line feed"
 
           echo "release-check: policy checks passed"
 
