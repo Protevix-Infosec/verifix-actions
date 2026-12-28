@@ -11,7 +11,8 @@
 #   top-level and job keys, explicit per-job permissions, a timeout on every
 #   job, runs-on ubuntu-24.04, steps that are block-style mappings with known
 #   keys, GitHub-owned actions pinned by full SHA with a version comment, no
-#   overwrite, no expression inside a run script, no secrets, no anchors or
+#   overwrite, no checkout without persist-credentials: false, no expression
+#   inside a run script, no secrets in a key or an expression, no anchors or
 #   aliases (ADR-0026 sections 1 to 3);
 # - verify.yml does not have the structure of the dormant skeleton: one
 #   read-only job with exactly four steps, by id and name, no action, no
@@ -33,7 +34,8 @@
 # - a workflow or a script under verify/ mentions pip, another Python
 #   installer, curl, wget, or urllib or http.client of Python outside the exact
 #   commands listed in rule 10, or verify/ holds an unknown file, or one of them
-#   pipes into a shell or an interpreter;
+#   pipes into a shell or an interpreter. The same for runner-bundle/, which
+#   holds only build.sh and SHA256;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
 #   (ADR-0011, ADR-0030 section 6). It also may not mention verify.yml, the
 #   runner bundle, the fix bundle or its capability, not even in a comment;
@@ -155,6 +157,9 @@ jobs:
                 elif has("uses") and ((.uses | type) != "string" or (.uses | test("^actions/[a-z0-9-]+@[0-9a-f]{40}$") | not))
                   then "\(job): uses must be actions/<name>@<40-hex SHA>"
                 elif (.with.overwrite // false) != false then "\(job): overwrite must not be true"
+                elif has("uses") and (.uses | startswith("actions/checkout@"))
+                    and [.with // {} | to_entries[] | select(.key | ascii_downcase == "persist-credentials") | .value] != [false]
+                  then "\(job): a checkout must have persist-credentials: false"
                 else empty end);
             def job_problems(job; want_keys; want_perms):
               if type != "object" then "\(job): not a mapping"
@@ -166,8 +171,13 @@ jobs:
                 (if .permissions != want_perms then "\(job): permissions must be exactly \(want_perms | tojson)" else empty end),
                 step_problems(job)
               end;
+            # A key named secrets, or that name in an expression, outside its
+            # string literals. The word in other text is not a problem.
             def no_secrets(file):
-              if [.. | objects | select(has("secrets"))] | length > 0 then "\(file): secrets are not allowed" else empty end;
+              if ([.. | objects | select(has("secrets"))] | length > 0)
+                or ([.. | strings, (objects | keys[])
+                     | select(test("\\$\\{\\{(\u0027[^\u0027]*\u0027|[^\u0027}]|\\}(?!\\}))*\\bsecrets\\b"; "i"))] | length > 0)
+                then "\(file): secrets are not allowed" else empty end;
           '
 
           report_problems() {
@@ -604,6 +614,15 @@ jobs:
           REFUSED_NAMES = ("conftest.py", "noxfile.py", "setup.py", "sitecustomize.py", "usercustomize.py")
           BLOCKS
           only_expected verify/ "${work}/verify.text" "${work}/verify.blocks"
+
+          # The build script of the runner bundle decides which files a verify
+          # job gets. The same rule holds for it, with no expected command.
+          bundle_files="$(find runner-bundle -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
+            || fail "runner-bundle/: cannot be listed"
+          [[ "${bundle_files}" == $'f runner-bundle/SHA256\nf runner-bundle/build.sh' ]] \
+            || fail "runner-bundle/: only build.sh and SHA256 are expected, as regular files"
+          : > "${work}/runner-bundle.blocks"
+          only_expected runner-bundle/ runner-bundle/build.sh "${work}/runner-bundle.blocks"
 
           echo "release-check: policy checks passed"
 

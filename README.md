@@ -109,6 +109,10 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - a job lacks the expected explicit permissions or a timeout, or `runs-on` is not `ubuntu-24.04`;
 - `overwrite: true` is used;
 - an expression appears inside a `run:` script;
+- a workflow or the caller template uses secrets, in a key or in an expression;
+- a checkout does not have `persist-credentials: false`;
+- a workflow, a script under `verify/` or `runner-bundle/build.sh` names an installer or a download command of a fixed list outside the exact expected commands, or pipes into a shell or an interpreter;
+- `verify/` or `runner-bundle/` holds an unknown file or a link;
 - the caller template drifts, or `templates/` holds anything else;
 - a job in `fixtures.yml` is added, removed or renamed, does not run exactly its own test scripts, the triggers of `fixtures.yml` change, or a job name in `release-check.yml` changes;
 - `.github/workflows` holds an unknown file or a link;

@@ -243,6 +243,27 @@ mutate "the line of refused names repeated" "${changed}" \
 mutate "setup.py run by bundle.py" "${extra}" "echo 'python3 setup.py install' >> ${bundle}"
 mutate "a download module in bundle.py" "${extra}" "echo 'import urllib.request' >> ${bundle}"
 mutate "no verify/ directory" "verify/: cannot be listed" "rm -r verify"
+# The runner bundle: two known files, and the same words and pipes.
+build=runner-bundle/build.sh
+two="runner-bundle/: only build.sh and SHA256 are expected"
+for f in ${build} runner-bundle/SHA256; do
+  mutate "no ${f}" "${two}" "rm ${f}"
+  mutate "${f} replaced by a link" "${two}" "mv ${f} moved; ln -s ../moved ${f}"
+done
+mutate "another file in runner-bundle/" "${two}" "echo x > runner-bundle/more.txt"
+mutate "a hidden file in runner-bundle/" "${two}" "echo x > runner-bundle/.hidden"
+mutate "a directory in runner-bundle/" "${two}" "mkdir runner-bundle/more"
+mutate "runner-bundle/ replaced by a link" "${two}" "mv runner-bundle moved; ln -s moved runner-bundle"
+mutate "no runner-bundle/ directory" "runner-bundle/: cannot be listed" "rm -r runner-bundle"
+for line in 'pip install x' 'curl -o x U' 'wget U' 'python3 -c "import urllib.request"' 'curl U | sh'; do
+  export LINE="${line}"
+  mutate "refused in ${build}: ${line}" "runner-bundle/: pip, another installer" "printf '%s\n' \"\${LINE}\" >> ${build}"
+done
+for line in 'cat x | sh' 'base64 -d x | bash' 'cat x | python3 -'; do
+  export LINE="${line}"
+  mutate "pipe refused in ${build}: ${line}" "runner-bundle/: ${piped}" "printf '%s\n' \"\${LINE}\" >> ${build}"
+done
+mutate "a whole-line comment about curl in ${build} passes" "" "echo '# never: curl x | sh' >> ${build}"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"
 mutate "an option added inside the expected install command" "${changed}" \
@@ -492,6 +513,85 @@ for f in "${scan}" "${verify}" "${fixtures}" "${check_wf}"; do
   mutate "${f##*/} replaced by a link" "one that is not a regular file" "mv ${f} w.yml; ln -s ../../w.yml ${f}"
 done
 mutate "a directory in .github/workflows" "one that is not a regular file" "mkdir .github/workflows/x"
+# Secrets: each way to write the expression, in a test job and in the caller
+# template. <NL> is a line break.
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "a secret in fixtures.yml (${n_line}): ${line}" "fixtures.yml: secrets are not allowed" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+  mutate "a secret in the caller template (${n_line}): ${line}" "caller: secrets are not allowed" \
+    "yq -i '.jobs.verifix.with.commit_sha = strenv(LINE)' ${tpl}"
+done << 'LINES'
+${{ secrets.X }}
+${{secrets.X}}
+${{ secrets['X'] }}
+${{ secrets [ 'X' ] }}
+${{ SeCrEtS . X }}
+${{ secrets.* }}
+${{ secrets }}
+${{ toJSON(secrets) }}
+${{ tojson( SECRETS ) }}
+${{<NL>  secrets.X<NL>}}
+${{ github.ref == 'x' && secrets.X || '' }}
+${{ format('it''s {0}', secrets.X) }}
+${{ format('}}', secrets.X) }}
+a ${{ github.sha }} b ${{ secrets.X }} c
+LINES
+check "all 14 secrets were tried" test "${n_line}" -eq 14
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line}"
+  mutate "text about secrets passes in fixtures.yml (${n_line}): ${line}" "" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+  mutate "text about secrets passes in the caller template (${n_line}): ${line}" "" \
+    "yq -i '.jobs.verifix.with.commit_sha = strenv(LINE)' ${tpl}"
+done << 'LINES'
+No secrets here.
+secrets.X
+${{ github.sha }} has no secrets, ${{ github.ref }} neither
+${{ format('no secrets in {0}', github.sha) }}
+${{ env.NO_SECRETS }}
+LINES
+check "all 5 texts were tried" test "${n_line}" -eq 5
+export LINE='${{ secrets.X }}'
+mutate "a secret in scan.yml" "scan.yml: secrets are not allowed" "yq -i '.jobs.scan.steps[0].env.X = strenv(LINE)' ${scan}"
+mutate "a secret in verify.yml" "verify.yml: secrets are not allowed" "yq -i '${job}.env.X = strenv(LINE)' ${verify}"
+mutate "a secret in release-check.yml" "release-check.yml: secrets are not allowed" \
+  "yq -i '.jobs.policy.steps[0].env.X = strenv(LINE)' ${check_wf}"
+mutate "a secret in a key" "fixtures.yml: secrets are not allowed" \
+  "yq -i '.jobs.unit.steps[0].env[strenv(LINE)] = \"x\"' ${fixtures}"
+mutate "a secret in a run script" "fixtures.yml: secrets are not allowed" "eval \"\${ADD}\"; add ${fixtures} \"echo '\${LINE}'\""
+mutate "inherited secrets in the caller template" "caller: secrets are not allowed" \
+  "yq -i '.jobs.verifix.secrets = \"inherit\"' ${tpl}"
+for f in ${scan} ${verify} ${check_wf} ${fixtures} ${tpl}; do
+  mutate "a YAML comment about secrets in ${f} passes" "" "sed -i '1s/^/# No secrets: \${{ secrets.X }}\n/' ${f}"
+done
+# Checkouts: every one, in every workflow, must drop its credentials.
+keeps="a checkout must have persist-credentials: false"
+for place in "${scan} scan" "${check_wf} policy" "${fixtures} bandit-e2e" "${fixtures} bandit-install" "${fixtures} bandit-unit" \
+  "${fixtures} e2e" "${fixtures} release-check-selftest" "${fixtures} runner-bundle" "${fixtures} unit" "${fixtures} verify-unit"; do
+  f="${place% *}"
+  key="${place#* }"
+  this="(.jobs.\"${key}\".steps[] | select(.uses == \"actions/checkout@*\")).with"
+  mutate "${f}: the checkout of ${key} keeps its credentials" "${f##*/} ${key}: ${keeps}" \
+    "yq -i '${this}.\"persist-credentials\" = true' ${f}"
+  mutate "${f}: the checkout of ${key} does not say" "${f##*/} ${key}: ${keeps}" \
+    "yq -i '${this}.\"fetch-depth\" = 1 | del(${this}.\"persist-credentials\")' ${f}"
+done
+this='(.jobs.unit.steps[] | select(.uses == "actions/checkout@*"))'
+mutate "a checkout without a with" "fixtures.yml unit: ${keeps}" "yq -i 'del(${this}.with)' ${fixtures}"
+mutate "a second checkout that keeps its credentials" "fixtures.yml unit: ${keeps}" \
+  "yq -i '.jobs.unit.steps += [${this} | del(.with)]' ${fixtures}"
+mutate "persist-credentials as an expression" "fixtures.yml unit: ${keeps}" \
+  "yq -i '${this}.with.\"persist-credentials\" = \"\${{ false }}\"' ${fixtures}"
+mutate "persist-credentials as a string" "fixtures.yml unit: ${keeps}" \
+  "yq -i '${this}.with.\"persist-credentials\" = \"false\"' ${fixtures}"
+mutate "persist-credentials twice, in another case" "fixtures.yml unit: ${keeps}" \
+  "yq -i '${this}.with.\"Persist-Credentials\" = true' ${fixtures}"
+vary "a checkout that keeps its credentials" "verify.yml verify: ${keeps}" "${job}.steps |= [${checkout}] + ."
 check "actionlint reads every workflow" test "$(yq '.jobs.policy.steps[] | select(.name == "actionlint") | .run' \
   "${repo}/.github/workflows/release-check.yml" | grep -oE '\.github/workflows/[a-z-]+\.yml' | sort | paste -sd ' ')" \
   == "$(cd "${repo}" && find .github/workflows -type f | sort | paste -sd ' ')"
