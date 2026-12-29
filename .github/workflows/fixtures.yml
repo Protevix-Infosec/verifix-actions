@@ -1,11 +1,12 @@
-# fixtures: tests for the step scripts of scan.yml and of verify.yml, which
-# nothing calls yet, for release-check, for the scripts of the verify job
-# (verify/) and for the runner bundle (runner-bundle/) that brings them there.
+# fixtures: tests for the step scripts of scan.yml and of verify.yml, for
+# release-check, for the scripts of the verify job (verify/) and for the runner
+# bundle (runner-bundle/) that brings them there.
 #
 # The tests run the exact `run:` text of the two workflows (tests/lib.sh
 # extracts it with the runner image's yq), so a change to a script is tested as
 # shipped.
-#   unit                    scan.yml: platform gate, pinned fetch refusals,
+#   unit                    scan.yml: platform gate, payload and input checks of
+#                           both jobs, pinned fetch refusals,
 #                           malicious rules bundles, engine stubs, closed
 #                           results fields, parity with the Verifix reference,
 #                           and the report job's v2 body checks.
@@ -18,8 +19,8 @@
 #   e2e                     real download of the pinned Opengrep binary and
 #                           rules asset, and a real scan of tests/fixtures/repo.
 #   release-check-selftest  each release-check supply-chain rule, and each rule
-#                           for verify.yml, fails on a mutated copy of the
-#                           repository.
+#                           for scan.yml and verify.yml, fails on a mutated copy
+#                           of the repository.
 #   bandit-unit             the Bandit script with a stub engine: every engine
 #                           problem is an error, refused input, the lock format.
 #   bandit-install          installs the hash-locked Bandit from PyPI in a

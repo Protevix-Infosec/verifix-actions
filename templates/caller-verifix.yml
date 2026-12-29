@@ -2,8 +2,9 @@
 #
 # Commit this file to your repository's default branch at exactly
 #   .github/workflows/verifix.yml
-# Verifix reads that path and checks the file matches this template. Do not
-# add triggers, jobs, secrets or permissions: a changed file is refused.
+# Verifix reads that path and looks for the one line that pins scan.yml by its
+# full SHA, as the `uses` of a job. It does not compare the rest of the file with
+# this template. Do not add triggers, jobs, secrets or permissions.
 #
 # Verifix starts a scan by sending a repository_dispatch event of type
 # verifix-scan. GitHub runs repository_dispatch workflows only from the

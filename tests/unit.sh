@@ -22,6 +22,8 @@ extract_step "${wf}" scan platform "${T}/platform.sh" || exit 1
 extract_step "${wf}" scan fetch "${T}/fetch.sh" || exit 1
 extract_step "${wf}" scan scan "${T}/scan.sh" || exit 1
 extract_step "${wf}" report body "${T}/body.sh" || exit 1
+extract_step "${wf}" scan validate "${T}/validate-scan.sh" || exit 1
+extract_step "${wf}" report validate "${T}/validate-report.sh" || exit 1
 split_step "${T}/fetch.sh" "${T}/fetch-lib.sh" "${T}/fetch-main.sh" || exit 1
 split_step "${T}/scan.sh" "${T}/scan-lib.sh" "${T}/scan-main.sh" || exit 1
 
@@ -38,6 +40,161 @@ fetch_idx="$(yq '.jobs.scan.steps | to_entries | map(select(.value.id == "fetch"
 co_idx="$(yq '.jobs.scan.steps | to_entries | map(select(.value.uses // "" | test("^actions/checkout@"))) | .[0].key' "${wf}")"
 check "no download step before the platform gate" test "${fetch_idx}" -gt 0
 check "checkout comes after the platform gate" test "${co_idx}" -gt 0
+
+echo "# Validate: payload v2 of a scan, in the scan job and in the report job"
+# Random-looking values, so that a printed one is found. The nonce is only a
+# field that must be there: the report job's body step checks its form.
+v_nonce="Nq3-xV_9kLm2PzR7sTuWyB4cDeFgHiJ5aKbMnOpQrSA"
+n_val=0
+# validate_event <job> [NAME=value...]: runs that job's Validate script on the
+# event file VD/event.json. Sets VD_RC. The log is VD/log.
+new_event() { n_val=$((n_val + 1)); VD="${T}/val${n_val}"; mkdir -p "${VD}/rt"; : > "${VD}/output"; : > "${VD}/env"; }
+event_json() {
+  jq -n --arg n "${v_nonce}" --arg j "${SCAN_JOB_ID}" --arg c "${COMMIT_SHA}" '
+    {action: "verifix-scan", branch: "main", client_payload: {schema_version: 2, kind: "scan", scan_job_id: $j,
+     commit_sha: $c, language_profile: "python-3.12", nonce: $n}} | '"$1"
+}
+validate_event() {
+  local job="$1"
+  shift
+  env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+    GITHUB_EVENT_PATH="${VD}/event.json" GITHUB_EVENT_NAME=repository_dispatch EVENT_ACTION=verifix-scan \
+    RUNNER_ENV=github-hosted RUNNER_TEMP="${VD}/rt" GITHUB_OUTPUT="${VD}/output" GITHUB_ENV="${VD}/env" SCHEMA_VERSION=2 \
+    LANGUAGE_PROFILE=python-3.12 ARTIFACT_NAME=verifix-results-1.json ARTIFACT_ID=123 \
+    ARTIFACT_DIGEST="sha256:$(printf 'a%.0s' {1..64})" "$@" bash "${T}/validate-${job}.sh" > "${VD}/log" 2>&1
+  VD_RC=$?
+}
+# log_is <line>: the whole log is that one fixed line, so no payload value is
+# printed, and nothing is written.
+log_is() {
+  [[ "$(cat "${VD}/log"; echo .)" == "$1"$'\n.' && ! -s "${VD}/output" && ! -s "${VD}/env" && -z "$(ls -A "${VD}/rt")" ]]
+}
+# accepts_event, refuses_event <name> <code>: both jobs, for an event file that
+# is already there, or missing.
+accepts_event() {
+  local name="$1" job
+  shift
+  for job in scan report; do
+    validate_event "${job}" "$@"
+    if [[ "${VD_RC}" -eq 0 ]] && log_is "verifix: inputs valid"; then pass "${job}: ${name}"
+    else flunk "${job}: ${name} (exit ${VD_RC})"; sed 's/^/#   /' "${VD}/log" | head -n 5; fi
+  done
+}
+refuses_event() {
+  local name="$1" code="$2" job
+  shift 2
+  for job in ${only_job:-scan report}; do
+    validate_event "${job}" "$@"
+    if [[ "${VD_RC}" -ne 0 ]] && log_is "::error::verifix: ${code}"; then pass "${job}: ${name}"
+    else flunk "${job}: ${name} (exit ${VD_RC}, wanted ${code})"; sed 's/^/#   /' "${VD}/log" | head -n 5; fi
+  done
+}
+# accepts <name> <jq change> [NAME=value...], refuses <name> <code> <jq change> ...
+accepts() {
+  local name="$1" prog="$2"
+  shift 2
+  new_event
+  event_json "${prog}" > "${VD}/event.json" || { flunk "${name}: no event"; return; }
+  accepts_event "accepted: ${name}" "$@"
+}
+refuses() {
+  local name="$1" code="$2" prog="$3"
+  shift 3
+  new_event
+  event_json "${prog}" > "${VD}/event.json" || { flunk "${name}: no event"; return; }
+  refuses_event "refused: ${name}" "${code}" "$@"
+}
+accepts "the payload Verifix sends" .
+accepts "schema_version as text" '.client_payload.schema_version = "2"'
+accepts "other event fields do not matter" '.sender = {login: "x"} | .kind = "verify"'
+for profile in python-3.11 python-3.12 javascript-20 javascript-22 java-17 java-21; do
+  accepts "${profile}" ".client_payload.language_profile = \"${profile}\"" "LANGUAGE_PROFILE=${profile}"
+done
+# The event and the runner.
+refuses "another event" event_not_repository_dispatch . GITHUB_EVENT_NAME=push
+refuses "another event type" event_type_invalid . EVENT_ACTION=verifix-other
+refuses "a self-hosted runner" runner_not_github_hosted . RUNNER_ENV=self-hosted
+only_job=scan
+refuses "a scan job that can ask for a token" scan_job_has_id_token_access . ACTIONS_ID_TOKEN_REQUEST_URL=x
+refuses "a scan job with a request token" scan_job_has_id_token_access . ACTIONS_ID_TOKEN_REQUEST_TOKEN=x
+only_job=""
+# A bad event file, and a payload that is not an object.
+new_event; refuses_event "no event file" event_payload_invalid
+new_event; refuses_event "no event path" event_payload_invalid GITHUB_EVENT_PATH=
+new_event; mkdir "${VD}/event.json"; refuses_event "an event path that is a directory" event_payload_invalid
+new_event; : > "${VD}/event.json"; refuses_event "an empty event file" event_payload_invalid
+new_event; echo '{"client_payload": VFXCANARY' > "${VD}/event.json"; refuses_event "an event that is not JSON" event_payload_invalid
+new_event; { event_json .; event_json .; } > "${VD}/event.json"; refuses_event "two JSON documents" event_payload_invalid
+refuses "the event is an array" event_payload_invalid '[.]'
+refuses "no client_payload" event_payload_invalid 'del(.client_payload)'
+for value in null '"VFXCANARY"' 7 '[.client_payload]' '(.client_payload | tojson)'; do
+  refuses "client_payload is ${value}" event_payload_invalid ".client_payload = ${value}"
+done
+# The fields: exactly six.
+for field in schema_version kind scan_job_id commit_sha language_profile nonce; do
+  refuses "${field} missing" payload_fields_invalid "del(.client_payload.${field})"
+  refuses "${field} in capitals as a key" payload_fields_invalid \
+    ".client_payload |= with_entries(if .key == \"${field}\" then .key |= ascii_upcase else . end)"
+done
+refuses "an extra field" payload_fields_invalid '.client_payload.extra = "VFXCANARY"'
+refuses "an extra null field" payload_fields_invalid '.client_payload.extra = null'
+refuses "the two extra fields of a verify payload" payload_fields_invalid \
+  '.client_payload |= (.bundle_sha256 = "a" * 64 | .bundle_capability = .nonce)'
+refuses "a v1 payload" payload_fields_invalid '.client_payload |= (.schema_version = "1" | del(.kind))' SCHEMA_VERSION=1
+refuses "schema version 1 with a kind" schema_version_invalid '.client_payload.schema_version = "1"' SCHEMA_VERSION=1
+for value in 1 3 0 2.5 20 true null '"02"' '"2.0"' '" 2"' '"2 "' '"2\n"' '[2]' '"VFXCANARY"'; do
+  refuses "schema_version ${value}" schema_version_invalid ".client_payload.schema_version = ${value}"
+done
+for value in verify VERIFY Verify SCAN Scan scan2 other ''; do
+  refuses "kind ${value:-empty}" kind_invalid ".client_payload.kind = \"${value}\""
+done
+# Each value: wrong type, and text around the right value. A canary is never
+# printed, not even as the start of a line.
+for field in kind scan_job_id commit_sha language_profile; do
+  for change in null 7 '[.]' '{a: .}' '""' '. + "\n"' '"\n" + .' '. + "\r"' '. + " "' '. + "\u0000"' '. + .' ascii_upcase '.[1:]' \
+    '. + "\n::notice::VFXCANARY"' '"::notice::VFXCANARY\n" + .' '"VFXCANARY"'; do
+    # The test commit and job id: upper case changes the commit only.
+    if [[ "${field} ${change}" == "scan_job_id ascii_upcase" ]]; then change='.[:35] + "A"'; fi
+    refuses "${field} is ${change}" "${field}_invalid" ".client_payload.${field} |= (${change})"
+  done
+done
+refuses "a job id with a capital in its first group" scan_job_id_invalid '.client_payload.scan_job_id |= "A" + .[1:]' \
+  "SCAN_JOB_ID=A${SCAN_JOB_ID:1}"
+refuses "a job id with one digit more" scan_job_id_invalid '.client_payload.scan_job_id += "0"' "SCAN_JOB_ID=${SCAN_JOB_ID}0"
+refuses "a job id without its first dash" scan_job_id_invalid '.client_payload.scan_job_id |= sub("-"; "")' \
+  "SCAN_JOB_ID=${SCAN_JOB_ID/-/}"
+refuses "a job id with a letter after f" scan_job_id_invalid '.client_payload.scan_job_id |= .[:35] + "g"'
+for profile in python-3.10 python-3x11 javascript-18 java-8 go-1.22 Python-3.12 xpython-3.12 python-3.12x; do
+  refuses "language_profile ${profile}" language_profile_invalid ".client_payload.language_profile = \"${profile}\"" \
+    "LANGUAGE_PROFILE=${profile}"
+done
+# The inputs are the dispatched values, compared as text.
+for value in 1 02 2.0 '' ' 2' $'2\n' VFXCANARY; do
+  refuses "input SCHEMA_VERSION $(printf '%q' "${value}")" schema_version_not_dispatched . "SCHEMA_VERSION=${value}"
+done
+for value in 11111111-2222-4333-8444-555555555556 '' "${SCAN_JOB_ID}"$'\n' '*' VFXCANARY; do
+  refuses "input SCAN_JOB_ID $(printf '%q' "${value}")" scan_job_id_not_dispatched . "SCAN_JOB_ID=${value}"
+done
+for value in "${COMMIT_SHA^^}" "${COMMIT_SHA:0:39}0" '' "${COMMIT_SHA}"$'\n' '*' VFXCANARY; do
+  refuses "input COMMIT_SHA $(printf '%q' "${value}")" commit_sha_not_dispatched . "COMMIT_SHA=${value}"
+done
+for value in python-3.11 java-17 '' $'python-3.12\n' '*' VFXCANARY; do
+  refuses "input LANGUAGE_PROFILE $(printf '%q' "${value}")" language_profile_not_dispatched . "LANGUAGE_PROFILE=${value}"
+done
+# The outputs of the scan job, which only the report job gets.
+only_job=report
+for value in '' 0 01 12x $'1\n' VFXCANARY; do
+  refuses "artifact id $(printf '%q' "${value}")" artifact_id_invalid . "ARTIFACT_ID=${value}"
+done
+for value in '' sha256: "$(printf 'A%.0s' {1..64})" VFXCANARY; do
+  refuses "artifact digest $(printf '%q' "${value}")" artifact_digest_invalid . "ARTIFACT_DIGEST=${value}"
+done
+for value in '' verifix-results-2.json ../verifix-results-1.json VFXCANARY; do
+  refuses "artifact name $(printf '%q' "${value}")" artifact_name_invalid . "ARTIFACT_NAME=${value}"
+done
+only_job=""
+check "no Validate log holds a canary, the nonce or a job id" \
+  bash -c '! grep -rqF --include=log -e VFXCANARY -e "$2" -e "$3" "$1"' _ "${T}" "${v_nonce}" "${SCAN_JOB_ID}"
 
 echo "# AC-2, AC-3: fetch_verified"
 # Runs one fetch_verified call in a fresh RUNNER_TEMP. Prints the log path.
@@ -1069,7 +1226,7 @@ body_with() {
   local d="${T}/b${n_body}"
   mkdir -p "${d}/verifix-in"
   cp "$1" "${d}/verifix-in/verifix-results-1.json"
-  RUNNER_TEMP="${d}" GITHUB_EVENT_PATH="${T}/ev/event.json" ARTIFACT_NAME="verifix-results-1.json" \
+  RUNNER_TEMP="${d}" GITHUB_EVENT_PATH="${BD_EVENT:-${T}/ev/event.json}" ARTIFACT_NAME="verifix-results-1.json" \
     ARTIFACT_DIGEST="sha256:$(sha256sum "$1" | cut -d ' ' -f 1)" \
     bash "${T}/body.sh" > "${d}.log" 2>&1
   BD_RC=$?
@@ -1085,6 +1242,42 @@ check "body v2 has exactly the ADR-0032 section 1 fields" jq -e '
 check "the nonce is printed only in its add-mask command" \
   test "$(grep -F "${nonce}" "${BD_LOG}")" == "::add-mask::${nonce}"
 check "body carries the same findings" test "$(jq -c .findings "${BD_OUT}")" == "$(jq -c .findings "${good}")"
+# The nonce: refused unless the whole string has its exact form, and then the
+# log is one fixed line and there is no body.
+while IFS='|' read -r name change; do
+  BD_EVENT="${T}/ev/changed.json"
+  jq --arg n "${v_nonce}" ".client_payload.nonce = \$n | .client_payload |= (${change})" "${T}/ev/event.json" > "${BD_EVENT}"
+  body_with "${good}"
+  if [[ "${name}" == "in its exact form (control)" ]]; then
+    check "nonce ${name}" test "${BD_RC}" -eq 0 -a "$(jq -r .nonce "${BD_OUT}")" == "${v_nonce}"
+  elif [[ "${BD_RC}" -ne 0 && "$(cat "${BD_LOG}"; echo .)" == $'::error::verifix: nonce_invalid\n.' && ! -e "${BD_OUT}" ]]; then
+    pass "nonce refused, and nothing of it printed: ${name}"
+  else
+    flunk "nonce refused: ${name} (exit ${BD_RC})"
+  fi
+done << 'CHANGES'
+in its exact form (control)|.
+one character short|.nonce |= .[1:]
+one character more|.nonce |= "A" + .
+another last character|.nonce |= .[:42] + "B"
+a forbidden character|.nonce |= .[:10] + "+" + .[11:]
+missing|del(.nonce)
+null|.nonce = null
+a number|.nonce = 7
+empty|.nonce = ""
+a list|.nonce |= [.]
+a line end after it|.nonce += "\n"
+a line end before it|.nonce |= "\n" + .
+a NUL after it|.nonce += "\u0000"
+a NUL inside it|.nonce |= .[:10] + "\u0000" + .[10:]
+a command after a line end|.nonce += "\n::notice::VFXCANARY"
+a command before it|.nonce |= "::notice::VFXCANARY\n" + .
+CHANGES
+BD_EVENT="${T}/ev/two.json"
+cat "${T}/ev/event.json" "${T}/ev/event.json" > "${BD_EVENT}"
+body_with "${good}"
+expect_code "nonce refused: two JSON documents" nonce_invalid "${BD_LOG}" "${BD_RC}"
+BD_EVENT=""
 jq -c --slurpfile near "${T}/near-out.json" '.findings = $near[0]' "${good}" > "${T}/near-results.json"
 body_with "${T}/near-results.json"
 check "near-duplicates all reach the body" jq -e '.findings | length == 7' "${BD_OUT}"
@@ -1123,5 +1316,9 @@ bad "another commit" '.commit_sha = "ffffffffffffffffffffffffffffffffffffffff"'
 bad "an extra field in the engine entry" '.engines[0].message = "x"'
 bad "an unknown engine status" '.scan_status = "engine_error" | .findings = [] | .engines[0].status = "skipped"'
 bad "a fractional line" '.findings[0].end_line = 9.5'
+bad "a line end after a rule id" '.findings[0].rule_id += "\n"'
+bad "a line end before a rule id" '.findings[0].rule_id |= "\n" + .'
+bad "a line end after a match hash" '.findings[0].match_sha256 = "a" * 64 + "\n"'
+bad "a line end before a match hash" '.findings[0].match_sha256 = "\n" + "a" * 64'
 
 finish

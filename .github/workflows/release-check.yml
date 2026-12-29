@@ -14,6 +14,13 @@
 #   overwrite, no checkout without persist-credentials: false, no expression
 #   inside a run script, no secrets in a key or an expression, no anchors or
 #   aliases (ADR-0026 sections 1 to 3);
+# - scan.yml does not have its exact structure: the read-only job scan, the job
+#   report, which has id-token: write, and the job verify, which has no steps and
+#   only calls verify.yml from the same commit; the conditions that route a
+#   payload to one or the other; the steps of scan and report by id, name, env
+#   and action settings; the inputs and outputs; no expression, output or URL
+#   outside its expected places; and the script lines that read the event file or
+#   name the nonce;
 # - verify.yml does not have its exact structure: the read-only job verify and
 #   the job report, which alone has id-token: write; the steps of both by id,
 #   name, condition, env and action settings; no expression, output or URL
@@ -56,8 +63,10 @@
 # - runner-bundle/ holds anything but build.sh and SHA256, build.sh is not the
 #   pinned one, or SHA256 is not one line with a SHA-256;
 # - scan.yml mentions Bandit or pip: Bandit is for verify jobs only
-#   (ADR-0011, ADR-0030 section 6). It also may not mention verify.yml, the
-#   runner bundle, the fix bundle or its capability, not even in a comment;
+#   (ADR-0011, ADR-0030 section 6). It also may not mention a path under
+#   verify/, the runner bundle, the fix bundle or its capability, not even in a
+#   comment. It may name verify.yml only in the call of the job verify and in
+#   YAML comments;
 # - actionlint (pinned by version and SHA-256) reports a problem.
 # It also checks ADR-0026 G4: a job without id-token: write has no OIDC
 # request variables.
@@ -232,47 +241,172 @@ jobs:
             fi
           }
 
-          # 2. scan.yml structure.
+          # 2. scan.yml structure (ADR-0035 section 5). This fixes the keys, the
+          #    conditions, the permissions, the steps, the values that
+          #    expressions fill in, the action settings and the outputs. The job
+          #    verify is compared as a whole: it has no steps, so no code runs
+          #    with both of its permissions. Rules 6, 7 and 10 fix the URLs, the
+          #    pins and the download commands. What the scripts do otherwise is
+          #    covered by tests/unit.sh, not here. A later change that adds a job,
+          #    a step or an output changes this list in the same review.
           # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems scan.yml "${scan_json}" '
+            def expr(x): "$" + "{{ \(x) }}";
+            def four_inputs: {
+              "schema_version": expr("inputs.schema_version"), "scan_job_id": expr("inputs.scan_job_id"),
+              "commit_sha": expr("inputs.commit_sha"), "language_profile": expr("inputs.language_profile")};
+            def dispatched: {
+              "SCHEMA_VERSION": expr("inputs.schema_version"), "SCAN_JOB_ID": expr("inputs.scan_job_id"),
+              "COMMIT_SHA": expr("inputs.commit_sha"), "LANGUAGE_PROFILE": expr("inputs.language_profile"),
+              "EVENT_ACTION": expr("github.event.action"), "RUNNER_ENV": expr("runner.environment")};
+            def job_and_commit: {"SCAN_JOB_ID": expr("inputs.scan_job_id"), "COMMIT_SHA": expr("inputs.commit_sha")};
+            def for_scan: "github.event.client_payload.kind != \u0027verify\u0027";
+            def for_verify: "github.event.client_payload.kind == \u0027verify\u0027";
+            # [step name, line] for each script line of the job that matches.
+            def script_lines(re): [.steps[]? | .name as $name | .run // "" | split("\n")[] | select(test(re)) | [$name, .]];
             (if keys != ["defaults", "jobs", "name", "on", "permissions"] then "scan.yml: unexpected top-level keys" else empty end),
+            (if .name != "verifix-scan" then "scan.yml: the workflow name must stay verifix-scan" else empty end),
             (if .permissions != {} then "scan.yml: top-level permissions must be {}" else empty end),
             (if .defaults != {"run": {"shell": "bash"}} then "scan.yml: defaults must be run.shell bash" else empty end),
-            (if (.on | type) != "object" or (.on | keys) != ["workflow_call"] then "scan.yml: the only trigger must be workflow_call" else empty end),
-            (if (.jobs | type) != "object" or (.jobs | keys) != ["report", "scan"] then "scan.yml: jobs must be exactly scan and report"
+            (if (.on | type) != "object" or (.on | keys) != ["workflow_call"] then "scan.yml: the only trigger must be workflow_call"
+             elif (.on.workflow_call | type) != "object" or (.on.workflow_call | keys) != ["inputs"]
+                or (.on.workflow_call.inputs | map_values(del(.description)))
+                  != ({"type": "string", "required": true}
+                      | {"commit_sha": ., "language_profile": ., "scan_job_id": ., "schema_version": .})
+               then "scan.yml: workflow_call must have exactly the four required string inputs, and nothing else"
+             else empty end),
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["report", "scan", "verify"] then "scan.yml: jobs must be exactly scan, report and verify"
              else
+               (if .jobs.verify != {"if": for_verify, "permissions": {"contents": "read", "id-token": "write"},
+                      "uses": "./.github/workflows/verify.yml", "with": four_inputs}
+                  then "scan.yml verify: the job must be exactly the local call of verify.yml, with its condition, its two permissions and the four inputs" else empty end),
                (.jobs.scan | job_problems("scan.yml scan";
-                  ["concurrency", "name", "outputs", "permissions", "runs-on", "steps", "timeout-minutes"];
+                  ["concurrency", "if", "name", "outputs", "permissions", "runs-on", "steps", "timeout-minutes"];
                   {"contents": "read"})),
                (.jobs.report | job_problems("scan.yml report";
                   ["concurrency", "env", "name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"];
                   {"id-token": "write"})),
-               (if .jobs.scan.name != "scan" then "scan.yml scan: the job name must stay scan" else empty end),
-               (if .jobs.report.name != "report" then "scan.yml report: the job name must stay report" else empty end),
-               (if .jobs.report.needs != "scan" then "scan.yml report: needs must be scan" else empty end),
-               (if (.jobs.scan.steps[0].id? // "") != "platform" then "scan.yml scan: the first step must be the platform gate (id platform)" else empty end),
-               (if .jobs.scan["timeout-minutes"] != ("$" + "{{ startsWith(inputs.language_profile, \u0027java-\u0027) && 37 || 22 }}")
-                  then "scan.yml scan: timeout-minutes must stay 37 for Java and 22 otherwise" else empty end),
-               (if .jobs.report["timeout-minutes"] != 8 then "scan.yml report: timeout-minutes must stay 8" else empty end),
-               (if .jobs.scan.concurrency != {"group": ("verifix-scan-$" + "{{ inputs.scan_job_id }}"), "cancel-in-progress": false}
-                  then "scan.yml scan: concurrency must stay one group per scan job, never cancelled" else empty end),
-               (if .jobs.report.concurrency != {"group": ("verifix-report-$" + "{{ inputs.scan_job_id }}"), "cancel-in-progress": false}
-                  then "scan.yml report: concurrency must stay one group per scan job, never cancelled" else empty end),
-               (if [.jobs.report.steps[]? | .uses? // "" | select(startswith("actions/checkout@"))] | length > 0
-                  then "scan.yml report: the report job must never check out code" else empty end),
-               (if (.jobs.report.env | type) != "object" or (.jobs.report.env | keys) != ["VERIFIX_CALLBACK_URL", "VERIFIX_OIDC_AUDIENCE"]
-                  then "scan.yml report: job env must hold exactly the two callback constants" else empty end),
-               (if [.jobs[].steps[]? | .env? // {} | keys[] | select(startswith("VERIFIX_CALLBACK") or startswith("VERIFIX_OIDC"))] | length > 0
-                  then "scan.yml: callback constants may be set only in the report job env" else empty end)
+               (.jobs.scan
+                | (if .if != for_scan then "scan.yml scan: the condition must stay every kind but verify" else empty end),
+                  (if .name != "scan" then "scan.yml scan: the job name must stay scan" else empty end),
+                  (if (.steps[0].id? // "") != "platform" then "scan.yml scan: the first step must be the platform gate (id platform)" else empty end),
+                  (if .["timeout-minutes"] != expr("startsWith(inputs.language_profile, \u0027java-\u0027) && 37 || 22")
+                     then "scan.yml scan: timeout-minutes must stay 37 for Java and 22 otherwise" else empty end),
+                  (if .concurrency != {"group": ("verifix-scan-" + expr("inputs.scan_job_id")), "cancel-in-progress": false}
+                     then "scan.yml scan: concurrency must stay one group per scan job, never cancelled" else empty end),
+                  (if .outputs != {"artifact_name": expr("steps.scan.outputs.artifact_name"),
+                         "artifact_id": expr("steps.upload.outputs.artifact-id"),
+                         "artifact_digest": expr("steps.upload.outputs.artifact-digest")}
+                     then "scan.yml scan: the job outputs must be exactly the name, id and digest of the artifact" else empty end),
+                  (if [.steps[]? | [.id, .name]] != [
+                         ["platform", "Check runner platform"], ["validate", "Validate inputs"],
+                         [null, "Check out the scan commit"], [null, "Verify commit and enforce caps"],
+                         ["fetch", "Fetch and verify Opengrep and the rules bundle"], ["scan", "Scan (Opengrep)"],
+                         ["upload", "Upload results artifact"]]
+                     then "scan.yml scan: the steps must be exactly the seven expected ones, by id and name, in this order" else empty end),
+                  (if [.steps[]? | select(has("env")) | [.name, .env]] != [
+                         ["Validate inputs", dispatched],
+                         ["Verify commit and enforce caps", {"COMMIT_SHA": expr("inputs.commit_sha")}],
+                         ["Scan (Opengrep)", job_and_commit]]
+                     then "scan.yml scan: the env of the steps must stay exactly as it is" else empty end),
+                  (if [.steps[]? | select(has("uses") or has("with")) | [.name, (.uses // "" | split("@")[0]), .with]] != [
+                         ["Check out the scan commit", "actions/checkout", {"ref": expr("inputs.commit_sha"), "path": "src",
+                            "persist-credentials": false, "fetch-depth": 1, "fetch-tags": false, "submodules": false,
+                            "lfs": false, "show-progress": false}],
+                         ["Upload results artifact", "actions/upload-artifact", {
+                            "path": (expr("runner.temp") + "/verifix-out/" + expr("steps.scan.outputs.artifact_name")),
+                            "archive": false, "if-no-files-found": "error", "retention-days": 1, "overwrite": false}]]
+                     then "scan.yml scan: only the checkout and the upload use an action, with exactly the expected settings" else empty end),
+                  (if script_lines("GITHUB_OUTPUT|::set-output")
+                       != [["Scan (Opengrep)", "echo \"artifact_name=${name}\" >> \"${GITHUB_OUTPUT}\""]]
+                     then "scan.yml scan: the only step output must be the artifact name" else empty end)),
+               (.jobs.report
+                | (if .name != "report" then "scan.yml report: the job name must stay report" else empty end),
+                  (if .needs != "scan" then "scan.yml report: needs must be scan" else empty end),
+                  (if .["timeout-minutes"] != 8 then "scan.yml report: timeout-minutes must stay 8" else empty end),
+                  (if .concurrency != {"group": ("verifix-report-" + expr("inputs.scan_job_id")), "cancel-in-progress": false}
+                     then "scan.yml report: concurrency must stay one group per scan job, never cancelled" else empty end),
+                  (if (.env | type) != "object" or (.env | keys) != ["VERIFIX_CALLBACK_URL", "VERIFIX_OIDC_AUDIENCE"]
+                     then "scan.yml report: job env must hold exactly the two callback constants" else empty end),
+                  (if [.steps[]? | .uses? // "" | select(startswith("actions/checkout@"))] | length > 0
+                     then "scan.yml report: the report job must never check out code" else empty end),
+                  (if [.steps[]? | [.id, .name]] != [
+                         ["validate", "Validate inputs and scan outputs"], [null, "Download results artifact"],
+                         ["body", "Verify artifact and build callback body"], [null, "Send callback"]]
+                     then "scan.yml report: the steps must be exactly the four expected ones, by id and name, in this order" else empty end),
+                  (if [.steps[]? | select(has("env")) | [.name, .env]] != [
+                         ["Validate inputs and scan outputs", dispatched + {
+                            "ARTIFACT_NAME": expr("needs.scan.outputs.artifact_name"),
+                            "ARTIFACT_ID": expr("needs.scan.outputs.artifact_id"),
+                            "ARTIFACT_DIGEST": expr("needs.scan.outputs.artifact_digest")}],
+                         ["Verify artifact and build callback body", job_and_commit + {
+                            "ARTIFACT_NAME": expr("needs.scan.outputs.artifact_name"),
+                            "ARTIFACT_DIGEST": expr("needs.scan.outputs.artifact_digest")}]]
+                     then "scan.yml report: the env of the steps must stay exactly as it is" else empty end),
+                  (if [.steps[]? | select(has("uses") or has("with")) | [.name, (.uses // "" | split("@")[0]), .with]] != [
+                         ["Download results artifact", "actions/download-artifact", {
+                            "artifact-ids": expr("needs.scan.outputs.artifact_id"),
+                            "path": (expr("runner.temp") + "/verifix-in"), "digest-mismatch": "error"}]]
+                     then "scan.yml report: only the download uses an action, with exactly the expected settings" else empty end),
+                  (if script_lines("GITHUB_OUTPUT|::set-output") != []
+                     then "scan.yml report: no step may set an output" else empty end)),
+               (if [(.jobs.scan, .jobs.report) | .steps[]? | .run // ""
+                    | select(test("GITHUB_(ENV|PATH|STATE|STEP_SUMMARY)\\b|::(set-env|add-path|save-state)"))] | length > 0
+                  then "scan.yml: no script may write to GITHUB_ENV, GITHUB_PATH, GITHUB_STATE or the summary" else empty end)
              end),
             no_secrets("scan.yml"), no_token("scan.yml"), no_event("scan.yml"),
-            (.jobs.report.env.VERIFIX_CALLBACK_URL) as $cb
-            | ([.jobs.scan.steps[]? | select(.id? == "fetch") | .run]) as $fetch
-            | (if [.. | strings | select(test("https?://")) | select(. != $cb and (. as $s | $fetch | index([$s]) == null))] | length > 0
+            (if [del(.jobs.verify?.with?, .jobs.scan?["timeout-minutes"]?, .jobs[]?.outputs?, .jobs[]?.concurrency?,
+                     .jobs[]?.steps[]?.env?, .jobs[]?.steps[]?.with?)
+                 | .. | strings, (objects | keys[]) | select(contains("$" + "{{"))] | length > 0
+               then "scan.yml: an expression outside its expected places" else empty end),
+            ([.jobs.report.env.VERIFIX_CALLBACK_URL, (.jobs.scan.steps[]? | select(.id? == "fetch") | .run)]) as $with_url
+            | (if [.. | strings, (objects | keys[]) | select(test("https?://"; "i")) | select(. as $s | $with_url | index([$s]) == null)] | length > 0
                then "scan.yml: a URL appears outside VERIFIX_CALLBACK_URL and the fetch step" else empty end),
-            (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
-               then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end)
+            (if [.. | strings, (objects | keys[]) | select(test("self-hosted|pull_request_target"))] | length > 0
+               then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end),
+            (if [del(.jobs[]?.steps[]?.run?) | .. | strings, (objects | keys[]) | select(. != for_scan and . != for_verify)
+                 | select(test("nonce|client_payload|toJSON"; "i"))] | length > 0
+               then "scan.yml: the nonce and the payload may be named only in a run script and in the two conditions" else empty end)
           '
+          # The script lines that name the nonce, the payload or the event file,
+          # without plain comment lines, which are those of rule 10: no quote,
+          # backquote, dollar or backslash, and not joined to the line before. A
+          # new line here is a new use of the event: check that it prints nothing
+          # of it, then add it to the list.
+          cat > "${work}/event.want" << 'LINES'
+          Validate inputs: event="${GITHUB_EVENT_PATH:-}"
+          Validate inputs: if length == 1 then .[0].client_payload[$name] else empty end
+          Validate inputs: ' "${event}" 2> /dev/null || true
+          Validate inputs: jq -e -s 'length == 1 and (.[0] | type == "object" and (.client_payload | type == "object"))' \
+          Validate inputs: "${event}" > /dev/null 2>&1 || fail "event_payload_invalid"
+          Validate inputs: jq -e -s '.[0].client_payload | keys == ["commit_sha", "kind", "language_profile", "nonce",
+          Validate inputs: "${event}" > /dev/null 2>&1 || fail "payload_fields_invalid"
+          Validate inputs: jq -e -s '.[0].client_payload.schema_version | . == 2 or . == "2"' \
+          Validate inputs: "${event}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          Validate inputs and scan outputs: event="${GITHUB_EVENT_PATH:-}"
+          Validate inputs and scan outputs: if length == 1 then .[0].client_payload[$name] else empty end
+          Validate inputs and scan outputs: ' "${event}" 2> /dev/null || true
+          Validate inputs and scan outputs: jq -e -s 'length == 1 and (.[0] | type == "object" and (.client_payload | type == "object"))' \
+          Validate inputs and scan outputs: "${event}" > /dev/null 2>&1 || fail "event_payload_invalid"
+          Validate inputs and scan outputs: jq -e -s '.[0].client_payload | keys == ["commit_sha", "kind", "language_profile", "nonce",
+          Validate inputs and scan outputs: "${event}" > /dev/null 2>&1 || fail "payload_fields_invalid"
+          Validate inputs and scan outputs: jq -e -s '.[0].client_payload.schema_version | . == 2 or . == "2"' \
+          Validate inputs and scan outputs: "${event}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          Verify artifact and build callback body: unset nonce
+          Verify artifact and build callback body: nonce="$(jq -r -s 'if length == 1 then .[0].client_payload.nonce else empty end
+          Verify artifact and build callback body: | strings | select(test("\\A[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\\z"))' "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+          Verify artifact and build callback body: [[ -n "${nonce}" ]] || fail "nonce_invalid"
+          Verify artifact and build callback body: echo "::add-mask::${nonce}"
+          Verify artifact and build callback body: VERIFIX_NONCE="${nonce}" EXPECTED_DIGEST="${expected_digest}" jq -c '{
+          Verify artifact and build callback body: nonce: env.VERIFIX_NONCE,
+          Verify artifact and build callback body: unset nonce
+          LINES
+          jq -r '(.jobs.scan, .jobs.report) | .steps[] | .name as $name | "\n" + (.run // "") + "\n"
+            | gsub("(?<!\\\\)\n[ \t]*#[^\"\u0027`$\\\\\n]*(?=\n)"; "") | split("\n")[]
+            | select(test("nonce|client_payload|\\bevent\\b|EVENT_PATH"; "i"))
+            | "\($name): \(sub("^\\s+"; ""))"' "${scan_json}" > "${work}/event.lines" 2> /dev/null || fail "scan.yml: unexpected shape"
+          cmp -s "${work}/event.lines" "${work}/event.want" \
+            || fail "scan.yml: the script lines that name the nonce, the payload or the event file must be exactly the expected ones"
 
           # 2b. verify.yml structure (ADR-0035 section 5). This fixes the keys,
           #     the permissions, the steps with their conditions, the values
@@ -481,12 +615,13 @@ jobs:
 
           # 5. Version comments on uses lines. yq reads the comment; jq
           #    cannot see comments, so this is the one check made on yq output.
+          #    A job without steps is a local call (rule 2), which has no version.
           comment_re='^(# ?)?v[0-9]+\.[0-9]+\.[0-9]+$'
           for f in "${scan}" "${verify}" "${check}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
-            want="$(jq '[.jobs[].steps[] | select(has("uses"))] | length' "${json}" 2> /dev/null)" \
+            want="$(jq '[.jobs[] | select(has("steps")) | .steps[] | select(has("uses"))] | length' "${json}" 2> /dev/null)" \
               || fail "${f}: unexpected shape"
-            mapfile -t comments < <(yq '.jobs[].steps[] | select(has("uses")) | .uses | line_comment' "${f}" 2> /dev/null || true)
+            mapfile -t comments < <(yq '.jobs[] | select(has("steps")) | .steps[] | select(has("uses")) | .uses | line_comment' "${f}" 2> /dev/null || true)
             [[ "${#comments[@]}" -eq "${want}" ]] || fail "${f}: every uses needs a version comment"
             for c in "${comments[@]}"; do
               [[ "${c}" =~ $comment_re ]] || fail "${f}: a uses version comment is not vX.Y.Z"
@@ -626,7 +761,7 @@ jobs:
           same_script verify tools scan id fetch
           same_script report send report name "Send callback"
           jq -e --slurpfile scan "${scan_json}" '
-            [.jobs[].steps[].uses // empty] | sort == ([$scan[0].jobs[].steps[].uses // empty] | sort)
+            [.jobs[].steps[].uses // empty] | sort == ([$scan[0].jobs[] | select(has("steps")) | .steps[].uses // empty] | sort)
           ' "${verify_json}" > /dev/null 2>&1 || fail "verify.yml: each action must have the same SHA as in scan.yml"
           runner_run="${work}/runner.run"
           jq -r '.jobs.verify.steps[] | select(.id == "runner") | .run' "${verify_json}" > "${runner_run}"
@@ -655,9 +790,9 @@ jobs:
 
           # 8. Every workflow file is a regular file that this check reads, so
           #    no other file can hold an unpinned action or an unchecked
-          #    script. It also means that nothing calls verify.yml: rules 2 to
-          #    4b allow a job with uses only in the caller template, which
-          #    calls scan.yml.
+          #    script. Rules 2 to 4b allow a job with uses in two places only:
+          #    the caller template calls scan.yml, and scan.yml calls verify.yml
+          #    from the same commit.
           found="$(find .github/workflows -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
             || fail "the workflow directory cannot be listed"
           want="$(printf 'f %s\n' "${scan}" "${verify}" "${check}" "${fixtures}" | LC_ALL=C sort)"
@@ -670,12 +805,16 @@ jobs:
             | select(test("bandit|(^|[^[:alnum:]_])pip[0-9.]*[^[:alnum:]_]"; "i"))] | length' "${scan_json}" 2> /dev/null)" \
             || fail "scan.yml: unexpected shape"
           [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not use Bandit or pip"
-          #    Nor the verify workflow, either bundle or the capability. This
+          #    Nor a path under verify/, either bundle or the capability. This
           #    reads the file itself as well, so YAML comments count too.
-          #    The change that routes to verify.yml relaxes this rule.
-          verify_words='verify\.ya?ml|fix[ _-]*bundle|runner[ _-]*bundle|verifix[ _-]*(runner|verify)|actions/bundle|bundle_(url|sha256)|capability'
+          verify_words='verify/|fix[ _-]*bundle|runner[ _-]*bundle|verifix[ _-]*(runner|verify)|actions/bundle|bundle_(url|sha256)|capability'
           n="$(cat "${scan}" "${scan_json}" | grep -ciE -e "${verify_words}" || true)"
-          [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name verify.yml, the runner bundle, the fix bundle or its capability"
+          [[ "${n}" == "0" ]] || fail "scan.yml: a scan job must not name a path under verify/, the runner bundle, the fix bundle or its capability"
+          #    The file verify.yml is named only where the job verify calls it,
+          #    and in YAML comments, which are not in the parsed text.
+          n="$(jq '[del(.jobs.verify.uses) | .. | strings, (objects | keys[]) | select(test("verify\\.ya?ml"; "i"))] | length' \
+            "${scan_json}" 2> /dev/null)" || fail "scan.yml: unexpected shape"
+          [[ "${n}" == "0" ]] || fail "scan.yml: verify.yml may be named only in the call of the job verify and in YAML comments"
 
           # 10. Installers and downloads. The workflows and the files of verify/
           #     may name an installer, a download command or a download module
@@ -696,7 +835,17 @@ jobs:
           words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client|\bfrom\s+http\s+import\b'
           # Not .git, --no-git-ignore or "Git's"; a path before the name counts.
           words+='|(^|[^\w.-])(git(?!\x27s\b)|gh|npm|npx|pnpm|yarn|apt|docker|podman)(?!\w)|/dev/(tcp|udp)\b'
-          words+='|\brequests\b|\b_?socket\b|\b(httpx|aiohttp)\b'
+          # Not a variable of that name: hg=0, $hg or ${hg}.
+          words+='|(^|[^\w.-])(?<!\$)(?<!\$\{)(aria2c|scp|rsync|ftp|dnf|apk|brew|dpkg|svn|hg|cargo|gem|mvn|dotnet|tox)(?![\w=])'
+          # nc is also a usual name for a variable, so it needs an option or a host.
+          words+='|(^|[^\w.-])(?<!\$)(?<!\$\{)nc["\x27]?,?[ \t]+(?!in\b)(-\w|["\x27$\w])'
+          # Ordinary words: only in lower case and at the start of a command, also
+          # after one of these words, one variable assignment, or both. The parts
+          # have a largest length, so a long line does not take long.
+          words+='|(^|[\n;&|(){\x60!])[ \t]{0,99}((sudo([ \t]+-\w+)?|env|if|then|else|do)[ \t]+)?(\w+=[^\s;&|(){\x60!]{0,99}[ \t]+)?["\x27]?([\w.~/-]{0,99}/)?(?-i:make|snap)(?![\w=.-])'
+          # Two words, as the first one alone is an ordinary word here.
+          words+='|(^|[^\w.-])(go\s+get|bundle\s+(install|exec))(?!\w)'
+          words+='|\brequests\b|\b_?socket\b|\b(httpx|aiohttp|ftplib|xmlrpc)\b'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are

@@ -1,12 +1,24 @@
-# Verifix reusable scan workflow, RC1 (real Opengrep scan).
+# Verifix reusable workflow: a real Opengrep scan, and the routing of jobs that
+# check a fix to verify.yml.
 #
 # Called only from a customer's thin caller file (templates/caller-verifix.yml),
 # which is triggered by a Verifix `repository_dispatch` of type `verifix-scan`.
 # Design: Verifix ADR-0026 (Accepted) sections 1 to 4, ADR-0028 (local demo
-# profile against real GitHub), ADR-0030 section 7 (pinned engine and rules
-# delivery) and ADR-0032 section 1 (callback body v2, closed findings items).
+# profile against real GitHub), ADR-0030 sections 4 and 7 (dispatch payload v2,
+# pinned engine and rules delivery), ADR-0032 section 1 (callback body v2,
+# closed findings items) and ADR-0035 section 3.1 (routing).
 #
-# Two jobs (ADR-0026 S2):
+# Routing: the `kind` of the dispatch payload decides which jobs run.
+#   verify         only the job `verify`. It has no steps: it calls verify.yml
+#                  from the same commit of this repository. It holds the
+#                  permissions of both jobs of that workflow, because a called
+#                  workflow cannot raise them, and each job there narrows them.
+#   anything else  `scan` and `report`. Their Validate steps accept only the
+#                  exact text `scan`, so a missing or unknown kind is refused.
+# GitHub's == ignores case, so `VERIFY` also goes to verify.yml, whose Validate
+# steps accept only the exact text `verify`.
+#
+# The two jobs of a scan (ADR-0026 S2):
 #   scan    contents: read only. No id-token. Checks the runner platform and
 #           the inputs, checks out the dispatched commit, enforces the size
 #           caps, fetches the pinned Opengrep binary and the pinned Verifix
@@ -39,6 +51,10 @@
 # the report job reads the nonce straight from the dispatch event file,
 # validates it without printing it, and masks it.
 #
+# Both jobs of a scan check the dispatch payload itself in the event file: exactly
+# the six fields of a scan, each in its exact form, and the four inputs equal to
+# the dispatched values. No payload value is printed.
+#
 # Each script that tests/ exercises keeps its functions above a
 # "# ---- verifix: main ----" line and its top-level work below it, so the
 # tests run this exact text.
@@ -49,21 +65,22 @@ on:
   workflow_call:
     inputs:
       schema_version:
-        description: Dispatch payload schema version. Must be "1".
+        description: Dispatch payload schema version. Must be "2".
         type: string
         required: true
       scan_job_id:
-        description: Verifix scan job id (lowercase UUID).
+        description: Verifix job id (lowercase UUID).
         type: string
         required: true
       commit_sha:
-        description: Commit to scan (40 lowercase hex).
+        description: Commit to scan, or that the fix applies to (40 lowercase hex).
         type: string
         required: true
       language_profile:
         description: >-
           <ecosystem>-<runtime>, one of python-3.11, python-3.12,
-          javascript-20, javascript-22, java-17, java-21.
+          javascript-20, javascript-22, java-17, java-21. A verify job accepts
+          only the two Python profiles.
         type: string
         required: true
 
@@ -77,6 +94,7 @@ defaults:
 jobs:
   scan:
     name: scan
+    if: github.event.client_payload.kind != 'verify'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -103,7 +121,10 @@ jobs:
           fi
           echo "verifix: runner is Linux X64"
 
+      # A value that is not in its exact form is refused with a fixed code and
+      # never printed.
       - name: Validate inputs
+        id: validate
         env:
           SCHEMA_VERSION: ${{ inputs.schema_version }}
           SCAN_JOB_ID: ${{ inputs.scan_job_id }}
@@ -114,21 +135,50 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::verifix: $1"; exit 1; }
-          uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          sha_re='^[0-9a-f]{40}$'
-          [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          event="${GITHUB_EVENT_PATH:-}"
+
+          # payload_field <name> <regex>: prints the payload's string <name>
+          # if the whole string matches, and nothing otherwise. The check is
+          # made in jq, on the JSON string: \z is the very end, while $ would
+          # accept a final newline, which the shell would then drop.
+          payload_field() {
+            jq -r -s --arg name "$1" --arg re "\\A(${2})\\z" '
+              if length == 1 then .[0].client_payload[$name] else empty end
+              | strings | select(test($re))
+            ' "${event}" 2> /dev/null || true
+          }
+
+          [[ "${GITHUB_EVENT_NAME:-}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
           [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
           [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
-          [[ "${SCHEMA_VERSION}" == "1" ]] || fail "schema_version_invalid"
-          [[ "${SCAN_JOB_ID}" =~ $uuid_re ]] || fail "scan_job_id_invalid"
-          [[ "${COMMIT_SHA}" =~ $sha_re ]] || fail "commit_sha_invalid"
-          # <ecosystem>-<runtime>, the AGENTS.md section 3 MVP matrix.
-          profile_re='^(python-3\.(11|12)|javascript-(20|22)|java-(17|21))$'
-          [[ "${LANGUAGE_PROFILE}" =~ $profile_re ]] || fail "language_profile_invalid"
           # ADR-0026 G4: this job must not be able to request an OIDC token.
           if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
             fail "scan_job_has_id_token_access"
           fi
+
+          jq -e -s 'length == 1 and (.[0] | type == "object" and (.client_payload | type == "object"))' \
+            "${event}" > /dev/null 2>&1 || fail "event_payload_invalid"
+          # Payload v2 of a scan: exactly these six fields.
+          jq -e -s '.[0].client_payload | keys == ["commit_sha", "kind", "language_profile", "nonce",
+            "scan_job_id", "schema_version"]' \
+            "${event}" > /dev/null 2>&1 || fail "payload_fields_invalid"
+          # Verifix sends the number 2. The text "2" is accepted as well.
+          jq -e -s '.[0].client_payload.schema_version | . == 2 or . == "2"' \
+            "${event}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          [[ -n "$(payload_field kind 'scan')" ]] || fail "kind_invalid"
+          sent_job_id="$(payload_field scan_job_id '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')"
+          [[ -n "${sent_job_id}" ]] || fail "scan_job_id_invalid"
+          sent_commit="$(payload_field commit_sha '[0-9a-f]{40}')"
+          [[ -n "${sent_commit}" ]] || fail "commit_sha_invalid"
+          # <ecosystem>-<runtime>, the AGENTS.md section 3 MVP matrix.
+          sent_profile="$(payload_field language_profile 'python-3\.(11|12)|javascript-(20|22)|java-(17|21)')"
+          [[ -n "${sent_profile}" ]] || fail "language_profile_invalid"
+
+          # The inputs must be the dispatched values, not edited by the caller.
+          [[ "${SCHEMA_VERSION}" == "2" ]] || fail "schema_version_not_dispatched"
+          [[ "${SCAN_JOB_ID}" == "${sent_job_id}" ]] || fail "scan_job_id_not_dispatched"
+          [[ "${COMMIT_SHA}" == "${sent_commit}" ]] || fail "commit_sha_not_dispatched"
+          [[ "${LANGUAGE_PROFILE}" == "${sent_profile}" ]] || fail "language_profile_not_dispatched"
           echo "verifix: inputs valid"
 
       - name: Check out the scan commit
@@ -725,6 +775,7 @@ jobs:
       VERIFIX_OIDC_AUDIENCE: "verifix:local:actions-callback:v1"
     steps:
       - name: Validate inputs and scan outputs
+        id: validate
         env:
           SCHEMA_VERSION: ${{ inputs.schema_version }}
           SCAN_JOB_ID: ${{ inputs.scan_job_id }}
@@ -738,27 +789,48 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::verifix: $1"; exit 1; }
-          uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          sha_re='^[0-9a-f]{40}$'
-          id_re='^[1-9][0-9]{0,18}$'
-          digest_re='^(sha256:)?[0-9a-f]{64}$'
-          [[ "${GITHUB_EVENT_NAME}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          event="${GITHUB_EVENT_PATH:-}"
+
+          # payload_field <name> <regex>: as in the scan job.
+          payload_field() {
+            jq -r -s --arg name "$1" --arg re "\\A(${2})\\z" '
+              if length == 1 then .[0].client_payload[$name] else empty end
+              | strings | select(test($re))
+            ' "${event}" 2> /dev/null || true
+          }
+
+          [[ "${GITHUB_EVENT_NAME:-}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
           [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
           [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
-          [[ "${SCHEMA_VERSION}" == "1" ]] || fail "schema_version_invalid"
-          [[ "${SCAN_JOB_ID}" =~ $uuid_re ]] || fail "scan_job_id_invalid"
-          [[ "${COMMIT_SHA}" =~ $sha_re ]] || fail "commit_sha_invalid"
+          jq -e -s 'length == 1 and (.[0] | type == "object" and (.client_payload | type == "object"))' \
+            "${event}" > /dev/null 2>&1 || fail "event_payload_invalid"
+          # Payload v2 of a scan: exactly these six fields.
+          jq -e -s '.[0].client_payload | keys == ["commit_sha", "kind", "language_profile", "nonce",
+            "scan_job_id", "schema_version"]' \
+            "${event}" > /dev/null 2>&1 || fail "payload_fields_invalid"
+          # Verifix sends the number 2. The text "2" is accepted as well.
+          jq -e -s '.[0].client_payload.schema_version | . == 2 or . == "2"' \
+            "${event}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          [[ -n "$(payload_field kind 'scan')" ]] || fail "kind_invalid"
+          sent_job_id="$(payload_field scan_job_id '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')"
+          [[ -n "${sent_job_id}" ]] || fail "scan_job_id_invalid"
+          sent_commit="$(payload_field commit_sha '[0-9a-f]{40}')"
+          [[ -n "${sent_commit}" ]] || fail "commit_sha_invalid"
           # <ecosystem>-<runtime>, the AGENTS.md section 3 MVP matrix.
-          profile_re='^(python-3\.(11|12)|javascript-(20|22)|java-(17|21))$'
-          [[ "${LANGUAGE_PROFILE}" =~ $profile_re ]] || fail "language_profile_invalid"
+          sent_profile="$(payload_field language_profile 'python-3\.(11|12)|javascript-(20|22)|java-(17|21)')"
+          [[ -n "${sent_profile}" ]] || fail "language_profile_invalid"
+
+          # The inputs must be the dispatched values, not edited by the caller.
+          [[ "${SCHEMA_VERSION}" == "2" ]] || fail "schema_version_not_dispatched"
+          [[ "${SCAN_JOB_ID}" == "${sent_job_id}" ]] || fail "scan_job_id_not_dispatched"
+          [[ "${COMMIT_SHA}" == "${sent_commit}" ]] || fail "commit_sha_not_dispatched"
+          [[ "${LANGUAGE_PROFILE}" == "${sent_profile}" ]] || fail "language_profile_not_dispatched"
+
+          id_re='^[1-9][0-9]{0,18}$'
+          digest_re='^(sha256:)?[0-9a-f]{64}$'
           [[ "${ARTIFACT_ID}" =~ $id_re ]] || fail "artifact_id_invalid"
           [[ "${ARTIFACT_DIGEST}" =~ $digest_re ]] || fail "artifact_digest_invalid"
           [[ "${ARTIFACT_NAME}" == "verifix-results-${GITHUB_RUN_ATTEMPT}.json" ]] || fail "artifact_name_invalid"
-          # The inputs must be the dispatched values, not edited by the caller.
-          [[ "$(jq -r '.client_payload.scan_job_id | strings' "${GITHUB_EVENT_PATH}")" == "${SCAN_JOB_ID}" ]] \
-            || fail "scan_job_id_not_dispatched"
-          [[ "$(jq -r '.client_payload.commit_sha | strings' "${GITHUB_EVENT_PATH}")" == "${COMMIT_SHA}" ]] \
-            || fail "commit_sha_not_dispatched"
           echo "verifix: inputs valid"
 
       - name: Download results artifact
@@ -811,10 +883,10 @@ jobs:
               type == "object"
               and keys == ["end_line", "engine", "match_sha256", "path", "rule_id", "start_line"]
               and .engine == "opengrep"
-              and (.rule_id | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$"))
+              and (.rule_id | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\\z"))
               and (.path | wire_path)
               and (.start_line | line) and (.end_line | line) and .end_line >= .start_line
-              and (.match_sha256 == null or (.match_sha256 | type == "string" and test("^[0-9a-f]{64}$")));
+              and (.match_sha256 == null or (.match_sha256 | type == "string" and test("\\A[0-9a-f]{64}\\z")));
             type == "object"
             and (keys == ["commit_sha", "engines", "findings", "kind", "scan_job_id", "scan_status", "version"])
             and .version == 2
@@ -839,10 +911,13 @@ jobs:
           # against its exact form before anything is printed, so a crafted
           # value cannot inject a workflow command, then masked.
           # 256 random bits, base64url without padding: 43 characters, and
-          # the last one carries 2 zero bits.
-          nonce_re='^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
-          nonce="$(jq -r '.client_payload.nonce | strings' "${GITHUB_EVENT_PATH}")"
-          [[ "${nonce}" =~ $nonce_re ]] || fail "nonce_invalid"
+          # the last one carries 2 zero bits. The check is made in jq, on the
+          # whole JSON string. An exported variable of this name would stay
+          # exported when it is assigned.
+          unset nonce
+          nonce="$(jq -r -s 'if length == 1 then .[0].client_payload.nonce else empty end
+            | strings | select(test("\\A[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\\z"))' "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+          [[ -n "${nonce}" ]] || fail "nonce_invalid"
           echo "::add-mask::${nonce}"
 
           umask 077
@@ -949,3 +1024,19 @@ jobs:
             sleep "${wait_s}"
             attempt=$(( attempt + 1 ))
           done
+
+  # Payloads of the kind `verify` go to verify.yml (ADR-0035 section 3.1). A
+  # local reference means the same commit as this file. The inputs are the same
+  # four; verify.yml reads the rest of the payload from the event file itself.
+  # release-check fixes this job exactly.
+  verify:
+    if: github.event.client_payload.kind == 'verify'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/verify.yml
+    with:
+      schema_version: ${{ inputs.schema_version }}
+      scan_job_id: ${{ inputs.scan_job_id }}
+      commit_sha: ${{ inputs.commit_sha }}
+      language_profile: ${{ inputs.language_profile }}
