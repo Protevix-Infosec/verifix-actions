@@ -1,26 +1,52 @@
-# Verifix reusable verify workflow: a DORMANT SKELETON.
+# Verifix reusable verify workflow: checks one proposed fix.
 #
-# Nothing calls this workflow, and a run can never succeed: its last step
-# always fails with verify_not_available. scan.yml does not route to it and the
-# caller template does not name it.
-# Design: Verifix ADR-0026 (Accepted) sections 1 to 4 and ADR-0030 (Accepted)
-# sections 3 to 6 (fix bundle, dispatch payload v2, bundle fetch, verify job).
-# Five things follow ADR-0035 (Accepted): that this is a separate file, the
-# Python-only language profiles, the comparison of the inputs with the event,
-# the fetch step's output `status`, and its retries (section 3.8), including
-# those on 5xx. The retries do not change ADR-0030's single successful fetch.
+# NOT IN USE YET: nothing calls this workflow. scan.yml does not route to it
+# and the caller template does not name it. A later change adds the routing.
+# Design: Verifix ADR-0026 (Accepted) sections 1 to 4, ADR-0030 (Accepted)
+# sections 3 to 7 (fix bundle, dispatch payload v2, bundle fetch, verify job,
+# pinned engines) and ADR-0035 (Accepted) sections 3 to 5 (this file, the
+# callback body, release-check). ADR-0036 (Accepted) section 6 has the format of
+# the fix bundle. The retries of the bundle fetch (ADR-0035 section 3.8) do not
+# change ADR-0030's single successful fetch.
 #
-# One job today:
+# Two jobs, as in scan.yml:
 #   verify  contents: read only. No id-token. Checks the runner platform, masks
 #           the nonce and the bundle capability in the job log, checks the
-#           dispatched payload and the inputs, and fetches the fix bundle once
-#           into RUNNER_TEMP. The bundle is checked by size and SHA-256 and is
-#           not parsed.
+#           dispatched payload and the inputs, and fetches the fix bundle once.
+#           Then fetches the pinned runner bundle, Opengrep and rules, checks
+#           out the dispatched commit, applies the fix to a copy of it, runs
+#           Opengrep and Bandit on that copy and uploads one closed results
+#           artifact. Everything this job produces is customer-attested
+#           (ADR-0026 residual risk R1).
+#   report  id-token: write only. Never checks out code and never gets the fix
+#           bundle. Downloads the artifact by id, checks its SHA-256 and its
+#           closed schema, builds the callback body and sends it in the same way
+#           as scan.yml's report job.
 #
-# Missing, each added by a later change: parsing the bundle, the checkout, the
-# engines, the re-scan, the tests, the results artifact, and the report job.
-# There is no report job yet on purpose: no job holds id-token: write before
-# there is a callback body to send.
+# No step runs code of the repository: its dependencies are not installed and
+# its tests are not run. The results say so: `differential` and `regression`
+# are null.
+#
+# What is a result, and what fails the job. Only a job that succeeds can report,
+# and only what the closed body has a field for (ADR-0035 section 4).
+#   Reported: the fix bundle did not arrive (bundle_fetch_failed), was refused
+#   (bundle_rejected) or could not be applied (apply_failed). After that no
+#   later step runs, except those that write and upload this result. Also
+#   reported: an engine that failed, ran out of time or missed a file, and a
+#   Bandit that could not be installed. The status of that engine or file then
+#   says so, and it never looks like a run without findings.
+#   The job fails and nothing is reported: another platform, an invalid payload,
+#   a runner bundle, Opengrep or rules file that cannot be fetched or does not
+#   match its pin, a failed checkout, another commit, a commit over the size
+#   caps, and a fault of the scripts themselves.
+#
+# Supply chain (ADR-0030 section 7, ADR-0035 section 3.7): the runner bundle
+# (this repository's scripts under verify/ and its Bandit lock file), the
+# Opengrep binary and the rules bundle are fetched from literal github.com URLs
+# and must match SHA-256 pins baked into this file. The pin of the runner bundle
+# equals runner-bundle/SHA256. The step that fetches the engine and the rules
+# has the same text as in scan.yml, and so has the step that sends the callback.
+# release-check enforces this.
 #
 # Untrusted input rule: no GitHub expression appears inside a `run:` script.
 # Inputs and context values reach scripts only through `env:`, quoted, and are
@@ -31,10 +57,12 @@
 # step can mask them. The validate step reads both from the dispatch event
 # file, checks them without printing them, and masks them in the job log before
 # that step prints anything else. They never go into `env:`, `with:`, an
-# output, a file or a command line.
+# output or a command line. No step writes them to a file, with one exception:
+# the callback body holds the nonce, in the report job only.
 #
-# The fetch script keeps its functions above a "# ---- verifix: main ----" line
-# and its top-level work below it, so the tests run this exact text.
+# Scripts with functions keep them above a "# ---- verifix: main ----" line and
+# their top-level work below it, if a test needs the two parts. The tests run
+# this exact text.
 
 name: verifix-verify
 
@@ -75,13 +103,19 @@ jobs:
     concurrency:
       group: verifix-verify-${{ inputs.scan_job_id }}
       cancel-in-progress: false
+    outputs:
+      artifact_name: ${{ steps.results.outputs.artifact_name }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     env:
       # Baked into this release and never read from the event (ADR-0030
       # section 4). release-check fails unless it is on the callback host.
       VERIFIX_BUNDLE_URL: "https://verifix-cb.protevixinfosec.com/v1/actions/bundle"
     steps:
       # The pinned engines are linux-x64 only. This runs before any download,
-      # so another platform fails here and never silently skips.
+      # so another platform fails here and never silently skips. The step then
+      # records when the job started, as early as possible: the engines share one
+      # deadline, which is counted from that moment (see verify/verify.sh).
       - name: Check runner platform
         id: platform
         run: |
@@ -90,6 +124,9 @@ jobs:
             echo "::error::verifix: unsupported_runner_arch"
             exit 1
           fi
+          # Whole seconds since the machine started. A clock change does not
+          # move them.
+          cut -d . -f 1 /proc/uptime > "${RUNNER_TEMP}/verifix-job-start"
           echo "verifix: runner is Linux X64"
 
       # The first thing this prints is the two mask commands for the job log. A
@@ -172,8 +209,8 @@ jobs:
 
       # Fetches the fix bundle (ADR-0030 section 5). The capability works for
       # one response only. The step succeeds whether or not the bundle arrives
-      # and says which in its output `status`: ok or bundle_fetch_failed. A
-      # later change reports that failure, which a failed job could not do.
+      # and says which in its output `status`: ok or bundle_fetch_failed. The
+      # results step reports that failure, which a failed job could not do.
       - name: Fetch the fix bundle
         id: fetch
         run: |
@@ -271,9 +308,653 @@ jobs:
           unset capability
           echo "status=${status}" >> "${GITHUB_OUTPUT}"
 
-      # Always the last step while this workflow is a skeleton.
-      - name: "Stop: verify is not available yet"
-        id: stop
+      # Verifix's own scripts for the steps below. This step runs also when the
+      # fix bundle did not arrive, because one of these scripts writes the
+      # results file that reports this. Without the runner bundle nothing can be
+      # reported, so any problem here fails the job.
+      - name: Fetch and verify the runner bundle
+        id: runner
         run: |
-          echo "::error::verifix: verify_not_available"
-          exit 1
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          RUNNER_MAX_BYTES=1048576
+
+          # fetch_verified <name> <url> <sha256> <dest> <max_bytes>
+          # Downloads into a fresh directory under RUNNER_TEMP, then compares
+          # the SHA-256 with the pin. Only a matching file is moved to <dest>.
+          fetch_verified() {
+            local name="$1" url="$2" want="$3" dest="$4" max_bytes="$5"
+            local url_re='^https://github\.com/[A-Za-z0-9_.+/-]+$'
+            [[ "${url}" =~ $url_re && "${url}" != *..* ]] || fail "${name}_url_invalid"
+            [[ "${want}" =~ ^[0-9a-f]{64}$ ]] || fail "${name}_pin_invalid"
+            [[ ! -e "${dest}" && ! -L "${dest}" ]] || fail "${name}_dest_exists"
+            local dir file size got
+            dir="$(mktemp -d "${RUNNER_TEMP}/verifix-fetch.XXXXXXXX")"
+            file="${dir}/download"
+            curl --silent --show-error --fail --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-filesize "${max_bytes}" --connect-timeout 10 --max-time 120 \
+              --retry 2 --retry-delay 3 \
+              --output "${file}" "${url}" || fail "${name}_download_failed"
+            [[ -f "${file}" && ! -L "${file}" ]] || fail "${name}_download_failed"
+            size="$(stat -c %s "${file}")"
+            (( size <= max_bytes )) || fail "${name}_too_large"
+            got="$(sha256sum "${file}" | cut -d ' ' -f 1)"
+            [[ "${got}" == "${want}" ]] || fail "${name}_hash_mismatch"
+            mv "${file}" "${dest}"
+            rmdir "${dir}"
+          }
+
+          # extract_runner <tar> <dest>: only after fetch_verified accepted it.
+          # The pin fixes every byte of the tar, and this repository tests what
+          # is in it, so this checks only that it was unpacked as built.
+          extract_runner() {
+            local archive="$1" dest="$2"
+            [[ ! -e "${dest}" && ! -L "${dest}" ]] || fail "runner_dest_exists"
+            mkdir "${dest}"
+            LC_ALL=C tar --extract --file "${archive}" --directory "${dest}" \
+              --no-same-owner --no-same-permissions --keep-old-files || fail "runner_archive_extract"
+            [[ -z "$(find "${dest}" -mindepth 1 ! -type f ! -type d -print -quit)" ]] || fail "runner_archive_entry_type"
+            [[ -f "${dest}/verify/verify.sh" ]] || fail "runner_archive_layout"
+            chmod -R a-w "${dest}"
+          }
+
+          # ---- verifix: main ----
+          fetch_verified runner \
+            "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.1.0/verifix-runner-0.1.0.tar" \
+            "329bd9c0b9af49daeb39f9603cc64dcbe2dc6979cc209242ef52b02028f0163f" \
+            "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_MAX_BYTES}"
+          extract_runner "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_TEMP}/verifix-runner"
+          echo "verifix: runner bundle verified"
+
+      # Parses the fix bundle and checks it against its closed format and the
+      # path rules. The stages of verify.sh end with 0 also after a refusal,
+      # which is a result. Their marker files say what they decided (see the
+      # header of verify/verify.sh). The steps after this one need "ok".
+      # BUNDLE_SHA256 is the one payload value that comes through an expression:
+      # it is not a secret, validate has checked it, and verify.sh checks its
+      # form again.
+      - name: Check the fix bundle
+        id: check
+        if: steps.fetch.outputs.status == 'ok'
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" check
+          state="${RUNNER_TEMP}/verifix-verify"
+          status="failed"
+          if [[ -f "${state}/checked" && ! -e "${state}/failure" ]]; then status="ok"; fi
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+
+      # Fetch the pinned engine and rules. Each file is checked against its
+      # SHA-256 pin before it is made executable, listed, extracted or read.
+      # Any failure here fails the job (ADR-0030 section 7): Opengrep never runs
+      # on an unverified binary or bundle. The script is the same text as the
+      # fetch step of scan.yml: change the two together.
+      - name: Fetch and verify Opengrep and the rules bundle
+        id: tools
+        if: steps.check.outputs.status == 'ok'
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          OPENGREP_VERSION="1.33.1"
+          RULES_VERIFIX_VERSION="verifix-rules-2026.12.1"
+          RULES_GITLAB_VERSION="gitlab-sast-rules-83144bd2+verifix.1"
+          OPENGREP_MAX_BYTES=157286400
+          RULES_MAX_BYTES=2097152
+          RULES_MAX_ENTRIES=500
+          RULES_MAX_TOTAL_BYTES=4194304
+          RULE_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$'
+
+          # fetch_verified <name> <url> <sha256> <dest> <max_bytes>
+          # Downloads into a fresh directory under RUNNER_TEMP, then compares
+          # the SHA-256 with the pin. Only a matching file is moved to <dest>.
+          fetch_verified() {
+            local name="$1" url="$2" want="$3" dest="$4" max_bytes="$5"
+            local url_re='^https://github\.com/[A-Za-z0-9_.+/-]+$'
+            [[ "${url}" =~ $url_re && "${url}" != *..* ]] || fail "${name}_url_invalid"
+            [[ "${want}" =~ ^[0-9a-f]{64}$ ]] || fail "${name}_pin_invalid"
+            [[ ! -e "${dest}" && ! -L "${dest}" ]] || fail "${name}_dest_exists"
+            local dir file size got
+            dir="$(mktemp -d "${RUNNER_TEMP}/verifix-fetch.XXXXXXXX")"
+            file="${dir}/download"
+            curl --silent --show-error --fail --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-filesize "${max_bytes}" --connect-timeout 10 --max-time 120 \
+              --retry 2 --retry-delay 3 \
+              --output "${file}" "${url}" || fail "${name}_download_failed"
+            [[ -f "${file}" && ! -L "${file}" ]] || fail "${name}_download_failed"
+            size="$(stat -c %s "${file}")"
+            (( size <= max_bytes )) || fail "${name}_too_large"
+            got="$(sha256sum "${file}" | cut -d ' ' -f 1)"
+            [[ "${got}" == "${want}" ]] || fail "${name}_hash_mismatch"
+            mv "${file}" "${dest}"
+            rmdir "${dir}"
+          }
+
+          # install_opengrep <file>: only after fetch_verified accepted it.
+          install_opengrep() {
+            local bin="$1" home out
+            chmod 0555 "${bin}"
+            home="$(mktemp -d "${RUNNER_TEMP}/verifix-home.XXXXXXXX")"
+            out="$(cd "${home}" && env -i PATH=/usr/bin:/bin HOME="${home}" LANG=C.UTF-8 \
+              timeout 60 "${bin}" --version 2> /dev/null)" || fail "opengrep_version_failed"
+            # engines.json versionPattern ^(\d+\.\d+\.\d+)\s*$
+            if [[ ! "${out}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$ || "${BASH_REMATCH[1]}" != "${OPENGREP_VERSION}" ]]; then
+              fail "opengrep_version_mismatch"
+            fi
+          }
+
+          # extract_rules <tar> <dest>: only after fetch_verified accepted it.
+          # The listing is checked before extraction: regular files only,
+          # allowed names only, bounded count and size. After extraction the
+          # inner manifest must match both the hashes and the file set.
+          extract_rules() {
+            local archive="$1" dest="$2"
+            local name_re='^((rules|fixtures|meta|licenses)/[A-Za-z0-9._/-]+|MANIFEST\.sha256)$'
+            local listing names n seg total
+            [[ ! -e "${dest}" && ! -L "${dest}" ]] || fail "rules_dest_exists"
+            # -P lists names as stored, so an absolute name is seen as one.
+            listing="$(LC_ALL=C tar --list --verbose --absolute-names --numeric-owner \
+              --quoting-style=escape --file "${archive}")" || fail "rules_archive_invalid"
+            names="$(LC_ALL=C tar --list --absolute-names --quoting-style=escape \
+              --file "${archive}")" || fail "rules_archive_invalid"
+            [[ -n "${names}" ]] || fail "rules_archive_empty"
+            n="$(printf '%s\n' "${names}" | wc -l)"
+            (( n <= RULES_MAX_ENTRIES )) || fail "rules_archive_too_many_entries"
+            [[ "$(printf '%s\n' "${listing}" | wc -l)" == "${n}" ]] || fail "rules_archive_invalid"
+            # Entry types: `-` (regular file) only. No directory, symlink,
+            # hardlink, device, FIFO or other entry.
+            if printf '%s\n' "${listing}" | cut -c 1 | grep -qv '^-$'; then
+              fail "rules_archive_entry_type"
+            fi
+            total="$(printf '%s\n' "${listing}" \
+              | awk '$3 !~ /^[0-9]+$/ { bad = 1 } { s += $3 } END { if (bad) print "x"; else print s + 0 }')"
+            [[ "${total}" =~ ^[0-9]+$ ]] || fail "rules_archive_invalid"
+            (( total <= RULES_MAX_TOTAL_BYTES )) || fail "rules_archive_too_large"
+            while IFS= read -r entry; do
+              [[ "${entry}" =~ $name_re ]] || fail "rules_archive_name"
+              IFS='/' read -r -a seg <<< "${entry}"
+              for s in "${seg[@]}"; do
+                [[ -n "${s}" && "${s}" != "." && "${s}" != ".." ]] || fail "rules_archive_name"
+              done
+            done <<< "${names}"
+            [[ -z "$(printf '%s\n' "${names}" | LC_ALL=C sort | uniq -d)" ]] || fail "rules_archive_duplicate"
+
+            mkdir "${dest}"
+            LC_ALL=C tar --extract --file "${archive}" --directory "${dest}" \
+              --no-same-owner --no-same-permissions --keep-old-files || fail "rules_archive_extract"
+            [[ -z "$(find "${dest}" -mindepth 1 ! -type f ! -type d -print -quit)" ]] || fail "rules_archive_entry_type"
+
+            # Inner manifest: sha256sum format, one line per file, every
+            # name allowed, before sha256sum reads any path from it.
+            local manifest="${dest}/MANIFEST.sha256"
+            [[ -f "${manifest}" && ! -L "${manifest}" ]] || fail "rules_manifest_missing"
+            local mline mnames=""
+            while IFS= read -r mline; do
+              [[ "${mline}" =~ ^[0-9a-f]{64}\ \ ((rules|fixtures|meta|licenses)/[A-Za-z0-9._/-]+)$ ]] \
+                || fail "rules_manifest_invalid"
+              IFS='/' read -r -a seg <<< "${BASH_REMATCH[1]}"
+              for s in "${seg[@]}"; do
+                [[ -n "${s}" && "${s}" != "." && "${s}" != ".." ]] || fail "rules_manifest_invalid"
+              done
+              mnames+="${BASH_REMATCH[1]}"$'\n'
+            done < "${manifest}"
+            [[ -n "${mnames}" ]] || fail "rules_manifest_invalid"
+            [[ -z "$(printf '%s' "${mnames}" | LC_ALL=C sort | uniq -d)" ]] || fail "rules_manifest_invalid"
+            (cd "${dest}" && sha256sum --check --strict --status MANIFEST.sha256) || fail "rules_manifest_mismatch"
+            local on_disk
+            on_disk="$(cd "${dest}" && find . -type f ! -path ./MANIFEST.sha256 -print | sed 's|^\./||' | LC_ALL=C sort)"
+            [[ "${on_disk}" == "$(printf '%s' "${mnames}" | LC_ALL=C sort)" ]] || fail "rules_manifest_file_set"
+
+            # Opengrep's --config directory holds rule YAML only.
+            [[ -d "${dest}/rules" ]] || fail "rules_bundle_layout"
+            [[ -n "$(find "${dest}/rules" -type f -name '*.yml' -print -quit)" ]] || fail "rules_bundle_layout"
+            [[ -z "$(find "${dest}/rules" -type f ! -name '*.yml' -print -quit)" ]] || fail "rules_bundle_layout"
+
+            # The bundle's versions must be the ones this release was pinned to.
+            jq -e --arg v "${RULES_VERIFIX_VERSION}" --arg g "${RULES_GITLAB_VERSION}" \
+              '. == {verifix: $v, gitlab: $g}' "${dest}/meta/ruleset.json" > /dev/null 2>&1 \
+              || fail "rules_version_mismatch"
+            jq -e --arg re "${RULE_ID_RE}" '
+              (.rules | type == "array" and length > 0)
+              and all(.rules[]; type == "object" and (.id | type == "string" and test($re)))
+              and ([.rules[].id] | length == (unique | length))
+            ' "${dest}/meta/rule-index.json" > /dev/null 2>&1 || fail "rules_index_invalid"
+            chmod -R a-w "${dest}"
+          }
+
+          # ---- verifix: main ----
+          mkdir "${RUNNER_TEMP}/verifix-engine"
+          fetch_verified opengrep \
+            "https://github.com/opengrep/opengrep/releases/download/v1.33.1/opengrep_manylinux_x86" \
+            "46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808" \
+            "${RUNNER_TEMP}/verifix-engine/opengrep" "${OPENGREP_MAX_BYTES}"
+          install_opengrep "${RUNNER_TEMP}/verifix-engine/opengrep"
+          fetch_verified rules \
+            "https://github.com/Protevix-Infosec/verifix-actions/releases/download/rules-2026.12.1/verifix-rules-2026.12.1.tar" \
+            "7fca7bad40aa981e4b502f60c0c88a7179cd2b6fb7b990a19afdbb368b5e30a5" \
+            "${RUNNER_TEMP}/verifix-rules.tar" "${RULES_MAX_BYTES}"
+          extract_rules "${RUNNER_TEMP}/verifix-rules.tar" "${RUNNER_TEMP}/verifix-rules"
+          echo "verifix: opengrep ${OPENGREP_VERSION} and rules ${RULES_VERIFIX_VERSION} verified"
+
+      - name: Check out the original commit
+        id: checkout
+        if: steps.check.outputs.status == 'ok'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha }}
+          path: original
+          persist-credentials: false
+          fetch-depth: 1
+          fetch-tags: false
+          submodules: false
+          lfs: false
+          show-progress: false
+
+      # The caps, and how they are counted, are those of scan.yml. So a commit
+      # that was scanned is never refused here, and a commit that is refused here
+      # was never scanned and has no finding to fix: that fails the job. The
+      # numbers equal tree_files and tree_bytes in verify/bundle/limits.json.
+      # The apply step uses those for the patched tree, where the edits count
+      # too, and over them the result is apply_failed.
+      - name: Verify commit and enforce caps
+        id: commit
+        if: steps.check.outputs.status == 'ok'
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          head_sha="$(git -C original rev-parse HEAD)"
+          [[ "${head_sha}" == "${COMMIT_SHA}" ]] || fail "checkout_head_mismatch"
+          # ADR-0026 D8 caps. Over a cap means Unsupported, not scanned.
+          max_files=10000
+          max_bytes=200000000
+          files="$(find original -path original/.git -prune -o ! -type d -print | wc -l)"
+          bytes="$(du -s -b --exclude=.git original | cut -f1)"
+          if (( files > max_files )); then fail "unsupported_too_many_files"; fi
+          if (( bytes > max_bytes )); then fail "unsupported_too_large"; fi
+          echo "verifix: commit verified, ${files} files, ${bytes} bytes"
+
+      # Makes the patched tree next to the checkout, which is only read.
+      - name: Apply the fix bundle
+        id: apply
+        if: steps.check.outputs.status == 'ok'
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" apply
+          state="${RUNNER_TEMP}/verifix-verify"
+          status="failed"
+          if [[ -f "${state}/applied" && ! -e "${state}/failure" ]]; then status="ok"; fi
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+
+      # Opengrep and then Bandit, both on the patched tree, with Verifix rules
+      # and configuration only. verify/bandit/bandit.sh installs Bandit from its
+      # hash-locked list. An engine that fails is a result, so there is no
+      # output `status` here.
+      - name: Run Opengrep and Bandit
+        id: engines
+        if: steps.apply.outputs.status == 'ok'
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" engines
+
+      # Runs after each reported failure above, but not after a failed step. It
+      # reads what the stages left, not the outputs of the steps, so a stage that
+      # did not finish cannot look like one that did.
+      - name: Write the results
+        id: results
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          # The whole callback body may have 2 MiB (ADR-0035 section 4.1).
+          max_bytes=2097152
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" results
+          # One name per run attempt: artifact names are unique within a run.
+          name="verifix-results-${GITHUB_RUN_ATTEMPT}.json"
+          file="${RUNNER_TEMP}/verifix-out/${name}"
+          [[ -f "${file}" && ! -L "${file}" ]] || fail "results_missing"
+          size="$(stat -c %s "${file}")"
+          (( size >= 1 && size <= max_bytes )) || fail "results_size_invalid"
+          echo "artifact_name=${name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload results artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/verifix-out/${{ steps.results.outputs.artifact_name }}
+          # Uploaded as the raw file, so artifact-digest is the file's SHA-256.
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+          # Never true (ADR-0026 section 3). release-check enforces this.
+          overwrite: false
+
+  report:
+    name: report
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    timeout-minutes: 8
+    concurrency:
+      group: verifix-verify-report-${{ inputs.scan_job_id }}
+      cancel-in-progress: false
+    env:
+      # Baked into this release (ADR-0026 section 2, ADR-0028 section 3).
+      # release-check fails unless both equal the values in scan.yml.
+      VERIFIX_CALLBACK_URL: "https://verifix-cb.protevixinfosec.com/v1/actions/callback"
+      VERIFIX_OIDC_AUDIENCE: "verifix:local:actions-callback:v1"
+    steps:
+      - name: Validate inputs and verify outputs
+        id: validate
+        env:
+          SCHEMA_VERSION: ${{ inputs.schema_version }}
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          LANGUAGE_PROFILE: ${{ inputs.language_profile }}
+          EVENT_ACTION: ${{ github.event.action }}
+          RUNNER_ENV: ${{ runner.environment }}
+          ARTIFACT_NAME: ${{ needs.verify.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.verify.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+
+          # payload_field <name> <regex>: as in the verify job.
+          payload_field() {
+            jq -r -s --arg name "$1" --arg re "\\A(${2})\\z" '
+              if length == 1 then .[0].client_payload[$name] else empty end
+              | strings | select(test($re))
+            ' "${GITHUB_EVENT_PATH:-}" 2> /dev/null || true
+          }
+
+          [[ "${GITHUB_EVENT_NAME:-}" == "repository_dispatch" ]] || fail "event_not_repository_dispatch"
+          [[ "${EVENT_ACTION}" == "verifix-scan" ]] || fail "event_type_invalid"
+          [[ "${RUNNER_ENV}" == "github-hosted" ]] || fail "runner_not_github_hosted"
+          jq -e -s 'length == 1 and (.[0].client_payload.schema_version | . == 2 or . == "2")' \
+            "${GITHUB_EVENT_PATH:-}" > /dev/null 2>&1 || fail "schema_version_invalid"
+          [[ -n "$(payload_field kind 'verify')" ]] || fail "kind_invalid"
+          sent_job_id="$(payload_field scan_job_id '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')"
+          [[ -n "${sent_job_id}" ]] || fail "scan_job_id_invalid"
+          sent_commit="$(payload_field commit_sha '[0-9a-f]{40}')"
+          [[ -n "${sent_commit}" ]] || fail "commit_sha_invalid"
+          [[ -n "$(payload_field bundle_sha256 '[0-9a-f]{64}')" ]] || fail "bundle_sha256_invalid"
+          sent_profile="$(payload_field language_profile 'python-3\.(11|12)')"
+          [[ -n "${sent_profile}" ]] || fail "language_profile_invalid"
+
+          # The inputs must be the dispatched values, not edited by the caller.
+          [[ "${SCHEMA_VERSION}" == "2" ]] || fail "schema_version_not_dispatched"
+          [[ "${SCAN_JOB_ID}" == "${sent_job_id}" ]] || fail "scan_job_id_not_dispatched"
+          [[ "${COMMIT_SHA}" == "${sent_commit}" ]] || fail "commit_sha_not_dispatched"
+          [[ "${LANGUAGE_PROFILE}" == "${sent_profile}" ]] || fail "language_profile_not_dispatched"
+
+          id_re='^[1-9][0-9]{0,18}$'
+          digest_re='^(sha256:)?[0-9a-f]{64}$'
+          attempt_re='^[1-9][0-9]{0,8}$'
+          [[ "${ARTIFACT_ID}" =~ $id_re ]] || fail "artifact_id_invalid"
+          [[ "${ARTIFACT_DIGEST}" =~ $digest_re ]] || fail "artifact_digest_invalid"
+          [[ "${GITHUB_RUN_ATTEMPT:-}" =~ $attempt_re ]] || fail "run_attempt_invalid"
+          [[ "${ARTIFACT_NAME}" == "verifix-results-${GITHUB_RUN_ATTEMPT}.json" ]] || fail "artifact_name_invalid"
+          echo "verifix: inputs valid"
+
+      - name: Download results artifact
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          path: ${{ runner.temp }}/verifix-in
+          digest-mismatch: error
+
+      - name: Verify artifact and build callback body
+        id: body
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+          ARTIFACT_NAME: ${{ needs.verify.outputs.artifact_name }}
+          ARTIFACT_DIGEST: ${{ needs.verify.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          max_bytes=2097152
+          in_dir="${RUNNER_TEMP}/verifix-in"
+          expected_digest="${ARTIFACT_DIGEST#sha256:}"
+
+          # Exactly one regular file of the expected name. No extraction.
+          mapfile -t entries < <(find "${in_dir}" -mindepth 1 -print)
+          [[ "${#entries[@]}" -eq 1 ]] || fail "artifact_layout_invalid"
+          file="${in_dir}/${ARTIFACT_NAME}"
+          [[ "${entries[0]}" == "${file}" && -f "${file}" && ! -L "${file}" ]] || fail "artifact_layout_invalid"
+          size="$(stat -c %s "${file}")"
+          (( size <= max_bytes )) || fail "artifact_too_large"
+          actual_digest="$(sha256sum "${file}" | cut -d ' ' -f 1)"
+          [[ "${actual_digest}" == "${expected_digest}" ]] || fail "artifact_digest_mismatch"
+
+          # The file must be byte for byte what jq writes for it. results.py
+          # writes this form. It has no repeated key, no second way to write a
+          # character, no invalid UTF-8 and nothing after the document.
+          { jq -c . "${file}" 2> /dev/null | cmp -s - "${file}"; } || fail "artifact_schema_invalid"
+          # Verify results (ADR-0035 section 4): what verify/body/results.py can
+          # write and nothing else. Closed fields at every level, both engines at
+          # their pinned versions, and statuses that agree with each other. The
+          # API validates again and is the control.
+          jq -e -s '
+            def bad_char:
+              (explode | any(. < 32 or (. >= 127 and . <= 159) or (. >= 64976 and . <= 65007)
+                or (. % 65536) >= 65534 or . == 65533))
+              or test("\\p{Cf}|\\p{Zl}|\\p{Zp}");
+            def wire_path:
+              type == "string" and length > 0 and utf8bytelength <= 1024
+              and (bad_char | not) and (contains("\\") | not) and (startswith("/") | not)
+              and (test("\\A[A-Za-z][A-Za-z0-9+.-]*:") | not)
+              and (split("/") | all(. != "" and . != "." and . != ".."));
+            def closed($fields): type == "object" and keys == $fields;
+            def one_of($list): . as $value | any($list[]; . == $value);
+            def whole($low; $high): type == "number" and . == floor and . >= $low and . <= $high;
+            def line: whole(1; 2147483647);
+            def rescan_result:
+              closed(["end_line", "rule_id", "start_line"])
+              and (.rule_id | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\\z"))
+              and (.start_line | line) and (.end_line | line) and .end_line >= .start_line;
+            def bandit_result:
+              closed(["check_id", "cwe", "line"])
+              and (.check_id | type == "string" and test("\\AB[0-9]{3}\\z"))
+              and (.cwe == null or (.cwe | whole(1; 99999))) and (.line | line);
+            # One entry for each covered file, 1 to 4 of them, each path once,
+            # and at most 2,000 results in all.
+            def files($statuses; good_result):
+              type == "array" and length >= 1 and length <= 4
+              and all(.[]; closed(["path", "results", "status"]) and (.path | wire_path)
+                and (.status | one_of($statuses))
+                and (.results | type == "array" and length <= 2000 and all(.[]; good_result)))
+              and ([.[].path] | length == (unique | length))
+              and ([.[].results | length] | add) <= 2000;
+            # The engine status that each error code of Bandit gives.
+            def bandit_status:
+              if . == "bandit_timeout" then "timeout"
+              elif one_of(["bandit_file_skipped", "bandit_file_not_scanned"]) then "incomplete"
+              elif one_of(["bandit_temp_invalid", "bandit_python_version", "bandit_venv_exists", "bandit_venv_failed",
+                "bandit_install_failed", "bandit_lock_incomplete", "bandit_version", "bandit_special_file",
+                "bandit_killed", "bandit_crashed", "bandit_internal_error", "bandit_output_invalid",
+                "bandit_exit_mismatch", "bandit_skipped_limit", "bandit_no_result"]) then "error"
+              else null end;
+            # skipped_count: at most skipped_files of verify/limits.json.
+            def cross_engine($status):
+              closed(["error_code", "files", "skipped_count"])
+              and if .error_code == null
+                then $status == "ok" and (.skipped_count | whole(0; 1000)) and (.files | files(["scanned"]; bandit_result))
+                else (.error_code | bandit_status) == $status and .skipped_count == null
+                  and (.files | files(["error"]; false)) end;
+            length == 1 and (.[0]
+              | closed(["bundle_sha256", "commit_sha", "cross_engine", "differential", "engines", "failure_code", "kind",
+                  "regression", "rescan", "scan_job_id", "verify_status", "version"])
+              and .version == 2
+              and .kind == "verify"
+              and .scan_job_id == env.SCAN_JOB_ID
+              and .commit_sha == env.COMMIT_SHA
+              and (.engines | type == "array" and length == 2
+                and all(.[]; closed(["engine", "status", "version"])
+                  and (.status | one_of(["ok", "error", "timeout", "incomplete", "not_run"])))
+                and [.[] | [.engine, .version]] == [["opengrep", "1.33.1"], ["bandit", "1.9.4"]])
+              and .differential == null and .regression == null
+              and (.engines[0].status as $opengrep | .engines[1].status as $bandit
+                | if .verify_status == "failed" then
+                    (.failure_code | one_of(["bundle_fetch_failed", "bundle_rejected", "apply_failed"]))
+                    and .bundle_sha256 == (if .failure_code == "bundle_fetch_failed" then null else env.BUNDLE_SHA256 end)
+                    and $opengrep == "not_run" and $bandit == "not_run" and .rescan == null and .cross_engine == null
+                  else
+                    .verify_status == "ok" and .failure_code == null and .bundle_sha256 == env.BUNDLE_SHA256
+                    and $opengrep != "not_run"
+                    and (.rescan | closed(["files"]) and (.files | files(["scanned", "not_scanned"]; rescan_result))
+                      and all(.files[]; .status == "scanned" or .results == [])
+                      and ($opengrep == "ok" or all(.files[]; .status == "not_scanned")))
+                    and if $bandit == "not_run" then .cross_engine == null
+                      else (.cross_engine | cross_engine($bandit))
+                        and [.cross_engine.files[].path] == [.rescan.files[].path] end
+                  end)
+              and all(.. | numbers; tostring | test("\\A(0|[1-9][0-9]*)\\z")))
+          ' "${file}" > /dev/null 2>&1 || fail "artifact_schema_invalid"
+
+          # The nonce comes from the dispatch event file, never from an input
+          # or env block (those are printed in the log). It is checked against
+          # its exact form before anything is printed, so a crafted value
+          # cannot inject a workflow command, then masked. The verify job's
+          # validate step explains the form. An exported variable of this name
+          # would stay exported when it is assigned.
+          unset nonce
+          nonce="$(jq -r -s 'if length == 1 then .[0].client_payload.nonce else empty end
+            | strings | select(test("\\A[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\\z"))' "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+          [[ -n "${nonce}" ]] || fail "nonce_invalid"
+          echo "::add-mask::${nonce}"
+          unset nonce
+
+          umask 077
+          body="${RUNNER_TEMP}/verifix-callback-body.json"
+          # Callback body v2, kind verify (ADR-0035 section 4.2). jq reads the
+          # nonce from the event file itself, so it is in no environment and on
+          # no command line.
+          EXPECTED_DIGEST="${expected_digest}" jq -c --slurpfile event "${GITHUB_EVENT_PATH}" '{
+            version: 2,
+            kind: "verify",
+            scan_job_id: env.SCAN_JOB_ID,
+            nonce: $event[0].client_payload.nonce,
+            commit_sha: env.COMMIT_SHA,
+            artifact_digest: env.EXPECTED_DIGEST,
+            bundle_sha256: .bundle_sha256,
+            verify_status: .verify_status,
+            failure_code: .failure_code,
+            engines: .engines,
+            rescan: .rescan,
+            cross_engine: .cross_engine,
+            differential: .differential,
+            regression: .regression
+          }' "${file}" > "${body}"
+          body_size="$(stat -c %s "${body}")"
+          (( body_size <= max_bytes )) || fail "callback_body_too_large"
+          echo "verifix: callback body ready, ${body_size} bytes"
+
+      # The same text as in scan.yml: change the two together.
+      - name: Send callback
+        id: send
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::verifix: $1"; exit 1; }
+          body="${RUNNER_TEMP}/verifix-callback-body.json"
+          resp="$(mktemp)"
+          hdrs="$(mktemp)"
+          trap 'rm -f "${body}" "${resp}" "${hdrs}"' EXIT
+          [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] \
+            || fail "id_token_unavailable"
+          # The request token is written into a curl config line below, so it
+          # must not contain a quote, backslash, whitespace or newline.
+          request_token_re='^[A-Za-z0-9._~+/=-]{1,8192}$'
+          [[ "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" =~ $request_token_re ]] || fail "id_token_request_token_malformed"
+          audience_q="$(jq -rn 'env.VERIFIX_OIDC_AUDIENCE | @uri')"
+          token_re='^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+          error_body_re='^\{"error":"[a-z_]{1,64}"\}$'
+          max_attempts=4
+          attempt=1
+          while :; do
+            # A fresh token for every attempt: each request carries an unseen
+            # jti and an iat inside the API's 300-second window. Credentials
+            # reach curl on stdin (--config -), never on its command line.
+            wait_s=0
+            token=""
+            if token_json="$(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+                  | curl --config - --silent --show-error --fail \
+                      --proto '=https' --tlsv1.2 \
+                      --connect-timeout 10 --max-time 20 \
+                      "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_q}")"; then
+              token="$(printf '%s' "${token_json}" | jq -r '.value | strings')"
+            fi
+            unset token_json
+            if [[ -n "${token}" ]]; then
+              # Checked before printing anything, then masked.
+              if [[ ! "${token}" =~ $token_re || "${#token}" -gt 8192 ]]; then
+                fail "oidc_token_malformed"
+              fi
+              echo "::add-mask::${token}"
+              set +e
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "${token}" \
+                | curl --config - --silent --show-error --fail-with-body \
+                    --proto '=https' --tlsv1.2 \
+                    --connect-timeout 10 --max-time 45 \
+                    -H 'Content-Type: application/json' \
+                    --data-binary "@${body}" \
+                    -D "${hdrs}" -o "${resp}" -w '%{http_code}' \
+                    "${VERIFIX_CALLBACK_URL}")"
+              rc=$?
+              set -e
+              unset token
+              if [[ "${rc}" -eq 0 && "${status}" == "202" ]]; then
+                echo "verifix: callback accepted (attempt ${attempt})"
+                exit 0
+              fi
+              if [[ "${status}" =~ ^5[0-9][0-9]$ ]]; then
+                echo "::warning::verifix: callback attempt ${attempt} got HTTP ${status}"
+                retry_after="$(grep -i '^retry-after:' "${hdrs}" | tail -n 1 | tr -d '\r' | cut -d ':' -f 2 | tr -d ' ' || true)"
+                if [[ "${retry_after}" =~ ^[0-9]{1,4}$ ]]; then
+                  # Base 10: a leading zero must not be read as octal.
+                  wait_s=$(( 10#${retry_after} ))
+                fi
+              elif [[ "${status}" == "000" ]]; then
+                echo "::warning::verifix: callback attempt ${attempt} network error (curl ${rc})"
+              else
+                # 4xx or an unexpected status: never retried. The API's
+                # error bodies are fixed codes; print one only in that form.
+                resp_text="$(head -c 256 "${resp}")"
+                if [[ "${resp_text}" =~ $error_body_re ]]; then
+                  fail "callback_refused HTTP ${status} ${resp_text}"
+                fi
+                fail "callback_refused HTTP ${status}"
+              fi
+            else
+              echo "::warning::verifix: OIDC token request failed (attempt ${attempt})"
+            fi
+            if (( attempt >= max_attempts )); then
+              fail "callback_failed_after_${max_attempts}_attempts"
+            fi
+            # Back off 5, 10, 20 s, or the server's Retry-After, capped at 30 s.
+            if (( wait_s == 0 )); then wait_s=$(( 5 * (1 << (attempt - 1)) )); fi
+            if (( wait_s > 30 )); then wait_s=30; fi
+            sleep "${wait_s}"
+            attempt=$(( attempt + 1 ))
+          done

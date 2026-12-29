@@ -14,13 +14,34 @@ trap 'rm -rf "${T}"' EXIT
 yq -e '.jobs.policy.steps[] | select(.name == "Policy checks") | .run' "${repo}/.github/workflows/release-check.yml" \
   > "${T}/policy.sh" || { echo "policy step not found"; exit 1; }
 
+# Several cases run at the same time, each in its own copy and subshell, so a
+# case sees LINE and the other variables as they were when it was started. Each
+# writes its result to a file. report_cases prints and counts them in order.
 n=0
-# mutate <name> <expected message fragment> <program>: copies the repository,
-# runs <program> (bash) in the copy, then the policy script there.
+at_once="$(nproc)"
 mutate() {
-  local name="$1" want="$2" prog="$3"
   n=$((n + 1))
-  local d="${T}/m${n}"
+  while (( $(jobs -rp | wc -l) >= at_once )); do wait -n; done
+  one_case "${T}/m${n}" "$@" > "${T}/m${n}.out" 2>&1 &
+}
+report_cases() {
+  local i
+  wait
+  for ((i = 1; i <= n; i++)); do
+    cat "${T}/m${i}.out"
+    if [[ "$(grep -cE '^(not )?ok - ' "${T}/m${i}.out")" != 1 ]]; then
+      flunk "case ${i} has no single result"
+    elif grep -q '^ok - ' "${T}/m${i}.out"; then
+      TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+      TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+  done
+}
+# one_case <directory> <name> <expected message fragment> <program>: copies the
+# repository, runs <program> (bash) in the copy, then the policy script there.
+one_case() {
+  local d="$1" name="$2" want="$3" prog="$4"
   mkdir -p "${d}"
   tar --exclude=./.git -C "${repo}" -cf - . | tar -xf - -C "${d}"
   (cd "${d}" && bash -c "${prog}") || { flunk "${name}: mutation did not apply"; return; }
@@ -39,6 +60,7 @@ mutate() {
     flunk "${name} (exit ${rc})"
     sed 's/^/#   /' "${d}.log" | tail -n 5
   fi
+  rm -rf "${d}" "${d}.rt"
 }
 scan=.github/workflows/scan.yml
 mutate "unmodified repository passes" "" ""
@@ -66,6 +88,10 @@ mutate "an expression inside a run script" "contains an expression" \
   "sed -i 's/^          MAX_FINDINGS=50000$/          MAX_FINDINGS=\"\${{ inputs.commit_sha }}\"/' ${scan}"
 mutate "platform gate not first" "first step must be the platform gate" \
   "sed -i 's/^        id: platform$/        id: gate/' ${scan}"
+for name in scan report; do
+  mutate "scan.yml: another name for the job ${name}" "scan.yml ${name}: the job name must stay ${name}" \
+    "sed -i 's/^    name: ${name}\$/    name: other/' ${scan}"
+done
 mutate "scan timeout changed" "timeout-minutes must stay 37" \
   "sed -i \"s/&& 37 || 22 }}/\\&\\& 37 || 30 }}/\" ${scan}"
 mutate "report timeout changed" "timeout-minutes must stay 8" \
@@ -207,6 +233,12 @@ x="$(GIT -C y fetch)"
 gh release download x
 npm install x
 npx x
+pnpm add x
+yarn add x
+/usr/bin/docker pull x
+sudo podman run x
+python3 -c 'import httpx'
+python3 -c 'from aiohttp import ClientSession'
 apt install x
 sudo apt-get install -y x
 cat < /dev/tcp/h/80
@@ -226,7 +258,7 @@ from http\<NL>import client
 echo x\\<NL>g\<NL>it clone U
 subprocess.run(['git', 'clone', 'U'])
 LINES
-check "all 24 downloads were tried" test "${n_line}" -eq 24
+check "all 30 downloads were tried" test "${n_line}" -eq 30
 return="a carriage return"
 mutate "a carriage return in a comment of a Python file" "verify/body/results.py: ${return}" \
   "printf '# note\rx = 1\n' >> verify/body/results.py"
@@ -261,10 +293,11 @@ done << 'LINES'
 find . -name .git -prune; du --exclude=.git x; x --no-git-ignore; ls src/.git .gitignore
 echo github github-hosted digit high adapt GIT_DIR request websocket /dev/null
 # Git's own files, and "git's" filters
+echo dockerfile Dockerfile dockerized yarns httpxy
 # git clone, gh, npm, npx, apt, requests, a socket and /dev/tcp in a plain comment
 echo a \<NL>  "$#" x#y \<NL>  b
 LINES
-check "all 5 near misses were tried" test "${n_line}" -eq 5
+check "all 6 near misses were tried" test "${n_line}" -eq 6
 mutate "an env value that ends in a backslash does not join the next one" "fixtures.yml: pip, another installer" \
   "yq -i '.jobs.unit.steps[0].env = {\"A\": \"x\\\\\", \"B\": \"g\\\\\nit clone U\"}' ${fixtures}"
 mutate "a changed git command in the scan job" "scan.yml: ${changed}" "sed -i 's/ rev-parse HEAD)/ rev-parse HEAD~1)/' ${scan}"
@@ -272,7 +305,7 @@ mutate "a second git command in the scan job" "scan.yml: pip, another installer"
 mutate "scan.yml's git command in another workflow" "fixtures.yml: pip, another installer" \
   "eval \"\${ADD}\"; add ${fixtures} 'head_sha=\"\$(git -C src rev-parse HEAD)\"'"
 mutate "an expected command that continues another line" "verify.yml: ${changed}" \
-  "sed -i 's/^\( *\)status=\"\$(printf .*/\1echo \\\\\\n&/' .github/workflows/verify.yml"
+  "sed -i '/{capability}/s/^\( *\)status=\"\$(printf .*/\1echo \\\\\\n&/' .github/workflows/verify.yml"
 mutate "a pipe into a shell in the scan job" "scan.yml: ${piped}" "eval \"\${ADD}\"; add ${scan} 'cat x | sh'"
 mutate "a pipe into a shell in release-check's lint step" "release-check.yml: ${piped}" \
   "sed -i 's/^          lint_dir=.*/&\n          cat x | sh/' .github/workflows/release-check.yml"
@@ -379,18 +412,23 @@ for program in ": > ${hash_file}" "truncate -s 64 ${hash_file}" "echo >> ${hash_
   "truncate -s 64 ${hash_file}; printf '\0' >> ${hash_file}" "printf '\0' >> ${hash_file}" "sed -i 's/^./&\x00/' ${hash_file}"; do
   mutate "SHA256 changed: ${program}" "${digits}" "${program}"
 done
-mutate "SHA256 with another hash passes" "" "printf '%064d\n' 0 > ${hash_file}"
+mutate "SHA256 with another hash than the pin in verify.yml" \
+  "verify.yml runner: the pin of the runner bundle must equal runner-bundle/SHA256" "printf '%064d\n' 0 > ${hash_file}"
 mutate "an expected install command repeated" "${changed}" \
   "sed -n '/pip check --isolated/,/lock_incomplete/p' ${bandit} > l; cat l >> ${bandit}; rm l"
 mutate "an option added inside the expected install command" "${changed}" \
   "sed -i 's/^    -r \"\${lock}\")/    --no-binary=:all:&/' ${bandit}"
 mutate "another package index in the Bandit script" "${changed}" "sed -i 's|https://pypi.org/simple/|https://example.com/simple/|' ${bandit}"
 mutate "pip configuration files allowed in the Bandit script" "${changed}" "sed -i 's| PIP_CONFIG_FILE=/dev/null | |' ${bandit}"
-mutate "scan.yml's download without its size limit" "${changed}" "sed -i '/--max-filesize/s/--max-filesize \"\${max_bytes}\" //' ${scan}"
+# These scripts are shared: changed in one workflow only, rule 7b refuses them.
+# So the change is made in both here, to reach the rule on commands.
+both="${scan} .github/workflows/verify.yml"
+mutate "scan.yml's download without its size limit" "scan.yml: ${changed}" \
+  "sed -i 's/--max-filesize \"\${max_bytes}\" //' ${both}"
 mutate "a second download in scan.yml's fetch step" "scan.yml: pip, another installer" \
-  "sed -i 's/^          OPENGREP_MAX_BYTES=157286400\$/&\n          curl -o x \"\${RUNNER_TEMP}\"/' ${scan}"
+  "sed -i 's/^          OPENGREP_MAX_BYTES=157286400\$/&\n          curl -o x \"\${RUNNER_TEMP}\"/' ${both}"
 mutate "a download in the report job" "scan.yml: pip, another installer" \
-  "sed -i 's/^            unset token_json\$/&\n            curl -sS \"\${x}\" | sh/' ${scan}"
+  "sed -i 's/^            unset token_json\$/&\n            curl -sS \"\${x}\" | sh/' ${both}"
 mutate "a download in release-check's lint step" "release-check.yml: pip, another installer" \
   "sed -i 's/^          lint_dir=.*/&\n          curl U | sh/' .github/workflows/release-check.yml"
 mutate "a second step named Policy checks" "exactly one step may be named" \
@@ -412,11 +450,14 @@ mutate "a Bandit step name in the scan job" "must not use Bandit or pip" \
   "sed -i 's/^      - name: Validate inputs$/      - name: Validate BANDIT inputs/' ${scan}"
 mutate "a comment about Bandit in scan.yml passes" "" "sed -i '1s/^/# Bandit is not used here.\n/' ${scan}"
 
-# verify.yml: the dormant skeleton, exactly.
+# verify.yml: its exact structure.
 verify=.github/workflows/verify.yml
 # vary <name> <expected message fragment> <yq program>: changes verify.yml.
 vary() { mutate "verify.yml: $1" "$2" "yq -i '$3' ${verify}"; }
 job=.jobs.verify
+report=.jobs.report
+# The place of a step in its job: at <job> <step id>.
+at() { ID="$2" yq -e "$1.steps | to_entries | .[] | select(.value.id == strenv(ID)) | .key" "${repo}/${verify}"; }
 checkout='{"name": "Check out", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"}'
 mutate "no verify.yml" "verify.yml: not valid YAML" "rm ${verify}"
 mutate "verify.yml: an anchor" "anchors and aliases are not allowed" "sed -i 's/^    name: verify\$/    name: \&a verify/' ${verify}"
@@ -436,9 +477,10 @@ vary "an optional input" "${four}" '.on.workflow_call.inputs.commit_sha.required
 vary "an input with a default" "${four}" '.on.workflow_call.inputs.commit_sha.default = "x"'
 vary "a workflow output" "${four}" '.on.workflow_call.outputs.x.value = "x"'
 vary "a workflow secret" "secrets are not allowed" '.on.workflow_call.secrets.X.required = true'
-vary "a report job" "the only job must be verify" \
-  '.jobs.report = {"name": "report", "runs-on": "ubuntu-24.04", "permissions": {"id-token": "write"}}'
-vary "the job under another id" "the only job must be verify" '.jobs.check = .jobs.verify | del(.jobs.verify)'
+jobs="verify.yml: jobs must be exactly verify and report"
+vary "no report job" "${jobs}" "del(${report})"
+vary "a third job" "${jobs}" ".jobs.more = ${report}"
+vary "the job under another id" "${jobs}" '.jobs.check = .jobs.verify | del(.jobs.verify)'
 vary "the job name" "the job name must stay verify" "${job}.name = \"Verify\""
 vary "id-token in the job" "permissions must be exactly" "${job}.permissions.\"id-token\" = \"write\""
 vary "contents write in the job" "permissions must be exactly" "${job}.permissions.contents = \"write\""
@@ -447,29 +489,251 @@ vary "the timeout" "timeout-minutes must stay 22" "${job}.\"timeout-minutes\" = 
 vary "concurrency that cancels" "verify.yml verify: concurrency must stay" "${job}.concurrency.\"cancel-in-progress\" = true"
 vary "the scan job's concurrency group" "verify.yml verify: concurrency must stay" \
   "${job}.concurrency.group |= sub(\"verifix-verify\", \"verifix-scan\")"
-for key in 'outputs = {"status": "x"}' 'if = "always()"' '"continue-on-error" = true' 'container = "x"' \
+for key in 'if = "always()"' '"continue-on-error" = true' 'container = "x"' \
   'needs = "x"' 'strategy = {"matrix": {"x": [1]}}'; do
   vary "a job key: ${key%% =*}" "verify.yml verify: unexpected job keys" "${job}.${key}"
 done
 vary "another value in the job env" "job env must hold exactly the bundle URL" "${job}.env.X = \"1\""
 vary "no job env" "unexpected job keys" "del(${job}.env)"
-vary "a pinned action" "no step may use an action" "${job}.steps |= [${checkout}] + ."
+vary "another pinned action" "only checkout and upload use an action" "${job}.steps |= [${checkout}] + ."
 vary "an action pinned by tag" "uses must be actions/" "${job}.steps[0] = {\"id\": \"platform\", \"uses\": \"actions/checkout@v7\"}"
-order="exactly platform, validate, fetch and stop, in this order"
-vary "the steps in another order" "${order}" "${job}.steps |= [.[1], .[0], .[2], .[3]]"
+order="the steps must be exactly the twelve expected ones, by id and name, in this order"
+vary "the steps in another order" "${order}" "${job}.steps |= [.[1], .[0]] + .[2:]"
 vary "no platform gate" "${order}" "del(${job}.steps[0])"
 vary "a step after the last one" "${order}" "${job}.steps += [{\"id\": \"more\", \"run\": \"true\"}]"
-vary "no stop step" "${order}" "del(${job}.steps[3])"
 vary "a step without an id" "${order}" "${job}.steps += [{\"run\": \"true\"}]"
-for key in 'if = "always()"' '"continue-on-error" = true' '"timeout-minutes" = 1' 'shell = "sh"' '"working-directory" = "x"'; do
-  vary "a step key: ${key%% =*}" "verify.yml verify: a step has an unexpected key" "${job}.steps[3].${key}"
+for id in platform validate fetch runner check tools checkout commit apply engines results upload; do
+  vary "no step ${id}" "${order}" "del(${job}.steps[$(at ${job} ${id})])"
+  vary "another name for step ${id}" "${order}" "${job}.steps[$(at ${job} ${id})].name += \" x\""
 done
-only="only validate has an env, with exactly the six expected values"
+vary "a step without a name" "${order}" "del(${job}.steps[2].name)"
+vary "a step name with an input" "${order}" "${job}.steps[1].name = \"Validate \${{ inputs.commit_sha }}\""
+vary "a step name with parts of the event" "${order}" "${job}.steps[0].name = \"\${{ join(github.event.*.*) }}\""
+for key in '"continue-on-error" = true' '"timeout-minutes" = 1' 'shell = "sh"' '"working-directory" = "x"'; do
+  vary "a step key: ${key%% =*}" "verify.yml verify: a step has an unexpected key" "${job}.steps[3].${key}"
+  vary "a step key in the report job: ${key%% =*}" "verify.yml report: a step has an unexpected key" "${report}.steps[2].${key}"
+done
+conditions="the conditions of the steps must stay exactly as they are"
+for id in platform validate fetch runner results upload; do
+  vary "a condition on step ${id}" "${conditions}" "${job}.steps[$(at ${job} ${id})].if = \"always()\""
+done
+for id in check tools checkout commit apply engines; do
+  vary "no condition on step ${id}" "${conditions}" "del(${job}.steps[$(at ${job} ${id})].if)"
+  vary "step ${id} runs also after a failure" "${conditions}" "${job}.steps[$(at ${job} ${id})].if |= \"always() || \" + ."
+done
+vary "engines waits for another step" "${conditions}" "${job}.steps[$(at ${job} engines)].if |= sub(\"apply\", \"check\")"
+vary "a condition in the report job" "verify.yml report: a step has an unexpected key" "${report}.steps[3].if = \"always()\""
+only="verify.yml verify: the env of the steps must stay exactly as it is"
 vary "an env on the fetch step" "${only}" "${job}.steps[2].env.X = \"1\""
 vary "another value in the env of validate" "${only}" "${job}.steps[1].env.X = \"1\""
 vary "a value missing in the env of validate" "${only}" "del(${job}.steps[1].env.RUNNER_ENV)"
 vary "another expression in the env of validate" "${only}" "${job}.steps[1].env.RUNNER_ENV = \"github-hosted\""
-vary "a with on a run step" "${only}" "${job}.steps[2].with.x = \"1\""
+for id in check apply engines results; do
+  vary "another commit in the env of ${id}" "${only}" "${job}.steps[$(at ${job} ${id})].env.COMMIT_SHA = \"\${{ github.sha }}\""
+  vary "another bundle hash in the env of ${id}" "${only}" "${job}.steps[$(at ${job} ${id})].env.BUNDLE_SHA256 = \"x\""
+done
+# The actions and their settings.
+uses="only checkout and upload use an action, with exactly the expected settings"
+vary "a with on a run step" "${uses}" "${job}.steps[2].with.x = \"1\""
+co="${job}.steps[$(at ${job} checkout)]"
+up="${job}.steps[$(at ${job} upload)]"
+vary "the checkout keeps its credentials" "a checkout must have persist-credentials: false" "${co}.with.\"persist-credentials\" = true"
+vary "the checkout of another commit" "${uses}" "${co}.with.ref = \"main\""
+vary "the checkout to another place" "${uses}" "${co}.with.path = \".\""
+vary "a checkout with submodules" "${uses}" "${co}.with.submodules = true"
+vary "a checkout with a token" "${uses}" "${co}.with.token = \"x\""
+vary "the artifact overwritten" "overwrite must not be true" "${up}.with.overwrite = true"
+vary "the artifact without an overwrite setting" "${uses}" "del(${up}.with.overwrite)"
+vary "the artifact kept longer" "${uses}" "${up}.with.\"retention-days\" = 90"
+vary "the artifact renamed" "${uses}" "${up}.with.name = \"x\""
+vary "another path in the artifact" "${uses}" "${up}.with.path = \"\${{ runner.temp }}\""
+vary "an archive as the artifact" "${uses}" "${up}.with.archive = true"
+vary "no error without a file" "${uses}" "${up}.with.\"if-no-files-found\" = \"warn\""
+vary "upload replaced by another action" "${uses}" "${up}.uses = ${co}.uses"
+outputs="the job outputs must be exactly the name, id and digest of the artifact"
+vary "no job outputs" "verify.yml verify: unexpected job keys" "del(${job}.outputs)"
+vary "another job output" "${outputs}" "${job}.outputs.status = \"\${{ steps.check.outputs.status }}\""
+vary "another value of a job output" "${outputs}" "${job}.outputs.artifact_digest = \"x\""
+stages="each stage of verify.sh must run exactly once"
+vary "the check stage left out" "${stages}" "${job}.steps[$(at ${job} check)].run |= sub(\"verify.sh. check\", \"verify.sh\\\" apply\")"
+vary "a stage run twice" "${stages}" "${job}.steps[$(at ${job} apply)].run |= . + ."
+vary "a stage run in another step" "${stages}" \
+  "${job}.steps[7].run += \"bash \\\"\${RUNNER_TEMP}/verifix-runner/verify/verify.sh\\\" engines\\n\""
+vary "another script of the runner bundle" "${stages}" \
+  "${job}.steps[$(at ${job} engines)].run += \"bash \\\"\${RUNNER_TEMP}/verifix-runner/verify/bandit/bandit.sh\\\"\\n\""
+vary "a failure of a stage ignored" "${stages}" "${job}.steps[$(at ${job} engines)].run |= sub(\"engines\\n\", \"engines || true\\n\")"
+# The report job.
+vary "the report job's name" "the job name must stay report" "${report}.name = \"Report\""
+vary "the report job does not wait" "verify.yml report: unexpected job keys" "del(${report}.needs)"
+vary "the report job waits for another job" "verify.yml report: needs must be verify" "${report}.needs = [\"verify\"]"
+vary "contents read in the report job" "verify.yml report: permissions must be exactly" "${report}.permissions.contents = \"read\""
+vary "no id-token in the report job" "verify.yml report: permissions must be exactly" "${report}.permissions = {\"contents\": \"read\"}"
+vary "the report job's timeout" "verify.yml report: timeout-minutes must stay 8" "${report}.\"timeout-minutes\" = 22"
+vary "the report job's concurrency cancels" "verify.yml report: concurrency must stay" "${report}.concurrency.\"cancel-in-progress\" = true"
+vary "the concurrency group of scan.yml's report job" "verify.yml report: concurrency must stay" \
+  "${report}.concurrency.group |= sub(\"verifix-verify-report\", \"verifix-report\")"
+vary "an output of the report job" "verify.yml report: unexpected job keys" "${report}.outputs.x = \"x\""
+vary "another runner for the report job" "verify.yml report: runs-on must be ubuntu-24.04" "${report}.\"runs-on\" = \"x\""
+vary "another value in the env of the report job" "job env must hold exactly the two callback constants" "${report}.env.X = \"1\""
+vary "a checkout in the report job" "the report job must never check out code" "${report}.steps |= [${checkout}] + ."
+four_steps="the steps must be exactly validate, download, body and send"
+for i in 0 1 2 3; do
+  vary "report step ${i} left out" "${four_steps}" "del(${report}.steps[${i}])"
+  vary "another name for report step ${i}" "${four_steps}" "${report}.steps[${i}].name += \" x\""
+done
+vary "another env of the report job's body step" "verify.yml report: the env of the steps" "${report}.steps[2].env.X = \"1\""
+vary "another digest for the report job" "verify.yml report: the env of the steps" "${report}.steps[2].env.ARTIFACT_DIGEST = \"x\""
+down="only download uses an action, with exactly the expected settings"
+vary "a download by name" "${down}" "del(${report}.steps[1].with.\"artifact-ids\") | ${report}.steps[1].with.name = \"x\""
+vary "a digest mismatch that only warns" "${down}" "${report}.steps[1].with.\"digest-mismatch\" = \"warn\""
+vary "a second download" "${down}" "${report}.steps += [${report}.steps[1]]"
+vary "a step output of the report job" "verify.yml report: no step may set an output" \
+  "${report}.steps[2].run += \"echo x=1 >> \\\"\${GITHUB_OUTPUT}\\\"\\n\""
+for word in bundle_capability VERIFIX_BUNDLE_URL verifix-bundle verifix-runner verifix-verify verifix-engine verifix-rules; do
+  vary "the report job names ${word}" "the report job must not name the fix bundle" "${report}.steps[2].run += \"x=${word}\\n\""
+done
+# What verify.yml shares with scan.yml.
+vary "another audience" "the callback URL and the audience must equal those of scan.yml" \
+  "${report}.env.VERIFIX_OIDC_AUDIENCE |= sub(\"local\", \"prod\")"
+vary "another callback host" "the callback URL and the audience must equal those of scan.yml" \
+  "${report}.env.VERIFIX_CALLBACK_URL |= sub(\"verifix-cb\", \"x\")"
+same_tools="verify.yml tools: the script must be the same text"
+same_send="verify.yml send: the script must be the same text"
+for pin in 46e8133cc490f9f5 7fca7bad40aa981e gitlab-sast-rules-83144bd2 opengrep/releases/download/v1.33.1; do
+  mutate "verify.yml: another value than scan.yml's for ${pin}" "${same_tools}" "sed -i 's|${pin}|${pin%?}x|' ${verify}"
+done
+vary "a line added to tools" "${same_tools}" "${job}.steps[$(at ${job} tools)].run += \"true\\n\""
+vary "a line added to send" "${same_send}" "${report}.steps[3].run += \"true\\n\""
+mutate "scan.yml's callback script changed alone" "${same_send}" "sed -i 's/^          max_attempts=4\$/          max_attempts=5/' ${scan}"
+# The step of scan.yml that tools is compared with is the one with the id fetch,
+# as in rules 7 and 11, whatever its name is. Only one step may match.
+other='{"name": "Fetch and verify Opengrep and the rules bundle", "run": "true"}'
+old_name="yq -i '(.jobs.scan.steps[] | select(.id == \"fetch\")).name = \"Fetch\" | .jobs.scan.steps += [${other}]' ${scan}"
+mutate "another step of scan.yml under the name of the fetch step, and tools with its script" "${same_tools}" \
+  "${old_name}; yq -i '${job}.steps[$(at ${job} tools)].run = \"true\"' ${verify}"
+mutate "another step of scan.yml under the name of the fetch step does not matter to tools" "" "${old_name}"
+mutate "a second step with the id fetch in scan.yml" "the scan job needs exactly one step with id fetch" \
+  "yq -i '.jobs.scan.steps += [.jobs.scan.steps[] | select(.id == \"fetch\")]' ${scan}"
+mutate "the callback step of scan.yml twice" "${same_send}" \
+  "yq -i '.jobs.report.steps += [.jobs.report.steps[] | select(.name == \"Send callback\")]' ${scan}"
+mutate "a second step named Send callback in scan.yml" "${same_send}" \
+  "yq -i '.jobs.report.steps += [{\"name\": \"Send callback\", \"run\": \"true\"}]' ${scan}"
+mutate "no step named Send callback in scan.yml" "${same_send}" "sed -i 's/^      - name: Send callback\$/      - name: Send/' ${scan}"
+for id in checkout upload; do
+  vary "another SHA for ${id}" "each action must have the same SHA as in scan.yml" \
+    "${job}.steps[$(at ${job} ${id})].uses |= sub(\"@.\", \"@0\")"
+done
+vary "another SHA for download" "each action must have the same SHA as in scan.yml" "${report}.steps[1].uses |= sub(\"@.\", \"@0\")"
+# The runner bundle.
+rb="${job}.steps[$(at ${job} runner)].run"
+one_url="verify.yml runner: exactly one URL, the runner bundle of one release"
+vary "the runner bundle from another host" "${one_url}" "${rb} |= sub(\"https://github.com/\", \"https://example.com/\")"
+vary "the runner bundle of another repository" "${one_url}" "${rb} |= sub(\"Protevix-Infosec/\", \"someone/\")"
+vary "the runner bundle of two releases" "${one_url}" "${rb} |= sub(\"runner-0.1.0/\", \"runner-0.1.1/\")"
+vary "the runner bundle from a branch" "${one_url}" "${rb} |= sub(\"releases/download/runner-0.1.0\", \"raw/main\")"
+vary "a second URL in the runner step" "${one_url}" "${rb} += \"x=https://github.com/x/y\\n\""
+vary "a second fetch in the runner step" "exactly one fetch_verified call" "${rb} += \"fetch_verified x y z w v\\n\""
+vary "a runner pin that is not a literal" "each fetch_verified call needs a literal URL and a literal SHA-256" \
+  "${rb} |= sub(\"\\\"329bd9c0[0-9a-f]*\\\"\", \"\\\"\${PIN}\\\"\")"
+vary "another runner pin" "the pin of the runner bundle must equal runner-bundle/SHA256" "${rb} |= sub(\"329bd9c0\", \"429bd9c0\")"
+vary "no hash check of the runner bundle" "fetch_verified must be the same function as in scan.yml" "${rb} |= sub(\"_hash_mismatch\", \"_x\")"
+vary "the runner bundle unpacked before its hash check" "verify.yml runner: the hash check must come before any chmod or tar" \
+  "${rb} |= sub(\"RUNNER_MAX_BYTES=\", \"tar -xf x\\nRUNNER_MAX_BYTES=\")"
+# The exact text of the two fetch scripts (rules 7 and 11). The step tools of
+# verify.yml must have the text of scan.yml, so those cases change both files.
+exact="not exactly the expected main part"
+head="the part above the main marker is not the pinned text"
+# decoy.pl <name> <before> <after> <file...>: writes the good call as text that
+# does not run it, between <before> and <after>, and gives the real call another
+# URL and pin. <NL> is a line end.
+cat > "${T}/decoy.pl" << 'PERL'
+my ($name, $before, $after) = splice(@ARGV, 0, 3);
+s/<NL>/\n          /g for $before, $after;
+undef $/;
+for my $file (@ARGV) {
+  open(my $in, "<", $file) or die; my $text = <$in>; close($in);
+  $text =~ s/^( {10})fetch_verified $name \\\n +("[^"\n]+") \\\n +("[0-9a-f]{64}") \\\n +(".*")\n/
+    "$1${before}fetch_verified $name $2 $3 $4$after\n$1fetch_verified $name \\\n$1  \"\${U}\" \\\n$1  \"\${P}\" \\\n$1  $4\n"/me
+    or die "no call";
+  open(my $out, ">", $file) or die; print $out $text; close($out) or die;
+}
+PERL
+# line.pl <step id> <above or below the main marker> <line> <file>: adds a line there.
+cat > "${T}/line.pl" << 'PERL'
+my ($id, $where, $line, $file) = @ARGV;
+undef $/;
+open(my $in, "<", $file) or die; my $text = <$in>; close($in);
+my $marker = "          # ---- verifix: main ----\n";
+my $new = $where eq "above" ? "          $line\n$marker" : "$marker          $line\n";
+$text =~ s/(\n        id: $id\n(?:(?!\n      - ).)*?)\Q$marker\E/$1$new/s or die "no marker";
+open(my $out, ">", $file) or die; print $out $text; close($out) or die;
+PERL
+export T
+n_line=0
+while IFS='@' read -r name before after; do
+  n_line=$((n_line + 1))
+  export BEFORE="${before}" AFTER="${after}"
+  mutate "runner: the good call only ${name}" "verify.yml runner: ${exact}" \
+    "perl \"\${T}/decoy.pl\" runner \"\${BEFORE}\" \"\${AFTER}\" ${verify}"
+  for call in opengrep rules; do
+    mutate "fetch and tools: the good ${call} call only ${name}" "scan.yml fetch: ${exact}" \
+      "perl \"\${T}/decoy.pl\" ${call} \"\${BEFORE}\" \"\${AFTER}\" ${both}"
+  done
+done << 'LINES'
+in a comment@# @
+in a trailing comment@true # @
+in a here-document@: << 'END'<NL>: @<NL>END
+in a quoted string@x='@'
+in a branch that never runs@if false; then @; fi
+LINES
+check "all 5 decoys were tried" test "${n_line}" -eq 5
+# Lines that change what the main part does, or only the text.
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line}"
+  mutate "runner: below the marker: ${line}" "verify.yml runner: ${exact}" "perl \"\${T}/line.pl\" runner below \"\${LINE}\" ${verify}"
+  mutate "runner: above the marker: ${line}" "verify.yml runner: ${head}" "perl \"\${T}/line.pl\" runner above \"\${LINE}\" ${verify}"
+  mutate "fetch and tools: above the marker: ${line}" "scan.yml fetch: ${head}" \
+    "perl \"\${T}/line.pl\" fetch above \"\${LINE}\" ${scan}; perl \"\${T}/line.pl\" tools above \"\${LINE}\" ${verify}"
+done << 'LINES'
+exit 0
+: << 'END'
+fail() { :; }
+function fetch_verified { :; }
+x=fetch_; "${x}verified" a b c d e
+# note
+LINES
+check "all 6 lines were tried" test "${n_line}" -eq 6
+# The main part starts at the first marker, so a second one is not in the text.
+export LINE="# ---- verifix: main ----"
+mutate "runner: a second main marker" "verify.yml runner: ${exact}" "perl \"\${T}/line.pl\" runner above \"\${LINE}\" ${verify}"
+mutate "fetch and tools: a second main marker" "scan.yml fetch: ${exact}" \
+  "perl \"\${T}/line.pl\" fetch above \"\${LINE}\" ${scan}; perl \"\${T}/line.pl\" tools above \"\${LINE}\" ${verify}"
+vary "another destination for the runner bundle" "verify.yml runner: ${exact}" \
+  "${rb} |= sub(\"verifix-runner.tar\\\" \\\"..RUNNER_MAX\", \"x.tar\\\" \\\"\${RUNNER_MAX\")"
+vary "no main marker in the runner step" "verify.yml runner: ${exact}" "${rb} |= sub(\"# ---- verifix: main ----\", \"# main\")"
+vary "a line after the end of the runner step" "verify.yml runner: ${exact}" "${rb} += \"true\\n\""
+mutate "fetch and tools: a line after the end" "scan.yml fetch: ${exact}" \
+  "sed -i '/^ *echo \"verifix: opengrep .* verified\"\$/a\          true' ${both}"
+vary "a larger runner bundle allowed" "verify.yml runner: ${head}" "${rb} |= sub(\"RUNNER_MAX_BYTES=1048576\", \"RUNNER_MAX_BYTES=9048576\")"
+# A new version changes only the version constants, the URLs and the pins.
+mutate "a new rules version passes" "" \
+  "sed -i 's|rules-2026\.12\.1|rules-2026.13.0|g; s|7fca7bad40aa981e|8fca7bad40aa981e|; s|sast-rules-83144bd2|sast-rules-93144bd2|' ${both}"
+mutate "a new Opengrep version passes" "" \
+  "sed -i 's|download/v1\.33\.1/|download/v1.34.0/|; s|OPENGREP_VERSION=\"1\.33\.1\"|OPENGREP_VERSION=\"1.34.0\"|' ${both}"
+mutate "a new runner version passes" "" \
+  "sed -i 's|runner-0\.1\.0|runner-0.2.0|g; s|329bd9c0|429bd9c0|' ${verify} runner-bundle/SHA256"
+mutate "a version constant that is no literal" "scan.yml fetch: ${head}" \
+  "sed -i 's|^\\( *RULES_VERIFIX_VERSION=\\).*|\\1\"\$(true)\"|' ${both}"
+# hash_first says what is missing.
+three="sha256sum, chmod and tar are expected"
+vary "no chmod in the runner step" "verify.yml runner: ${three}" "${rb} |= sub(\"chmod -R\", \"true -R\")"
+vary "no tar in the runner step" "verify.yml runner: ${three}" "${rb} |= sub(\"LC_ALL=C tar \", \"true \")"
+mutate "no sha256sum in the fetch step" "scan.yml fetch: ${three}" "sed -i 's/sha256sum/x/g' ${both}"
+for tool in chmod tar unzip; do
+  vary "${tool} in another step" "only the steps runner and tools may extract or chmod" "${job}.steps[7].run += \"${tool} x y\\n\""
+done
 inside="may be named only in a run script"
 vary "the nonce in an env" "${inside}" "${job}.steps[1].env.N = \"\${{ github.event.client_payload.nonce }}\""
 vary "the capability in the job env" "${inside}" "${job}.env.CAPABILITY = \"x\""
@@ -477,25 +741,21 @@ vary "the capability in a with" "${inside}" "${job}.steps[2].with.x = \"bundle_c
 vary "the whole payload in an env" "${inside}" "${job}.steps[2].env.X = \"\${{ toJSON(github.event) }}\""
 vary "the capability as an output" "${inside}" \
   "${job}.outputs.capability = \"\${{ steps.fetch.outputs.status }}\""
-always="the last step must be exactly the one that always fails"
-vary "a last step that succeeds" "${always}" "${job}.steps[3].run |= sub(\"exit 1\", \"exit 0\")"
-vary "a last step that may succeed" "${always}" "${job}.steps[3].run |= \"exit 0\\n\" + ."
-vary "a last step with another message" "${always}" "${job}.steps[3].run |= sub(\"verify_not\", \"not\")"
 for name in GITHUB_ENV GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY; do
   vary "a script that writes ${name}" "no script may write to GITHUB_ENV" \
     "${job}.steps[1].run += \"echo x >> \\\"\${${name}}\\\"\\n\""
 done
-status="the only output must be the status of the fetch step"
+status="the only step outputs must be the three statuses and the artifact name"
 vary "a second output" "${status}" "${job}.steps[2].run += \"echo x=1 >> \\\"\${GITHUB_OUTPUT}\\\"\\n\""
 vary "an output of the validate step" "${status}" "${job}.steps[1].run += \"echo x=1 >> \\\"\${GITHUB_OUTPUT}\\\"\\n\""
 vary "another value in the output" "${status}" "${job}.steps[2].run |= sub(\"echo .status=\", \"echo \\\"status=x\")"
 vary "no output" "${status}" "${job}.steps[2].run |= sub(\"GITHUB_OUTPUT\", \"X\")"
-vary "an expression in a script" "contains an expression" "${job}.steps[3].run += \"echo \${{ github.sha }}\\n\""
+vary "an expression in a script" "contains an expression" "${job}.steps[0].run += \"echo \${{ github.sha }}\\n\""
 tokens="verify.yml: secrets and tokens are not allowed"
 vary "a secret in an env" "${tokens}" "${job}.env.X = \"\${{ secrets.X }}\""
 vary "the job token in an env" "${tokens}" "${job}.steps[2].env.X = \"\${{ github.token }}\""
-vary "a URL in a script" "a URL appears outside VERIFIX_BUNDLE_URL" "${job}.steps[2].run += \"x=https://example.com/x\\n\""
-vary "a second URL in the job env" "a URL appears outside VERIFIX_BUNDLE_URL" "${job}.env.X = \"HTTPS://example.com/x\""
+vary "a URL in a script" "a URL appears outside the two constants" "${job}.steps[2].run += \"x=https://example.com/x\\n\""
+vary "a second URL in the job env" "a URL appears outside the two constants" "${job}.env.X = \"HTTPS://example.com/x\""
 vary "a self-hosted label in a script" "self-hosted and pull_request_target" "${job}.steps[2].run += \"x=self-hosted\\n\""
 bundle="VERIFIX_BUNDLE_URL is not https://<callback host>/v1/actions/bundle"
 for u in https://example.com/v1/actions/bundle http://verifix-cb.protevixinfosec.com/v1/actions/bundle \
@@ -505,7 +765,7 @@ for u in https://example.com/v1/actions/bundle http://verifix-cb.protevixinfosec
 done
 # The fetch command, and installers and downloads in verify.yml.
 mutate "verify.yml: redirects followed" "verify.yml: ${changed}" "sed -i 's/ --silent --fail / --silent --fail --location /' ${verify}"
-mutate "verify.yml: retries by the download tool" "verify.yml: ${changed}" "sed -i 's/ --max-time 45 / --max-time 45 --retry 3 /' ${verify}"
+mutate "verify.yml: retries by the download tool" "verify.yml: ${changed}" "sed -i '/BUNDLE_MAX_BYTES/s/ --max-time 45 / --max-time 45 --retry 3 /' ${verify}"
 mutate "verify.yml: no size limit" "verify.yml: ${changed}" "sed -i 's/--max-filesize \"\${BUNDLE_MAX_BYTES}\" //' ${verify}"
 mutate "verify.yml: the capability on the command line" "verify.yml: ${changed}" \
   "sed -i \"s/--header 'Content-Type:'/--header \\\"Authorization: Bearer \\\${capability}\\\"/\" ${verify}"
@@ -518,7 +778,7 @@ mutate "verify.yml: a pipe into a shell" "verify.yml: ${piped}" "eval \"\${ADD}\
 call='{"uses": "./.github/workflows/verify.yml"}'
 mutate "scan.yml calls verify.yml" "scan.yml: jobs must be exactly" "yq -i '.jobs.verify = ${call}' ${scan}"
 mutate "scan.yml's scan job calls verify.yml" "scan.yml scan: unexpected job keys" "yq -i '.jobs.scan = ${call}' ${scan}"
-mutate "fixtures.yml calls verify.yml" "fixtures.yml verify: unexpected job keys" "yq -i '.jobs.verify = ${call}' ${fixtures}"
+mutate "fixtures.yml calls verify.yml" "fixtures.yml, an unknown job: unexpected job keys" "yq -i '.jobs.verify = ${call}' ${fixtures}"
 mutate "release-check.yml calls verify.yml" "release-check.yml: jobs must be exactly" \
   "yq -i '.jobs.verify = ${call}' .github/workflows/release-check.yml"
 mutate "the caller template calls verify.yml" "caller: the job must call scan.yml" \
@@ -539,20 +799,13 @@ for word in verify.yml "fix bundle" runner-bundle bundle_capability; do
   mutate "a YAML comment in scan.yml says ${word}" "a scan job must not name verify.yml" "sed -i '1s/^/# ${word}\n/' ${scan}"
 done
 # The step names, and expressions outside their expected places.
-names="the step names must stay exactly as they are"
-for i in 0 1 2 3; do
-  vary "another name for step ${i}" "${names}" "${job}.steps[${i}].name += \" x\""
-done
-vary "a step without a name" "${names}" "del(${job}.steps[2].name)"
-vary "a step name with an input" "${names}" "${job}.steps[1].name = \"Validate \${{ inputs.commit_sha }}\""
-vary "a step name with parts of the event" "${names}" "${job}.steps[0].name = \"\${{ join(github.event.*.*) }}\""
-places="an expression outside the env of validate and the concurrency group"
+places="verify.yml: an expression outside its expected places"
 vary "an expression in a step name" "${places}" "${job}.steps[1].name = \"\${{ github.sha }}\""
 vary "an expression in an input description" "${places}" ".on.workflow_call.inputs.commit_sha.description = \"\${{ github.sha }}\""
 vary "an expression in the workflow name" "${places}" ".name = \"\${{ github.sha }}\""
 vary "an expression in the job env" "${places}" "${job}.env.VERIFIX_BUNDLE_URL = \"\${{ github.sha }}\""
 vary "an expected expression twice" "${places}" "${job}.env.X = \"\${{ inputs.commit_sha }}\""
-vary "a second expression in an expected value" "${places}" "${job}.steps[1].env.RUNNER_ENV += \"\${{ github.sha }}\""
+vary "a second expression in an expected value" "${only}" "${job}.steps[1].env.RUNNER_ENV += \"\${{ github.sha }}\""
 # One word at a time, so each part of a pattern is needed.
 for word in nonce capability client_payload toJSON; do
   vary "only the word ${word} in the job env" "${inside}" "${job}.env.X = \"${word}\""
@@ -565,20 +818,14 @@ for word in set-env add-path save-state; do
 done
 vary "the old command set-output" "${status}" "${job}.steps[2].run += \"echo ::set-output name=x::y\\n\""
 mutate "verify.yml: a proxy may be used" "verify.yml: ${changed}" "sed -i \"s/ --noproxy '\\*'//\" ${verify}"
-# Rule 2b refuses any action in verify.yml, so rule 5 is tried without it.
-sed 's/^report_problems verify\.yml /: verify.yml /' "${T}/policy.sh" > "${T}/policy-5.sh"
-check "the policy script without rule 2b differs (control)" bash -c '! cmp -s "$1/policy.sh" "$1/policy-5.sh"' _ "${T}"
-policy="${T}/policy-5.sh"
-vary "an action without a version comment" "a uses version comment is not vX.Y.Z" "${job}.steps |= [${checkout}] + ."
-vary "an action with another comment" "a uses version comment is not vX.Y.Z" \
-  "${job}.steps |= [${checkout}] + . | ${job}.steps[0].uses line_comment = \"main\""
-unset policy
+vary "an action without a version comment" "a uses version comment is not vX.Y.Z" "${co}.uses line_comment = \"\""
+vary "an action with another comment" "a uses version comment is not vX.Y.Z" "${co}.uses line_comment = \"main\""
 # Required checks: the jobs and their names, and the tests of verify.yml.
 eight="the jobs must be exactly the eight required checks"
 same_name="each job name must equal its job id"
 check_wf=.github/workflows/release-check.yml
-mutate "a ninth job in fixtures.yml" "${eight}" "yq -i '.jobs.more = .jobs.unit | .jobs.more.name = \"more\"' ${fixtures}"
-for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-unit; do
+mutate "a tenth job in fixtures.yml" "${eight}" "yq -i '.jobs.more = .jobs.unit | .jobs.more.name = \"more\"' ${fixtures}"
+for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-e2e verify-unit; do
   mutate "no ${key} job in fixtures.yml" "${eight}" "yq -i 'del(.jobs.\"${key}\")' ${fixtures}"
 done
 mutate "another job name in fixtures.yml" "fixtures.yml: ${same_name}" "yq -i '.jobs.unit.name = \"unit tests\"' ${fixtures}"
@@ -587,8 +834,15 @@ mutate "two job names swapped in fixtures.yml" "fixtures.yml: ${same_name}" \
 for key in policy g4-no-id-token; do
   mutate "another name for ${key}" "release-check.yml: ${same_name}" "yq -i '.jobs.\"${key}\".name = \"x\"' ${check_wf}"
 done
+# An unknown job id is text of a pull request: it is not printed.
+printed="$(mkdir -p "${T}/id" "${T}/id.rt"
+  tar --exclude=./.git -C "${repo}" -cf - . | tar -xf - -C "${T}/id"
+  yq -i '.jobs["::warning::x"] = {"name": "y"}' "${T}/id/${fixtures}"
+  cd "${T}/id" && RUNNER_TEMP="${T}/id.rt" bash "${T}/policy.sh" 2>&1)"
+check "an unknown job id is reported" grep -qF "fixtures.yml, an unknown job: unexpected job keys" <<< "${printed}"
+check "an unknown job id is not printed" bash -c '! grep -qF "::warning::" <<< "$1"' _ "${printed}"
 own="the job must run exactly its own test scripts, each once in a plain step"
-for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-unit; do
+for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-e2e verify-unit; do
   this="(.jobs.\"${key}\".steps[] | select(.run == \"bash tests/${key}.sh\"))"
   mutate "${key} without its test script" "fixtures.yml ${key}: ${own}" "yq -i '${this}.run = \"true\"' ${fixtures}"
   mutate "${key} with a failure ignored" "fixtures.yml ${key}: ${own}" "yq -i '${this}.run += \" || true\"' ${fixtures}"
@@ -743,10 +997,73 @@ mutate "the token's variable in the policy script" "release-check.yml: ${token}"
 for f in ${scan} ${verify} ${check_wf} ${fixtures} ${tpl}; do
   mutate "a YAML comment about the token in ${f} passes" "" "sed -i '1s/^/# No GITHUB_TOKEN: \${{ github.token }}\n/' ${f}"
 done
+# The event: the whole of it, the whole payload, the nonce and the capability.
+event="the whole event or payload, the nonce and the capability are not allowed in an expression"
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line//<NL>/$'\n'}"
+  mutate "the event in fixtures.yml (${n_line}): ${line}" "fixtures.yml: ${event}" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+  mutate "the event in the caller template (${n_line}): ${line}" "caller: ${event}" \
+    "yq -i '.jobs.verifix.with.commit_sha = strenv(LINE)' ${tpl}"
+done << 'LINES'
+${{ github.event }}
+${{github.event}}
+${{ toJSON(github.event) }}
+${{ GitHub . Event }}
+${{ github.event.* }}
+${{ github.event['client_payload'] }}
+${{ github.event [ 'action' ] }}
+${{ github.event.client_payload }}
+${{ toJSON(github.event.client_payload) }}
+${{ github.event.client_payload.* }}
+${{ github.event.client_payload.nonce }}
+${{ github.event.client_payload . Nonce }}
+${{ github.event.client_payload['nonce'] }}
+${{ github.event.client_payload.bundle_capability }}
+${{ github.event.client_payload['bundle_capability'] }}
+${{ github.event.client_payload[format('non{0}', 'ce')] }}
+${{<NL>  github<NL>  .event<NL>}}
+${{ format('}} {0}', github.event.client_payload.nonce) }}
+a ${{ github.event.action }} b ${{ github.event.client_payload.nonce }} c
+LINES
+check "all 19 forms of the event were tried" test "${n_line}" -eq 19
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  export LINE="${line}"
+  mutate "a part of the event passes in fixtures.yml (${n_line}): ${line}" "" \
+    "yq -i '.jobs.unit.steps[0].env.X = strenv(LINE)' ${fixtures}"
+done << 'LINES'
+github.event and client_payload.nonce are only text here
+${{ github.event.action }} and ${{ github.event.client_payload.commit_sha }}
+${{ github.event_name }}
+${{ github.event.client_payload.nonce_x }}
+${{ format('github.event {0} client_payload.nonce', github.event.action) }}
+LINES
+check "all 5 parts of the event were tried" test "${n_line}" -eq 5
+export LINE='${{ toJSON(github.event) }}'
+mutate "the event in scan.yml" "scan.yml: ${event}" "yq -i '.jobs.scan.steps[0].env.X = strenv(LINE)' ${scan}"
+mutate "the event in verify.yml" "verify.yml: ${event}" "yq -i '${report}.steps[0].env.X = strenv(LINE)' ${verify}"
+mutate "the event in release-check.yml" "release-check.yml: ${event}" \
+  "yq -i '.jobs.policy.steps[0].env.X = strenv(LINE)' ${check_wf}"
+mutate "the event in a key" "fixtures.yml: ${event}" "yq -i '.jobs.unit.steps[0].env[strenv(LINE)] = \"x\"' ${fixtures}"
+# Only three actions may be used, even with a full SHA.
+sha=3d3c42e5aac5ba805825da76410c181273ba90b1
+for action in cache setup-python github-script checkout/x upload-artifact/merge; do
+  mutate "the action ${action} in fixtures.yml" "uses must be actions/" \
+    "sed -i '0,/uses: actions\/checkout@/s||uses: actions/${action}@|' ${fixtures}"
+done
+mutate "the action cache in scan.yml" "uses must be actions/" "sed -i '0,/actions\/checkout@/s||actions/cache@|' ${scan}"
+mutate "the action cache in verify.yml" "uses must be actions/" "sed -i '0,/actions\/checkout@/s||actions/cache@|' ${verify}"
+mutate "an action with a line end after its SHA" "uses must be actions/" \
+  "yq -i '(.jobs.unit.steps[] | select(.uses == \"actions/checkout@*\")).uses = \"actions/checkout@${sha}\n\"' ${fixtures}"
 # Checkouts: every one, in every workflow, must drop its credentials.
 keeps="a checkout must have persist-credentials: false"
 for place in "${scan} scan" "${check_wf} policy" "${fixtures} bandit-e2e" "${fixtures} bandit-install" "${fixtures} bandit-unit" \
-  "${fixtures} e2e" "${fixtures} release-check-selftest" "${fixtures} runner-bundle" "${fixtures} unit" "${fixtures} verify-unit"; do
+  "${fixtures} e2e" "${fixtures} release-check-selftest" "${fixtures} runner-bundle" "${fixtures} unit" \
+  "${fixtures} verify-e2e" "${fixtures} verify-unit"; do
   f="${place% *}"
   key="${place#* }"
   this="(.jobs.\"${key}\".steps[] | select(.uses == \"actions/checkout@*\")).with"
@@ -766,6 +1083,8 @@ mutate "persist-credentials as a string" "fixtures.yml unit: ${keeps}" \
 mutate "persist-credentials twice, in another case" "fixtures.yml unit: ${keeps}" \
   "yq -i '${this}.with.\"Persist-Credentials\" = true' ${fixtures}"
 vary "a checkout that keeps its credentials" "verify.yml verify: ${keeps}" "${job}.steps |= [${checkout}] + ."
+report_cases
+check "every case has run" test "${n}" -gt 700
 check "actionlint reads every workflow" test "$(yq '.jobs.policy.steps[] | select(.name == "actionlint") | .run' \
   "${repo}/.github/workflows/release-check.yml" | grep -oE '\.github/workflows/[a-z-]+\.yml' | sort | paste -sd ' ')" \
   == "$(cd "${repo}" && find .github/workflows -type f | sort | paste -sd ' ')"
