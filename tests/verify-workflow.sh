@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Tests for the verify.yml step scripts. Runs the exact run: text from
 # .github/workflows/verify.yml (see lib.sh). Needs bash, jq, yq v4, coreutils,
-# curl, openssl and python3. No network: most fetch tests use a stub in place
-# of curl, and the last group runs the real curl against a TLS server on
-# 127.0.0.1.
+# curl, git, openssl and python3. No network: most tests use a stub in place of
+# curl, and one group runs the real curl against a TLS server on 127.0.0.1.
 #
-# The step scripts run with a PATH that holds only the tools listed below, so a
-# tool that this file does not know about fails the test. Each of them records
+# The tests of single steps come first. "The whole job" then runs both jobs
+# step by step (see job.sh), to show what follows from each failure: which one
+# is reported, and which one fails the job. tests/verify-e2e.sh does the same
+# with the real engines.
+#
+# In the tests of single steps the scripts run with a PATH that holds only the
+# tools listed below, so a tool that this file does not know about fails the
+# test. Each of them records
 # its arguments and environment, except sleep: for the step scripts that is a
 # stub which does not wait and records only its argument. The recorded text
 # shows whether the nonce or the capability was on a command line or in an
@@ -14,8 +19,8 @@
 # and must leave both empty.
 # That sees only tools found through PATH, and only files that are still there
 # at the end. So the first group reads the scripts themselves: every line that
-# touches the two secrets or the event file is listed here, and nothing in the
-# scripts gets around PATH.
+# touches the two secrets or the event file is listed here. Nothing in a script
+# gets around PATH, or the whole text of the script is pinned.
 #
 # Usage: bash tests/verify-workflow.sh   (from the repository root)
 set -uo pipefail
@@ -23,17 +28,23 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(dirname "${here}")"
 # shellcheck source=tests/lib.sh
 source "${here}/lib.sh"
+# shellcheck source=tests/job.sh
+source "${here}/job.sh"
 wf="${repo}/.github/workflows/verify.yml"
 T="$(mktemp -d)" || exit 1
 server_pid=""
-trap '[[ -z "${server_pid}" ]] || kill "${server_pid}" 2> /dev/null; rm -rf "${T}"' EXIT
+trap '[[ -z "${server_pid}" ]] || kill "${server_pid}" 2> /dev/null; chmod -R u+w "${T}" 2> /dev/null; rm -rf "${T}"' EXIT
 unset GITHUB_ENV GITHUB_OUTPUT GITHUB_EVENT_PATH ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 unset http_proxy https_proxy HTTPS_PROXY all_proxy ALL_PROXY
 export LC_ALL=C
 
-for id in platform validate fetch stop; do
+for id in platform validate fetch runner check commit apply engines results; do
   extract_step "${wf}" verify "${id}" "${T}/${id}.sh" || exit 1
 done
+for id in validate body send; do
+  extract_step "${wf}" report "${id}" "${T}/report-${id}.sh" || exit 1
+done
+split_step "${T}/runner.sh" "${T}/runner-lib.sh" "${T}/runner-main.sh" || exit 1
 split_step "${T}/fetch.sh" "${T}/fetch-lib.sh" "${T}/fetch-main.sh" || exit 1
 url="$(yq '.jobs.verify.env.VERIFIX_BUNDLE_URL' "${wf}")"
 max=1048576
@@ -61,6 +72,11 @@ cat > "${T}/bin/sleep" << 'STUB'
 echo "$*" >> "${VFX_DIR}/sleeps"
 STUB
 cp -r "${T}/bin" "${T}/bin-real"
+# Two more sets: for the runner bundle, and for the report job.
+cp -r "${T}/bin" "${T}/bin-runner"
+for tool in find tar chmod rmdir; do cp "${T}/recorder" "${T}/bin-runner/${tool}"; done
+cp -r "${T}/bin" "${T}/bin-report"
+for tool in find cmp grep tail tr head; do cp "${T}/recorder" "${T}/bin-report/${tool}"; done
 # The curl stub. Call N does what line N of the plan says:
 #   <status or none> <exit code> <body>
 # A body is "-" for no file, a file name, "raw:" and a file name to ignore the
@@ -98,7 +114,9 @@ esac
 if [[ "${status}" != "none" ]]; then printf '%s' "${status}"; fi
 exit "${rc}"
 STUB
-chmod 0755 "${T}"/bin/* "${T}"/bin-real/*
+cp "${T}/bin/curl" "${T}/bin-runner/curl"
+cp "${here}/fixtures/verify/curl-stub.sh" "${T}/bin-report/curl"
+chmod 0755 "${T}"/bin*/*
 
 # event <out> <jq program>: a repository_dispatch event, changed by <program>.
 event() {
@@ -135,17 +153,48 @@ step() {
     # shellcheck disable=SC2163 # the arguments are NAME=value pairs.
     if (( $# )); then export "$@"; fi
     exec /bin/bash --noprofile --norc -eo pipefail "${script}"
-  ) > "${D}/log" 2>&1
+  ) < /dev/null > "${D}/log" 2>&1
   RC=$?
   if [[ "$(cd "${D}/cwd" && find . -mindepth 1)" != "./home" ]]; then echo "${script##*/} in ${D##*/}" >> "${T}/dirty"; fi
 }
 # secrets_kept: apart from the event file, what curl read on stdin and the
 # add-mask lines, no file of the case holds the nonce or the capability.
 secrets_kept() {
-  ! { grep -raF --exclude=event.json --exclude='stdin.*' --exclude='req.*' -e "${nonce}" -e "${capability}" "${D}" \
-    | grep -avxF -e "${D}/log:::add-mask::${nonce}" -e "${D}/log:::add-mask::${capability}" | grep -q .; }
+  only_known 5 -xF -e "${D}/log:::add-mask::${nonce}" -e "${D}/log:::add-mask::${capability}" \
+    -raF --exclude=event.json --exclude='stdin.*' --exclude='req.*' -e "${nonce}" -e "${capability}" "${D}"
 }
 show() { sed 's/^/#   /' "${D}/log" | head -n 12; }
+
+echo "# The checks for leaked secrets see a leak (control)"
+# sees_leaks <check> <directory> <known file> <secret>: the check reads the
+# directory. It must fail for any other line with the secret, for very many of
+# them, and when a file cannot be read. (Root can read that file, and then
+# finds the secret in it.)
+sees_leaks() {
+  mkdir -p "$(dirname "$2/$3")"
+  check "$1: passes without a secret" "$1"
+  echo "::add-mask::$4" > "$2/$3"
+  check "$1: passes with the mask command" "$1"
+  echo "x $4 y" > "$2/leak"
+  check "$1: one leaked line" refuses "$1"
+  yes "x $4 y" | head -n 20000 > "$2/leak"
+  check "$1: 20000 leaked lines" refuses "$1"
+  echo "x $4 y" > "$2/leak"
+  chmod 000 "$2/leak"
+  check "$1: a file that cannot be read" refuses "$1"
+  rm -rf "$2"
+  check "$1: nothing to read" refuses "$1"
+}
+refuses() { ! "$@" 2> /dev/null; }
+new_case; sees_leaks secrets_kept "${D}" log "${nonce}"
+new_case; sees_leaks secrets_kept "${D}" log "${capability}"
+JOB="${T}/leak"; sees_leaks job_secrets_kept "${JOB}" verify/log/validate "${JOB_NONCE}"
+JOB="${T}/leak"; sees_leaks job_secrets_kept "${JOB}" verify/log/validate "${JOB_CAPABILITY}"
+echo x > "${T}/one-line"
+check "only_known: an error of the second grep" refuses only_known 2 -E '[' -F x "${T}/one-line"
+check "absent: nothing found" absent -F y "${T}/one-line"
+check "absent: a line found" refuses absent -F x "${T}/one-line"
+check "absent: a missing file" refuses absent -F y "${T}/no-file"
 
 echo "# What the scripts do with the nonce, the capability and the event file"
 # code <script>: its lines without indentation, comments and empty lines.
@@ -183,17 +232,49 @@ capability="$(payload_field bundle_capability '[A-Za-z0-9_-]{42}[AEIMQUYcgkosw04
 [[ -n "${capability}" ]] || fail "bundle_capability_invalid"
 unset capability
 LINES
+for id in platform runner check commit apply engines results; do
+  same_lines "${id} names no secret and does not read the event" "${T}/${id}.sh" < /dev/null
+done
+same_lines "report's validate uses the event only in the expected lines" "${T}/report-validate.sh" << 'LINES'
+' "${GITHUB_EVENT_PATH:-}" 2> /dev/null || true
+"${GITHUB_EVENT_PATH:-}" > /dev/null 2>&1 || fail "schema_version_invalid"
+LINES
+same_lines "report's body uses the nonce and the event only in the expected lines" "${T}/report-body.sh" << 'LINES'
+unset nonce
+nonce="$(jq -r -s 'if length == 1 then .[0].client_payload.nonce else empty end
+| strings | select(test("\\A[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\\z"))' "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+[[ -n "${nonce}" ]] || fail "nonce_invalid"
+echo "::add-mask::${nonce}"
+unset nonce
+EXPECTED_DIGEST="${expected_digest}" jq -c --slurpfile event "${GITHUB_EVENT_PATH}" '{
+nonce: $event[0].client_payload.nonce,
+LINES
 # No tool by an absolute path, no device but /dev/null, no tracing, and none of
 # the ways to export, rename or run a variable that the lists above would miss.
 around='(^|[^A-Za-z0-9_}])/[A-Za-z]|\b(eval|exec|export|declare|typeset|readonly|source|command|builtin|enable|hash|coproc|env|set|mapfile|read)\b|PATH=|\$\{!'
-for id in platform validate fetch; do
+for id in platform validate fetch runner report-validate; do
   check "${id} starts with set -euo pipefail" test "$(code "${T}/${id}.sh" | head -n 1)" == "set -euo pipefail"
-  code "${T}/${id}.sh" | tail -n +2 | sed 's|/dev/null||g' | grep -E "${around}" > "${T}/around"
+  code "${T}/${id}.sh" | tail -n +2 | sed 's|/dev/null||g; s|"https://github[^"]*"||; s| /proc/uptime > | |' \
+    | grep -vxF "local url_re='^https://github\.com/[A-Za-z0-9_.+/-]+\$'" | grep -E "${around}" > "${T}/around"
   check "${id} uses nothing that gets around the records" test ! -s "${T}/around"
 done
 for line in '/bin/true "${x}"' 'X=y /bin/true' '{ echo x > /dev/tcp/127.0.0.1/9; }' 'echo x > /tmp/y' 'set -x' 'export x' 'echo "${!x}"'; do
   check "that check sees: ${line}" grep -qE "${around}" <<< "${line}"
 done
+# The other steps start programs by a path or need words of that list, so their
+# whole text is pinned, comments included. Review a change to one of these
+# scripts line by line, then put its new hash here. tools and send are not in
+# either list: release-check compares them with scan.yml.
+while read -r id want; do
+  check "${id} is the reviewed script" test "$(sha256sum <<< "$(< "${T}/${id}.sh")")" == "${want}  -"
+done << 'HASHES'
+check d8772bed7bd07f2bdfd543e6faa19d448c024d7227029cb800474564edd17314
+commit 3f2333c5bf7a36994a2e2024cf71038e03bd72ef00f4b7165e7f93b5f84c90de
+apply fcf7f2b7cdfd2f1a490b43d275a1e565626c101c135b8594b5890f2aa6e3e255
+engines 4f94b911979e5cd853c9056c70cb4794c13845871abb27eddd0470ddb28f8883
+results dffb24b60daab00c66040cfe18b82c765a7022bea2404641841869985ac301fe
+report-body 6c71c656b8dfac48d0558be5e4ada95de39641761ea415396b54ceec87098c3f
+HASHES
 
 echo "# Platform"
 new_case
@@ -204,6 +285,16 @@ done
 step "${T}/platform.sh" RUNNER_OS=Linux RUNNER_ARCH=X64
 check "platform Linux:X64 accepted, with one fixed line" \
   test "${RC}" -eq 0 -a "$(cat "${D}/log")" == "verifix: runner is Linux X64"
+now="$(cut -d . -f 1 /proc/uptime)"
+start="$(cat "${D}/rt/verifix-job-start")"
+check "the start of the job is the whole seconds of /proc/uptime" \
+  bash -c '[[ "$1" =~ ^(0|[1-9][0-9]*)$ ]] && (( $1 <= $2 && $2 - $1 < 30 ))' _ "${start}" "${now}"
+check "it is the only file" test "$(ls -A "${D}/rt")" == "verifix-job-start"
+new_case
+step "${T}/platform.sh" RUNNER_OS=macOS RUNNER_ARCH=X64
+check "another platform leaves no start time" test -z "$(ls -A "${D}/rt")"
+step "${T}/platform.sh" RUNNER_OS=Linux RUNNER_ARCH=X64 "RUNNER_TEMP=${D}/none"
+check "a start time that cannot be written fails the step" test "${RC}" -ne 0
 
 echo "# Validate: accepted"
 # accepted <name> <jq program> [NAME=value...]: the log is exactly the two
@@ -461,11 +552,11 @@ check "curl gets exactly the expected arguments" \
 check "the download goes to a work directory in RUNNER_TEMP" \
   bash -c '[[ "$1" == "$2"/rt/verifix-fetch.*/download ]]' _ "${out_file}" "${D}"
 check "the capability and the nonce are in no process environment" \
-  bash -c '! grep -qaF -e "$1" -e "$2" "$3/env.1" "$3/record"' _ "${nonce}" "${capability}" "${D}"
+  absent -aF -e "${nonce}" -e "${capability}" "${D}/env.1" "${D}/record"
 new_case; event "${D}/event.json" .; echo "${good}" > "${D}/plan"
 step "${T}/fetch.sh" capability=preset "SSLKEYLOGFILE=${D}/keys"
 fetched "names that are already exported stay out of every environment" ok 1 ""
-check "SSLKEYLOGFILE does not reach curl" bash -c '! grep -qaF SSLKEYLOGFILE "$1"' _ "${D}/env.1"
+check "SSLKEYLOGFILE does not reach curl" absent -aF SSLKEYLOGFILE "${D}/env.1"
 
 for first in "000 7 -" "404 0 ${T}/body" "500 0 ${T}/body" "502 0 ${T}/body" "503 0 ${T}/body" "599 0 ${T}/body"; do
   s="${first%% *}"
@@ -684,11 +775,673 @@ new_case; event "${D}/event.json" .; real "VERIFIX_BUNDLE_URL=http://${host}/v1/
 fetched "real curl: plain http is refused" bundle_fetch_failed 4 "2 5 8"
 check "real curl: no connection was made" test ! -e "${D}/connections"
 
-echo "# Stop"
-new_case
-step "${T}/stop.sh"
-check "the last step always fails, with one fixed line" \
-  test "${RC}" -ne 0 -a "$(cat "${D}/log")" == "::error::verifix: verify_not_available"
-check "it is the last step" test "$(yq '.jobs.verify.steps[-1].id' "${wf}")" == "stop"
+echo "# The runner bundle"
+bash "${repo}/runner-bundle/build.sh" "${T}/runner.tar" > "${T}/build.log" 2>&1 || { cat "${T}/build.log"; exit 1; }
+pin="$(grep -oE '^  "[0-9a-f]{64}"' "${T}/runner-main.sh" | tr -d ' "')"
+check "the pin is the hash of the bundle that this repository builds" \
+  test "$(sha256sum "${T}/runner.tar" | cut -d ' ' -f 1)" == "${pin}"
+# runner <plan line>: the whole step.
+runner() {
+  new_case
+  printf '%s\n' "$@" > "${D}/plan"
+  step "${T}/runner.sh" "PATH=${T}/bin-runner"
+}
+# no_runner <name> <code>: the step failed with this code and unpacked nothing.
+no_runner() {
+  if [[ -e "${D}/rt/verifix-runner" ]] || grep -qaF "CALL tar" "${D}/record"; then
+    flunk "$1: something was unpacked"
+  else
+    expect_code "$1" "$2" "${D}/log" "${RC}"
+  fi
+}
+runner "none 0 ${T}/runner.tar"
+check "the published bundle is accepted" test "${RC}" -eq 0 -a "$(cat "${D}/log")" == $'VFXSTDERR_CANARY\nverifix: runner bundle verified'
+if [[ "${RC}" -ne 0 ]]; then show; fi
+bash -c 'cd "$1" && find . -type f | sort' _ "${D}/rt/verifix-runner" > "${T}/unpacked"
+check "it has exactly the files of build.sh" test "$(cat "${T}/unpacked")" == \
+  "$(sed -n '/^FILES=(/,/^)/p' "${repo}/runner-bundle/build.sh" | sed '1d;$d;s|^ *|./|' | sort)"
+same=yes
+while IFS= read -r f; do cmp -s "${D}/rt/verifix-runner/${f}" "${repo}/${f}" || same=no; done < "${T}/unpacked"
+check "each file is the one of this repository" test "${same}" == yes
+check "the recorder saw tar (control)" grep -qaF "CALL tar" "${D}/record"
+check "nothing in it can be written" test -z "$(find "${D}/rt/verifix-runner" -perm /222 -print -quit)"
+mapfile -d '' -t argv < "${D}/argv.1"
+check "the URL is the release asset" test "${argv[-1]}" == \
+  "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.1.0/verifix-runner-0.1.0.tar"
+check "the download has a size limit, and TLS on every redirect" bash -c \
+  '[[ " $1 " == *" --max-filesize 1048576 "* && " $1 " == *" --proto =https --proto-redir =https --tlsv1.2 "* ]]' _ "${argv[*]}"
+cp "${T}/runner.tar" "${T}/changed.tar"
+printf 'x' | dd of="${T}/changed.tar" bs=1 seek=600 conv=notrunc 2> /dev/null
+runner "none 0 ${T}/changed.tar"; no_runner "one byte changed" runner_hash_mismatch
+head -c 1000 "${T}/runner.tar" > "${T}/cut.tar"
+runner "none 0 ${T}/cut.tar"; no_runner "a cut file" runner_hash_mismatch
+runner "none 0 ${T}/empty"; no_runner "an empty file" runner_hash_mismatch
+runner "none 22 -"; no_runner "a failed download" runner_download_failed
+runner "none 0 -"; no_runner "no file" runner_download_failed
+runner "none 0 link:${T}/runner.tar"; no_runner "a link in place of the file" runner_download_failed
+runner "none 0 raw:${T}/exact"; no_runner "exactly 1048576 bytes of something else" runner_hash_mismatch
+runner "none 0 ${T}/over"; no_runner "1048577 bytes, stopped by curl" runner_download_failed
+runner "none 0 raw:${T}/over"; no_runner "1048577 bytes that curl let through" runner_too_large
+new_case; echo "none 0 ${T}/runner.tar" > "${D}/plan"; : > "${D}/rt/verifix-runner.tar"
+step "${T}/runner.sh" "PATH=${T}/bin-runner"; no_runner "the file is already there" runner_dest_exists
+new_case; echo "none 0 ${T}/runner.tar" > "${D}/plan"; mkdir "${D}/rt/verifix-runner"
+step "${T}/runner.sh" "PATH=${T}/bin-runner"
+expect_code "the directory is already there" runner_dest_exists "${D}/log" "${RC}"
+# unpack <tar>: the function alone, for archives that the pin would refuse.
+unpack() {
+  new_case
+  printf 'source "%s"\nextract_runner "%s" "%s"\n' "${T}/runner-lib.sh" "$1" "${D}/rt/verifix-runner" > "${D}/unpack.sh"
+  step "${D}/unpack.sh" "PATH=${T}/bin-runner"
+}
+mkdir -p "${T}/tree/verify"
+ln -s /etc/passwd "${T}/tree/verify/link"
+echo x > "${T}/tree/verify/verify.sh"
+tar -C "${T}/tree" -cf "${T}/link.tar" verify
+unpack "${T}/link.tar"; expect_code "an archive with a link" runner_archive_entry_type "${D}/log" "${RC}"
+rm "${T}/tree/verify/link" "${T}/tree/verify/verify.sh"
+tar -C "${T}/tree" -cf "${T}/none.tar" verify
+unpack "${T}/none.tar"; expect_code "an archive without verify.sh" runner_archive_layout "${D}/log" "${RC}"
+unpack "${T}/body"; expect_code "a file that is no archive" runner_archive_extract "${D}/log" "${RC}"
+
+echo "# The stages of verify.sh: what a step makes of them"
+# stage <step> <text of a verify.sh>: the step with that script in the bundle.
+stage() {
+  new_case
+  mkdir -p "${D}/rt/verifix-runner/verify" "${D}/rt/verifix-verify" "${D}/rt/verifix-out"
+  printf 'state="${RUNNER_TEMP}/verifix-verify"\nout="${RUNNER_TEMP}/verifix-out"\necho "stage $*"\n%s\n' "$2" \
+    > "${D}/rt/verifix-runner/verify/verify.sh"
+  step "${T}/$1.sh" "PATH=${T}/bin:/usr/bin:/bin" GITHUB_RUN_ATTEMPT=3 "BUNDLE_SHA256=${body_sha}"
+}
+for pair in check:checked apply:applied; do
+  id="${pair%:*}"
+  marker="${pair#*:}"
+  stage "${id}" "echo ok > \"\${state}/${marker}\""
+  check "${id}: ${marker} means ok" test "${RC}:$(cat "${D}/output"):$(cat "${D}/log")" == "0:status=ok:stage ${id}"
+  for script in 'true' 'echo x > "${state}/failure"' "echo ok > \"\${state}/${marker}\"; echo x > \"\${state}/failure\"" \
+    "mkdir \"\${state}/${marker}\""; do
+    stage "${id}" "${script}"
+    check "${id}: failed after: ${script}" test "${RC}:$(cat "${D}/output")" == "0:status=failed"
+  done
+  stage "${id}" "echo ok > \"\${state}/${marker}\"; exit 1"
+  check "${id}: a fault of the script fails the step, without a status" test "${RC}:$(cat "${D}/output")" == "1:"
+done
+stage engines true
+check "engines: no output" test "${RC}:$(cat "${D}/output"):$(cat "${D}/log")" == "0::stage engines"
+stage engines 'exit 1'
+check "engines: a fault of the script fails the step" test "${RC}" -eq 1
+name=verifix-results-3.json
+# results_of <size>: a results file of this size.
+results_of() { stage results "truncate -s $1 \"\${out}/${name}\""; }
+for size in 1 2097152; do
+  results_of "${size}"
+  check "results: ${size} bytes are accepted" test "${RC}:$(cat "${D}/output")" == "0:artifact_name=${name}"
+done
+for size in 0 2097153; do
+  results_of "${size}"
+  expect_code "results: ${size} bytes are refused" results_size_invalid "${D}/log" "${RC}"
+  check "results: no artifact name then" test ! -s "${D}/output"
+done
+stage results true; expect_code "results: no file" results_missing "${D}/log" "${RC}"
+stage results "echo x > \"\${out}/x\"; ln -s x \"\${out}/${name}\""
+expect_code "results: a link in place of the file" results_missing "${D}/log" "${RC}"
+stage results "echo x > \"\${out}/verifix-results-1.json\""
+expect_code "results: the file of another attempt" results_missing "${D}/log" "${RC}"
+stage results "echo x > \"\${out}/${name}\"; exit 1"
+check "results: a fault of the script fails the step" test "${RC}:$(cat "${D}/output")" == "1:"
+
+echo "# The commit and the size caps"
+mkdir "${T}/seed"
+echo x > "${T}/seed/a.txt"
+git -c init.defaultBranch=main init -q "${T}/seed"
+git -C "${T}/seed" add -A
+git -C "${T}/seed" -c user.name=x -c user.email=x@example.invalid commit -q -m x
+seed="$(git -C "${T}/seed" rev-parse HEAD)"
+# tree: a new case with that repository as the checkout, in W.
+tree() { new_case; W="${D}/ws"; mkdir "${W}"; cp -r "${T}/seed" "${W}/original"; }
+# commit_step [NAME=value...]: this step reads the checkout from its directory.
+commit_step() {
+  (cd "${W}" && env PATH=/usr/bin:/bin "COMMIT_SHA=${seed}" "$@" bash --noprofile --norc -eo pipefail "${T}/commit.sh") > "${D}/log" 2>&1
+  RC=$?
+}
+bytes() { du -s -b --exclude=.git "${W}/original" | cut -f 1; }
+tree; commit_step
+check "the dispatched commit is accepted" \
+  test "${RC}" -eq 0 -a "$(cat "${D}/log")" == "verifix: commit verified, 1 files, $(bytes) bytes"
+commit_step "COMMIT_SHA=${commit}"; expect_code "another commit" checkout_head_mismatch "${D}/log" "${RC}"
+rm -rf "${W}/original"; commit_step
+check "no checkout fails the step" test "${RC}" -ne 0
+tree; (cd "${W}/original" && mkdir d && seq 9998 | sed 's|^|d/|' | xargs touch && ln -s nowhere d/link)
+commit_step; check "10000 files are accepted, links and empty files count" test "${RC}" -eq 0
+touch "${W}/original/one-more"; commit_step
+expect_code "10001 files" unsupported_too_many_files "${D}/log" "${RC}"
+tree; : > "${W}/original/big"; truncate -s "$((200000000 - $(bytes)))" "${W}/original/big"
+check "the next tree has 200000000 bytes (control)" test "$(bytes)" -eq 200000000
+commit_step; check "200000000 bytes are accepted" test "${RC}" -eq 0
+truncate -s +1 "${W}/original/big"; commit_step
+expect_code "200000001 bytes" unsupported_too_large "${D}/log" "${RC}"
+scan_caps="$(yq '.jobs.scan.steps[].run' "${repo}/.github/workflows/scan.yml" | grep -E '^max_(files|bytes)=')"
+check "the caps are those of scan.yml" test "$(grep -E '^max_(files|bytes)=' "${T}/commit.sh")" == "${scan_caps}"
+check "the caps are those of the fix bundle's tree" test "${scan_caps}" == \
+  "$(jq -r '"max_files=\(.tree_files)\nmax_bytes=\(.tree_bytes)"' "${repo}/verify/bundle/limits.json")"
+check "scan.yml counts them in the same way" test "$(grep -E '^(files|bytes)=' "${T}/commit.sh")" == \
+  "$(yq '.jobs.scan.steps[].run' "${repo}/.github/workflows/scan.yml" | grep -E '^(files|bytes)="\$\((find|du) ' | sed 's/\bsrc\b/original/g')"
+
+echo "# The whole job: what is reported, and what fails the job"
+JOB_ORIGIN="${T}/origin"
+mkdir -p "${JOB_ORIGIN}/pkg"
+printf 'import db\n\n\ndef run(x):\n    db.run(x)\n' > "${JOB_ORIGIN}/a.py"
+echo 'y = 1' > "${JOB_ORIGIN}/pkg/b.py"
+echo 'z = 1' > "${JOB_ORIGIN}/VFXCANARY.py"
+git -c init.defaultBranch=main init -q "${JOB_ORIGIN}"
+git -C "${JOB_ORIGIN}" config uploadpack.allowAnySHA1InWant true
+git -C "${JOB_ORIGIN}" add -A
+git -C "${JOB_ORIGIN}" -c user.name=x -c user.email=x@example.invalid commit -q -m x
+head_sha="$(git -C "${JOB_ORIGIN}" rev-parse HEAD)"
+sed 's/run(x)$/run("?", x)/' "${JOB_ORIGIN}/a.py" > "${T}/fixed.py"
+fix_bundle "${JOB_ORIGIN}" a.py "${T}/fixed.py" none "${T}/fix.none"
+fix_bundle "${JOB_ORIGIN}" a.py "${T}/fixed.py" bandit "${T}/fix.bandit"
+# In place of the step tools: an engine that is a stub, and the ids of the rules.
+cat > "${T}/tools.sh" << 'STUB'
+mkdir -p "${RUNNER_TEMP}/verifix-engine" "${RUNNER_TEMP}/verifix-rules/rules" "${RUNNER_TEMP}/verifix-rules/meta"
+cp "VFXHERE/fixtures/verify/opengrep-stub.sh" "${RUNNER_TEMP}/verifix-engine/opengrep"
+chmod 0755 "${RUNNER_TEMP}/verifix-engine/opengrep"
+cp "${VFX_NET}/mode" "${RUNNER_TEMP}/verifix-engine/mode"
+echo '{"rules":[{"id":"verifix-python-sql-format"},{"id":"python_exec_rule-subprocess-popen-shell-true"}]}' \
+  > "${RUNNER_TEMP}/verifix-rules/meta/rule-index.json"
+STUB
+sed -i "s|VFXHERE|${here}|" "${T}/tools.sh"
+n_job=0
+# job <engine mode> <bundle> [jq program for the event]: a new job.
+job() {
+  n_job=$((n_job + 1))
+  new_job "${T}/job${n_job}" || exit 1
+  cp "${T}/runner.tar" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+  echo "$1" > "${JOB}/net/mode"
+  REPLACE[tools]="${T}/tools.sh"
+  job_event "${head_sha}" "$2" "${3:-.}"
+}
+early="platform validate fetch runner"
+checked="${early} check tools checkout commit apply"
+whole="${checked} engines results upload"
+# reports <name> <steps that run> <jq condition on the body>: the verify job
+# succeeds after exactly these steps, and report sends a body like this.
+reports() {
+  local ran
+  run_job verify
+  ran="${RAN}"
+  if [[ -n "${FAILED}" ]]; then flunk "$1: verify failed in ${FAILED}"; show_job; return; fi
+  run_job report
+  if [[ "${ran}" == "$2" && -z "${FAILED}" && "$(wc -l < "${JOB}/net/callback.calls")" -eq 1 ]] \
+    && body_agrees "${JOB}/net/callback.body.1" && jq -e "$3" "${JOB}/net/callback.body.1" > /dev/null \
+    && job_secrets_kept && absent -r VFXCANARY "${JOB}/net/callback.body.1" "${JOB}"/*/log; then
+    pass "$1"
+  else
+    flunk "$1 (ran ${ran}; report failed ${FAILED})"
+    show_job
+    jq -c . "${JOB}/net/callback.body.1" 2> /dev/null | sed 's/^/#   /'
+  fi
+}
+not_run='.verify_status == "failed" and [.engines[].status] == ["not_run", "not_run"]'
+job clean "${T}/fix.none"
+reports "a fix that applies, and an engine that finds nothing" "${whole}" \
+  '.verify_status == "ok" and [.engines[].status] == ["ok", "not_run"]
+   and .rescan.files == [{path: "a.py", status: "scanned", results: []}]'
+check "the engine read the patched tree" cmp "${JOB}/verify/ws/patched/a.py" "${T}/fixed.py"
+job findings "${T}/fix.none"
+reports "a fix that leaves findings" "${whole}" '.engines[0].status == "ok" and (.rescan.files[0].results | length) == 2'
+echo 'y = 2' > "${T}/fixed-b.py"
+fix_bundle "${JOB_ORIGIN}" pkg/b.py "${T}/fixed-b.py" none "${T}/fix.b"
+job not-scanned "${T}/fix.b"
+reports "a covered file that the engine does not list is reported as not scanned" "${whole}" \
+  '.rescan.files == [{path: "pkg/b.py", status: "not_scanned", results: []}]'
+for case in "crash error" "other-version error" "warning incomplete"; do
+  job "${case% *}" "${T}/fix.none"
+  reports "an engine with the mode ${case% *} is reported, never as clean" "${whole}" \
+    ".engines[0].status == \"${case#* }\" and all(.rescan.files[]; .status == \"not_scanned\")"
+done
+job clean "${T}/fix.none"; rm "${JOB}/net/bundle"
+reports "a bundle that does not arrive" "${early} results upload" "${not_run} and .failure_code == \"bundle_fetch_failed\""
+job clean "${T}/fix.none" '.client_payload.bundle_sha256 = "0" * 64'
+reports "a bundle that is not the dispatched one" "${early} results upload" "${not_run} and .failure_code == \"bundle_fetch_failed\""
+job clean "${T}/body"
+reports "a bundle that breaks the format" "${early} check results upload" "${not_run} and .failure_code == \"bundle_rejected\""
+jq -c '.commit_sha = "f" * 40' "${T}/fix.none" > "${T}/fix.commit"
+job clean "${T}/fix.commit"
+reports "a bundle for another commit" "${early} check results upload" "${not_run} and .failure_code == \"bundle_rejected\""
+jq -c '.source_files[0].blob_sha = "f" * 40' "${T}/fix.none" > "${T}/fix.blob"
+job clean "${T}/fix.blob"
+reports "a bundle for another version of a file" "${checked} results upload" "${not_run} and .failure_code == \"apply_failed\""
+jq -c '.source_files[0].path = "gone.py" | .covered_files = ["gone.py"]' "${T}/fix.none" > "${T}/fix.gone"
+job clean "${T}/fix.gone"
+reports "a bundle for a file that is not there" "${checked} results upload" "${not_run} and .failure_code == \"apply_failed\""
+# No time left: both engines are a timeout, and Bandit is not even installed.
+job clean "${T}/fix.bandit"
+before_engines() { echo 0 > "${JOB}/verify/rt/verifix-job-start"; }
+if (( $(cut -d . -f 1 /proc/uptime) > 1300 )); then
+  late="with a start time long ago"
+else
+  before_engines() { rm "${JOB}/verify/rt/verifix-job-start"; }
+  late="without a start time"
+fi
+reports "no time left, ${late}" "${whole}" '[.engines[].status] == ["timeout", "timeout"]
+  and .cross_engine.error_code == "bandit_timeout" and all(.rescan.files[], .cross_engine.files[]; .status != "scanned")'
+unset -f before_engines
+
+# fails <name> <step> <code>: the verify job fails there, and nothing after it
+# runs, so there is no artifact and no job output.
+fails() { run_job verify; job_failed_with "$@"; }
+job clean "${T}/fix.none"; rm "${JOB}/net/files/verifix-runner-0.1.0.tar"
+fails "no runner bundle fails the job" runner runner_download_failed
+job clean "${T}/fix.none"; cp "${T}/changed.tar" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+fails "another runner bundle fails the job" runner runner_hash_mismatch
+job clean "${T}/fix.none"; rm "${JOB}/net/bundle" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+fails "no runner bundle fails the job, also when the fix bundle is missing" runner runner_download_failed
+job clean "${T}/fix.none"; unset 'REPLACE[tools]'
+fails "an Opengrep that cannot be fetched fails the job" tools opengrep_download_failed
+job clean "${T}/fix.none"; unset 'REPLACE[tools]'; cp "${T}/body" "${JOB}/net/files/opengrep_manylinux_x86"
+fails "another Opengrep fails the job" tools opengrep_hash_mismatch
+check "it was not made executable" test -z "$(find "${JOB}/verify/rt" -name 'download' -perm /111 -print -quit)"
+job clean "${T}/fix.none" '.client_payload.commit_sha = "f" * 40'
+jq -c '.commit_sha = "f" * 40' "${T}/fix.none" > "${JOB}/net/bundle"
+jq --arg b "$(sha256sum "${JOB}/net/bundle" | cut -d ' ' -f 1)" '.client_payload.bundle_sha256 = $b' "${JOB}/event.json" > "${T}/e"
+mv "${T}/e" "${JOB}/event.json"; run_job verify
+check "a commit that cannot be checked out fails the job" test "${FAILED}" == checkout -a ! -e "${JOB}/outputs"
+job clean "${T}/fix.none"
+before_commit() { git -C "${JOB}/verify/ws/original" -c user.name=x -c user.email=x@example.invalid commit -q --allow-empty -m y; }
+fails "another commit in the checkout fails the job" commit checkout_head_mismatch
+before_commit() { truncate -s 200000000 "${JOB}/verify/ws/original/big"; }
+job clean "${T}/fix.none"; fails "a commit over the size caps fails the job" commit unsupported_too_large
+unset -f before_commit
+job clean "${T}/fix.none"
+before_check() { mkdir "${JOB}/verify/rt/verifix-verify"; }
+fails "a state directory that is already there fails the job" check verify_state_invalid
+unset -f before_check
+job clean "${T}/fix.none"
+before_engines() { mkdir "${JOB}/verify/rt/verifix-verify/engines"; }
+fails "engine results that are already there fail the job" engines verify_state_invalid
+unset -f before_engines
+job clean "${T}/fix.none"
+before_results() { echo x > "${JOB}/verify/rt/verifix-verify/covered.json"; }
+run_job verify
+check "a state that results cannot read fails the job" test "${FAILED}" == results -a ! -e "${JOB}/artifact" -a ! -e "${JOB}/outputs"
+unset -f before_results
+job clean "${T}/fix.none" '.client_payload.nonce = "x"'
+fails "an invalid payload fails the job" validate nonce_invalid
+job clean "${T}/fix.none"
+before_upload() { mkdir -p "${JOB}/artifact/77"; echo x > "${JOB}/artifact/77/verifix-results-1.json"; }
+run_job verify
+check "an artifact is never overwritten" test "${FAILED}" == upload -a "$(cat "${JOB}/artifact/77/verifix-results-1.json")" == x
+unset -f before_upload
+
+echo "# Report: the inputs and the outputs of verify"
+artifact_ok=(ARTIFACT_NAME=verifix-results-1.json ARTIFACT_ID=77 "ARTIFACT_DIGEST=${body_sha}" GITHUB_RUN_ATTEMPT=1)
+# report_input <name> <code or ok> <jq program> [NAME=value...]
+report_input() {
+  local name="$1" want="$2" prog="$3"
+  shift 3
+  new_case
+  event "${D}/event.json" "${prog}"
+  step "${T}/report-validate.sh" "PATH=${T}/bin-report" "${artifact_ok[@]}" "$@"
+  if [[ "${want}" == "ok" ]]; then want="verifix: inputs valid"; else want="::error::verifix: ${want}"; fi
+  if [[ "$(cat "${D}/log")" == "${want}" && "${RC}" -eq "$([[ "${want}" == ::* ]] && echo 1 || echo 0)" && ! -s "${D}/output" ]] \
+    && secrets_kept; then
+    pass "report: ${name}"
+  else
+    flunk "report: ${name} (exit ${RC}, wanted ${want})"
+    show
+  fi
+}
+report_input "the values of a verify job" ok .
+report_input "a digest with its prefix" ok . "ARTIFACT_DIGEST=sha256:${body_sha}"
+report_input "schema_version as text" ok '.client_payload.schema_version = "2"'
+report_input "attempt 12" ok . GITHUB_RUN_ATTEMPT=12 ARTIFACT_NAME=verifix-results-12.json
+report_input "another event" event_not_repository_dispatch . GITHUB_EVENT_NAME=push
+report_input "another event type" event_type_invalid . EVENT_ACTION=x
+report_input "a self-hosted runner" runner_not_github_hosted . RUNNER_ENV=self-hosted
+report_input "schema_version 1" schema_version_invalid '.client_payload.schema_version = 1'
+report_input "a scan job's payload" kind_invalid '.client_payload.kind = "scan"'
+for pair in "scan_job_id|x" "commit_sha|x" "bundle_sha256|x" "language_profile|java-17"; do
+  field="${pair%|*}"
+  report_input "${field} missing" "${field}_invalid" "del(.client_payload.${field})"
+  report_input "${field} malformed" "${field}_invalid" ".client_payload.${field} = \"${pair#*|}\""
+  report_input "${field} with a line end" "${field}_invalid" ".client_payload.${field} += \"\\n\""
+done
+report_input "no event file" schema_version_invalid . GITHUB_EVENT_PATH=/nowhere
+report_input "input SCHEMA_VERSION" schema_version_not_dispatched . SCHEMA_VERSION=1
+report_input "input SCAN_JOB_ID" scan_job_id_not_dispatched . "SCAN_JOB_ID=${JOB_ID}"
+report_input "input COMMIT_SHA" commit_sha_not_dispatched . "COMMIT_SHA=${head_sha}"
+report_input "input LANGUAGE_PROFILE" language_profile_not_dispatched . LANGUAGE_PROFILE=python-3.11
+for value in "" 0 077 -1 7x "7 8" 12345678901234567890 $'77\n'; do
+  report_input "artifact id '${value}'" artifact_id_invalid . "ARTIFACT_ID=${value}"
+done
+for value in "" "${body_sha:1}" "${body_sha}0" "sha512:${body_sha}" "${body_sha^^}" "${body_sha}"$'\n'; do
+  report_input "artifact digest '${value}'" artifact_digest_invalid . "ARTIFACT_DIGEST=${value}"
+done
+for value in "" verifix-results-2.json ../verifix-results-1.json verifix-results-1.json.zip 'verifix-results-*.json'; do
+  report_input "artifact name '${value}'" artifact_name_invalid . "ARTIFACT_NAME=${value}"
+done
+report_input "no run attempt" run_attempt_invalid . GITHUB_RUN_ATTEMPT= ARTIFACT_NAME=verifix-results-.json
+
+echo "# Report: the artifact and the callback body"
+fx="${here}/fixtures/verify/results"
+fx_sha=f84fe222d9cfcb48d6d925806313ce6e499cc8d8ab515c50ecf8fed36398dd40
+# body_step <digest> [NAME=value...]: the step, on what is in D/rt/verifix-in.
+body_step() {
+  local digest="$1"
+  shift
+  [[ -e "${D}/event.json" ]] || event "${D}/event.json" .
+  step "${T}/report-body.sh" "PATH=${T}/bin-report" "SCAN_JOB_ID=${JOB_ID}" "COMMIT_SHA=${commit}" "BUNDLE_SHA256=${fx_sha}" \
+    ARTIFACT_NAME=verifix-results-1.json "ARTIFACT_DIGEST=${digest}" "$@"
+  BODY="${D}/rt/verifix-callback-body.json"
+}
+# body_of <results file> [NAME=value...]
+body_of() {
+  local file="$1"
+  shift
+  new_case
+  mkdir "${D}/rt/verifix-in"
+  cp "${file}" "${D}/rt/verifix-in/verifix-results-1.json"
+  body_step "sha256:$(sha256sum "${file}" | cut -d ' ' -f 1)" "$@"
+}
+# body_refused <name> <code>: no body, and nothing of the artifact in the log.
+body_refused() {
+  if [[ -e "${BODY}" ]]; then flunk "report refuses $1: there is a body"; return; fi
+  if grep -qF VFXCANARY "${D}/log"; then flunk "report refuses $1: the log has text of the artifact"; return; fi
+  expect_code "report refuses $1" "$2" "${D}/log" "${RC}"
+}
+for file in "${fx}"/*.json; do
+  body_of "${file}"
+  want="$(jq -c --arg nonce "${nonce}" --arg digest "$(sha256sum "${file}" | cut -d ' ' -f 1)" '
+    {version, kind, scan_job_id, nonce: $nonce, commit_sha, artifact_digest: $digest, bundle_sha256, verify_status, failure_code,
+     engines, rescan, cross_engine, differential, regression}' "${file}")"
+  check "report accepts ${file##*/}, and the body is its fields, the nonce and the digest" \
+    test "${RC}" -eq 0 -a "$(cat "${BODY}" 2> /dev/null)" == "${want}"
+done
+body_of "${fx}/ok-results.json"
+check "the log has the nonce only as a mask" test "$(cat "${D}/log")" == \
+  "$(printf '::add-mask::%s\nverifix: callback body ready, %s bytes' "${nonce}" "$(stat -c %s "${BODY}")")"
+check "the nonce is in no command line or environment" absent -aF -e "${nonce}" "${D}/record"
+check "the recorder saw jq (control)" grep -qaF "CALL jq" "${D}/record"
+check "no other user can read the body" test "$(stat -c %a "${BODY}")" == 600
+check "the capability is not in it" absent -F -e "${capability}" "${BODY}"
+body_of "${fx}/ok-results.json" nonce=preset
+check "an exported nonce does not fail the step" test "${RC}" -eq 0
+check "a nonce that is already exported stays out of every environment" absent -aF -e "${nonce}" "${D}/record"
+for change in 'del(.nonce)' '.nonce = 1' '.nonce += "\n"' '.nonce |= .[1:]' '.nonce |= .[:42] + "B"' '.nonce = "x\n::notice::VFXCANARY"'; do
+  new_case; mkdir "${D}/rt/verifix-in"; cp "${fx}/ok-clean.json" "${D}/rt/verifix-in/verifix-results-1.json"
+  event "${D}/event.json" ".client_payload |= (${change})"
+  body_step "$(sha256sum "${fx}/ok-clean.json" | cut -d ' ' -f 1)"
+  body_refused "a nonce changed: ${change}" nonce_invalid
+done
+
+# The file itself.
+good_sha="$(sha256sum "${fx}/ok-clean.json" | cut -d ' ' -f 1)"
+# layout <name> <code> <digest> <program>: <program> fills the directory.
+layout() {
+  new_case
+  mkdir "${D}/rt/verifix-in"
+  (cd "${D}/rt/verifix-in" && FX="${fx}/ok-clean.json" OVER="${T}/over" bash -c "$4") || { flunk "$1: not prepared"; return; }
+  body_step "$3"
+  body_refused "$1" "$2"
+}
+f=verifix-results-1.json
+layout "no file" artifact_layout_invalid "${good_sha}" true
+layout "two files" artifact_layout_invalid "${good_sha}" "cp \"\${FX}\" ${f}; cp \"\${FX}\" x"
+layout "a hidden second file" artifact_layout_invalid "${good_sha}" "cp \"\${FX}\" ${f}; cp \"\${FX}\" .x"
+layout "another name" artifact_layout_invalid "${good_sha}" 'cp "${FX}" verifix-results-2.json'
+layout "a name with a line end" artifact_layout_invalid "${good_sha}" "cp \"\${FX}\" \$'${f}\\n'"
+layout "a link" artifact_layout_invalid "${good_sha}" "ln -s \"\${FX}\" ${f}"
+layout "a directory" artifact_layout_invalid "${good_sha}" "mkdir ${f}"
+layout "the file in a directory" artifact_layout_invalid "${good_sha}" "mkdir x; cp \"\${FX}\" x/${f}"
+layout "a FIFO" artifact_layout_invalid "${good_sha}" "mkfifo ${f}"
+layout "another digest" artifact_digest_mismatch "${body_sha}" "cp \"\${FX}\" ${f}"
+layout "a digest that differs only at its end" artifact_digest_mismatch "${good_sha:0:63}$(other "${good_sha:63}")" "cp \"\${FX}\" ${f}"
+layout "an added byte" artifact_digest_mismatch "${good_sha}" "cp \"\${FX}\" ${f}; echo >> ${f}"
+layout "2097153 bytes" artifact_too_large "$(head -c 2097153 /dev/zero | sha256sum | cut -d ' ' -f 1)" "truncate -s 2097153 ${f}"
+layout "2097152 bytes that are no results" artifact_schema_invalid \
+  "$(head -c 2097152 /dev/zero | sha256sum | cut -d ' ' -f 1)" "truncate -s 2097152 ${f}"
+
+# The bytes: only the one way to write the document.
+# raw <name> <sed program or @file>
+raw() {
+  if [[ "$2" == @* ]]; then cp "${2#@}" "${T}/raw"; else sed "$2" "${fx}/ok-results.json" > "${T}/raw"; fi
+  if cmp -s "${T}/raw" "${fx}/ok-results.json"; then flunk "$1: nothing changed"; return; fi
+  body_of "${T}/raw"
+  body_refused "$1" artifact_schema_invalid
+}
+: > "${T}/none"
+raw "an empty file" "@${T}/none"
+cat "${fx}/ok-results.json" "${fx}/ok-results.json" > "${T}/twice"
+raw "two documents" "@${T}/twice"
+raw "text after the document" 's/$/ x/'
+raw "a key twice" 's/"kind":"verify"/"kind":"verify","kind":"verify"/'
+raw "a key twice, the first one different" 's/"kind":"verify"/"kind":"VFXCANARY","kind":"verify"/'
+raw "a key twice in a result" 's/"line":/"line":1,"line":/'
+raw "spaces" 's/,/, /'
+raw "an escaped letter" 's/"kind":"verify"/"kind":"v\\u0065rify"/'
+raw "invalid UTF-8" 's/"path":"/&\xff/'
+raw "a byte order mark" 's/^/\xef\xbb\xbf/'
+head -c -1 "${fx}/ok-results.json" > "${T}/no-end"
+raw "no line end" "@${T}/no-end"
+for number in 2.0 2e0 0.2e1 20e-1; do raw "version ${number}" "s/\"version\":2,/\"version\":${number},/"; done
+for number in 4.0 4e0 -0 0 -4 4.5 2147483648 1e400 99999999999999999999 NaN true '"4"' null '[4]'; do
+  raw "a line ${number}" "s/\"line\":[0-9]*/\"line\":${number}/"
+done
+
+# The schema: closed, with the relations between the fields.
+# bad <name> <jq program> [fixture]
+bad() {
+  jq -c "$2" "${fx}/${3:-ok-results.json}" > "${T}/bad.json" || { flunk "$1: no document"; return; }
+  if cmp -s "${T}/bad.json" "${fx}/${3:-ok-results.json}"; then flunk "$1: nothing changed"; return; fi
+  body_of "${T}/bad.json"
+  body_refused "$1" artifact_schema_invalid
+}
+# fine <name> <jq program> [fixture]: the same document at a limit is accepted.
+fine() {
+  jq -c "$2" "${fx}/${3:-ok-results.json}" > "${T}/fine.json" || { flunk "$1: no document"; return; }
+  body_of "${T}/fine.json"
+  check "report accepts $1" test "${RC}" -eq 0 -a -e "${BODY}"
+}
+check "the next tests start from results in both sections (control)" jq -e \
+  '([.rescan.files[].results[]] | length) >= 1 and ([.cross_engine.files[].results[]] | length) >= 1' "${fx}/ok-results.json"
+for key in $(jq -r 'keys[]' "${fx}/ok-results.json"); do
+  bad "no ${key}" "del(.${key})"
+  bad "${key} is a list" ".${key} = [\"VFXCANARY\"]"
+done
+bad "the document in a list" '[.]'
+bad "an extra field" '.message = "VFXCANARY"'
+bad "a nonce field" '.nonce = "x"'
+bad "version 1" '.version = 1'
+bad "kind scan" '.kind = "scan"'
+bad "another job id" '.scan_job_id = "11111111-2222-4333-8444-000000000000"'
+bad "another commit" '.commit_sha = "f" * 40'
+bad "another bundle hash" '.bundle_sha256 = "f" * 64'
+bad "another bundle hash after a refusal" '.bundle_sha256 = "f" * 64' bundle-rejected.json
+bad "no bundle hash" '.bundle_sha256 = null'
+bad "no bundle hash after a refusal" '.bundle_sha256 = null' bundle-rejected.json
+bad "a bundle hash after a failed fetch" ".bundle_sha256 = \"${fx_sha}\"" bundle-fetch-failed.json
+bad "differential results" '.differential = {}'
+bad "regression results" '.regression = {}'
+# Engines.
+bad "one engine" '.engines |= .[:1]'
+bad "three engines" '.engines += [.engines[0]]'
+bad "the engines in another order" '.engines |= reverse'
+bad "another version of Opengrep" '.engines[0].version = "1.33.2"'
+bad "another version of Bandit" '.engines[1].version = "1.9.5"'
+bad "another engine" '.engines[1].engine = "VFXCANARY"'
+bad "an unknown engine status" '.engines[0].status = "skipped"'
+bad "an extra field of an engine" '.engines[0].message = "VFXCANARY"'
+# The status and the failure code.
+bad "an unknown verify_status" '.verify_status = "clean"'
+bad "ok with a failure code" '.failure_code = "apply_failed"'
+bad "failed without a failure code" '.failure_code = null' apply-failed.json
+bad "an unknown failure code" '.failure_code = "VFXCANARY"' apply-failed.json
+bad "ok after a failed apply" '.verify_status = "ok"' apply-failed.json
+bad "ok without a failure code, but no engine ran" '.verify_status = "ok" | .failure_code = null' apply-failed.json
+bad "failed with results" '.verify_status = "failed" | .failure_code = "apply_failed"'
+bad "failed, but Opengrep ran" '.engines[0].status = "ok"' apply-failed.json
+bad "failed, but Bandit ran" '.engines[1].status = "ok"' apply-failed.json
+bad "failed, with a re-scan" '.rescan = {files: [{path: "a.py", status: "not_scanned", results: []}]}' apply-failed.json
+bad "failed, with a cross-engine section" \
+  '.cross_engine = {error_code: "bandit_timeout", skipped_count: null, files: [{path: "a.py", status: "error", results: []}]}' apply-failed.json
+bad "Opengrep did not run" '.engines[0].status = "not_run"'
+bad "Opengrep did not run, and no file is scanned" '.engines[0].status = "not_run"' opengrep-error.json
+bad "an unknown engine status, and no file is scanned" '.engines[0].status = "skipped"' opengrep-error.json
+bad "no re-scan" '.rescan = null'
+for status in error timeout incomplete; do
+  bad "Opengrep ${status} with scanned files" ".engines[0].status = \"${status}\"" ok-clean.json
+  bad "Bandit ${status} with an ok section" ".engines[1].status = \"${status}\"" ok-clean.json
+done
+bad "Bandit did not run, with a section" '.engines[1].status = "not_run"' ok-clean.json
+bad "Bandit ran, without a section" '.cross_engine = null' ok-clean.json
+bad "Bandit ok, with an error section" '.engines[1].status = "ok"' bandit-crashed.json
+bad "one failed file as scanned" '.rescan.files[0].status = "scanned"' opengrep-error.json
+# The files of both sections.
+for section in rescan cross_engine; do
+  bad "${section}: no files" ".${section}.files = []"
+  bad "${section}: an extra field" ".${section}.message = \"VFXCANARY\""
+  bad "${section}: an extra field of a file" ".${section}.files[0].message = \"VFXCANARY\""
+  bad "${section}: a file less than in the other one" ".${section}.files |= .[1:]"
+  bad "${section}: another path than in the other one" ".${section}.files[0].path = \"0.py\""
+  bad "${section}: an unknown file status" ".${section}.files[0].status = \"clean\""
+  bad "${section}: an extra field of a result" "(.${section}.files[] | select(.results != []) | .results[0]).message = \"VFXCANARY\""
+  bad "${section}: results as an object" ".${section}.files[0].results = {}"
+done
+bad "the files in another order in one section" '.cross_engine.files |= reverse'
+both='(.rescan.files, .cross_engine.files)'
+bad "a path twice" "${both} |= [.[0], .[0]]"
+files() { echo "${both} |= (.[0] as \$file | [range($1) as \$i | \$file | .path = \"\\(\$i).py\"])"; }
+fine "four files" "$(files 4)" ok-clean.json
+bad "five files" "$(files 5)" ok-clean.json
+path() { echo "${both} |= (.[0].path = ($1) | .[:1])"; }
+fine "a path of 1024 bytes" "$(path '"a" * 1024')" ok-clean.json
+fine "a path with other letters" "$(path '"app/\u00e9 x.py"')" ok-clean.json
+for p in '"a" * 1025' '"\u00e9" * 513' '""' '"/etc/passwd"' '"a/../b.py"' '"./a.py"' '"a//b.py"' '"a/"' '"a\\b.py"' '"file:a.py"' \
+  '"a\nb.py"' '"a\u0007.py"' '"a\u0085.py"' '"a\u200b.py"' '"a\u2028.py"' '"a\ufdd0.py"' '"a\uffff.py"' '"a\ufffd.py"' 'null' '7'; do
+  bad "the path ${p}" "$(path "${p}")" ok-clean.json
+done
+# Results.
+some='(.rescan.files[] | select(.results != []) | .results[0])'
+fine "a rule id of 256 characters, and the last line number" "${some} |= (.rule_id = \"a\" * 256 | .end_line = 2147483647)"
+for change in '.rule_id = "a" * 257' '.rule_id = ""' '.rule_id = "../x"' '.rule_id += "\n"' '.rule_id = 1' '.start_line = 0' \
+  '.end_line = 2147483648' '.end_line = .start_line - 1' 'del(.end_line)' '.start_line = "1"'; do
+  bad "a re-scan result with ${change}" "${some} |= (${change})"
+done
+some='(.cross_engine.files[] | select(.results != []) | .results[0])'
+fine "a Bandit result without a CWE" "${some}.cwe = null"
+fine "the CWE 99999, and the last line number" "${some} |= (.cwe = 99999 | .line = 2147483647)"
+for change in '.check_id = "B60"' '.check_id = "B6080"' '.check_id = "b608"' '.check_id += "\n"' '.cwe = 0' '.cwe = 100000' \
+  '.cwe = "89"' 'del(.cwe)' '.line = 0' '.line = 2147483648'; do
+  bad "a Bandit result with ${change}" "${some} |= (${change})"
+done
+# many <section> <n> <m>: n results in one file and m in another one.
+many() {
+  local item='{rule_id: "r", start_line: $i, end_line: $i}'
+  if [[ "$1" == cross_engine ]]; then item='{check_id: "B608", line: $i, cwe: 89}'; fi
+  echo "$(files 2) | .$1.files[0].results = [range(1; $2 + 1) as \$i | ${item}] | .$1.files[1].results = [range(1; $3 + 1) as \$i | ${item}]"
+}
+for section in rescan cross_engine; do
+  fine "${section}: 2000 results in one file" "$(many "${section}" 2000 0)" ok-clean.json
+  fine "${section}: 2000 results in two files" "$(many "${section}" 1000 1000)" ok-clean.json
+  bad "${section}: 2001 results in one file" "$(many "${section}" 2001 0)" ok-clean.json
+  bad "${section}: 2001 results in two files" "$(many "${section}" 1000 1001)" ok-clean.json
+done
+bad "a file that was not scanned, with results" \
+  '(.rescan.files[] | select(.results != [])).status = "not_scanned"'
+fine "a file that was not scanned, without results" '.rescan.files[0].status = "not_scanned"' ok-clean.json
+bad "a Bandit file with the status not_scanned" '.cross_engine.files[0].status = "not_scanned"' ok-clean.json
+# The error codes of Bandit.
+skipped="$(jq .skipped_files "${repo}/verify/limits.json")"
+fine "skipped_count at the limit of verify/limits.json" ".cross_engine.skipped_count = ${skipped}" ok-clean.json
+for count in "${skipped} + 1" -1 null '"0"' 0.5; do
+  bad "skipped_count ${count}" ".cross_engine.skipped_count = (${count})" ok-clean.json
+done
+bad "a skipped_count with an error" '.cross_engine.skipped_count = 0' bandit-crashed.json
+bad "an unknown error code" '.cross_engine.error_code = "VFXCANARY"' bandit-crashed.json
+bad "an error code with ok" '.cross_engine.error_code = "bandit_crashed"' ok-clean.json
+bad "a timeout code with the status error" '.cross_engine.error_code = "bandit_timeout"' bandit-crashed.json
+bad "a skipped file with the status error" '.cross_engine.error_code = "bandit_file_skipped"' bandit-crashed.json
+bad "a crash with the status timeout" '.cross_engine.error_code = "bandit_crashed"' bandit-timeout.json
+bad "an error, but a scanned file" '.cross_engine.files[0].status = "scanned"' bandit-crashed.json
+bad "an error with results" '.cross_engine.files[0].results = [{check_id: "B608", line: 1, cwe: 89}]' bandit-crashed.json
+codes="$(grep -oE '"bandit_[a-z_]+"' "${T}/report-body.sh" | sort -u)"
+check "the codes are those of results.py" test "${codes}" == \
+  "$(grep -oE '"bandit_[a-z_]+"' "${repo}/verify/body/results.py" | sort -u)"
+
+echo "# Report: sending the callback"
+# send <name=value...>: the step with a body, on the plans in D/net.
+send() {
+  mkdir -p "${D}/net"
+  printf '{"nonce":"%s"}' "${nonce}" > "${D}/rt/verifix-callback-body.json"
+  step "${T}/report-send.sh" "PATH=${T}/bin-report" "VFX_NET=${D}/net" "TMPDIR=${D}/rt" \
+    VERIFIX_CALLBACK_URL=https://verifix-cb.protevixinfosec.com/v1/actions/callback \
+    VERIFIX_OIDC_AUDIENCE=verifix:local:actions-callback:v1 \
+    'ACTIONS_ID_TOKEN_REQUEST_URL=https://token.invalid/x?a=b' ACTIONS_ID_TOKEN_REQUEST_TOKEN=request.token-1 "$@"
+}
+# plan <callback lines...>: a new case with these answers.
+plan() { new_case; mkdir "${D}/net"; printf '%s\n' "$@" > "${D}/net/callback.plan"; }
+calls() { cat "${D}/net/$1.calls" 2> /dev/null | wc -l; }
+# ended <name> <exit> <callbacks> <waits> <last line of the log>
+ended() {
+  if [[ "${RC}" -eq "$2" && "$(calls callback)" -eq "$3" && "$(paste -sd ' ' "${D}/sleeps")" == "$4" \
+    && "$(tail -n 1 "${D}/log")" == "$5" && -z "$(ls -A "${D}/rt")" ]]; then
+    pass "send: $1"
+  else
+    flunk "send: $1 (exit ${RC}, $(calls callback) callbacks, waits $(paste -sd ' ' "${D}/sleeps"))"
+    show
+  fi
+}
+ok='202 - {"status":"accepted"}'
+plan "${ok}"; send
+ended "accepted at once" 0 1 "" "verifix: callback accepted (attempt 1)"
+check "send: the body arrives unchanged" test "$(cat "${D}/net/callback.body.1")" == "{\"nonce\":\"${nonce}\"}"
+check "send: the token comes from the request token" test "$(cat "${D}/net/token.stdin.1")" == \
+  'header = "Authorization: bearer request.token-1"'
+check "send: the callback has the OIDC token" test "$(cat "${D}/net/callback.stdin.1")" == \
+  'header = "Authorization: Bearer header.payload.signature-1"'
+check "send: the audience is in the token request" grep -qaF 'x?a=b&audience=verifix%3Alocal%3Aactions-callback%3Av1' "${D}/net/argv"
+check "send: no token or nonce is in a command line" \
+  absent -aF -e header.payload -e request.token -e "${nonce}" "${D}/net/argv"
+check "send: the OIDC token is in no environment" absent -aF header.payload "${D}/net/env" "${D}/record"
+check "send: the token is printed only as a mask" test "$(grep -F header.payload "${D}/log")" == "::add-mask::header.payload.signature-1"
+plan "500 - x" "503 - x" "${ok}"; send
+ended "two server errors, then accepted" 0 3 "5 10" "verifix: callback accepted (attempt 3)"
+check "send: each attempt has a new token" test "$(calls token)" -eq 3 -a \
+  "$(cat "${D}/net/callback.stdin.3")" == 'header = "Authorization: Bearer header.payload.signature-3"'
+plan "500 - x" "500 - x" "500 - x" "500 - x" "${ok}"; send
+ended "four server errors: no fifth attempt" 1 4 "5 10 20" "::error::verifix: callback_failed_after_4_attempts"
+plan "000 - -" "${ok}"; send
+ended "no answer, then accepted" 0 2 "5" "verifix: callback accepted (attempt 2)"
+plan "503 7 x" "503 008 x" "503 999 x" "${ok}"; send
+ended "Retry-After is used, up to 30 seconds" 0 4 "7 8 30" "verifix: callback accepted (attempt 4)"
+plan "503 soon x" "${ok}"; send
+ended "a Retry-After that is no number is ignored" 0 2 "5" "verifix: callback accepted (attempt 2)"
+plan '409 - {"error":"nonce_used"}' "${ok}"; send
+ended "a refusal is not tried again, and its code is shown" 1 1 "" \
+  '::error::verifix: callback_refused HTTP 409 {"error":"nonce_used"}'
+plan '422 - {"error":"VFXCANARY"} ::notice::x' "${ok}"; send
+ended "another text of a refusal is not shown" 1 1 "" "::error::verifix: callback_refused HTTP 422"
+for status in 200 204 302 400 401 403 429; do
+  plan "${status} - x" "${ok}"; send
+  ended "HTTP ${status} is not accepted and not tried again" 1 1 "" "::error::verifix: callback_refused HTTP ${status}"
+done
+plan "${ok}"; echo fail > "${D}/net/token.plan"; send
+ended "a failed token request is tried again" 0 1 "5" "verifix: callback accepted (attempt 2)"
+plan "${ok}"; printf 'fail\n%.0s' 1 2 3 4 > "${D}/net/token.plan"; send
+ended "four failed token requests" 1 0 "5 10 20" "::error::verifix: callback_failed_after_4_attempts"
+plan "${ok}"; printf 'text:{"value":1}\ntext:{}\n' > "${D}/net/token.plan"; send
+ended "answers without a token are tried again" 0 1 "5 10" "verifix: callback accepted (attempt 3)"
+for token in 'VFXCANARY' 'a.b' 'a.b.c.d' 'a.b.c d' 'a.b.::x'; do
+  plan "${ok}"; echo "${token}" > "${D}/net/token.plan"; send
+  ended "a malformed token is refused and not shown: ${token}" 1 0 "" "::error::verifix: oidc_token_malformed"
+  check "send: the log has one line then" test "$(wc -l < "${D}/log")" -eq 1
+done
+for name in ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
+  plan "${ok}"; send "${name}="
+  ended "no ${name}" 1 0 "" "::error::verifix: id_token_unavailable"
+done
+plan "${ok}"; send 'ACTIONS_ID_TOKEN_REQUEST_TOKEN=a" b'
+ended "a malformed request token" 1 0 "" "::error::verifix: id_token_request_token_malformed"
+
 check "no step left a file in its working directory or in HOME" test ! -e "${T}/dirty"
 finish

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds the runner bundle: the files of this repository that a verify job will
-# need, in one plain tar. A reusable workflow does not bring its repository's
-# other files along. Nothing is published, and no workflow uses the bundle yet.
+# Builds the runner bundle: the files of this repository that a verify job
+# needs, in one plain tar. A reusable workflow does not bring its repository's
+# other files along. verify.yml fetches the published bundle by its SHA-256. A
+# changed file needs a new release (docs/RELEASING.md).
 #
 #   build.sh <out.tar>
 #       <out.tar> must not exist yet. Needs bash, coreutils and GNU tar; no

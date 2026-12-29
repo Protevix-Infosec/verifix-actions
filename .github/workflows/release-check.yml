@@ -14,26 +14,39 @@
 #   overwrite, no checkout without persist-credentials: false, no expression
 #   inside a run script, no secrets in a key or an expression, no anchors or
 #   aliases (ADR-0026 sections 1 to 3);
-# - verify.yml does not have the structure of the dormant skeleton: one
-#   read-only job with exactly four steps, by id and name, no action, no
-#   expression outside its expected places, the exact fetch command, a last
-#   step that always fails, and the nonce, the capability and the payload
-#   named only inside run scripts. What the platform, validate and fetch
-#   scripts do is NOT checked here: tests/verify-workflow.sh covers it;
+# - verify.yml does not have its exact structure: the read-only job verify and
+#   the job report, which alone has id-token: write; the steps of both by id,
+#   name, condition, env and action settings; no expression, output or URL
+#   outside its expected places; the nonce, the capability and the payload
+#   named only inside run scripts, except the hash of the fix bundle; and a
+#   report job that names neither the fix bundle nor the runner bundle;
+# - verify.yml and scan.yml differ in what they must share: the action pins, the
+#   script that fetches Opengrep and the rules (so also their pins), the script
+#   that sends the callback, the callback URL and the audience;
+# - the runner bundle in verify.yml is not one github.com literal with a literal
+#   SHA-256 that equals runner-bundle/SHA256, or is unpacked before that hash is
+#   checked. What the other scripts of verify.yml do is NOT checked here:
+#   tests/verify-workflow.sh covers it;
 # - the caller template differs in shape from the expected one, or templates/
 #   holds anything else;
 # - the scan job's supply chain drifts: the Opengrep and rules URLs are not
 #   the two github.com literals, a pin is not literal, the Opengrep pin is not
 #   the engines.json value, or a chmod or tar comes before the hash check;
+# - the script that fetches Opengrep and the rules, or the one that fetches the
+#   runner bundle, differs in anything but versions, URLs and pins from the text
+#   recorded here (its main part in rule 7, the part above it by SHA-256);
 # - the scan job's first step is not the platform gate, its timeouts or
 #   concurrency change, or the report job checks out code;
 # - fixtures.yml (the test workflow) has an unexpected shape, or its jobs are
 #   not exactly the expected ones. Job names in fixtures.yml and in this file
-#   are required checks, so each must equal its job id;
+#   can be required checks, so each must equal its job id;
 # - .github/workflows holds a file this check does not read, or a link;
 # - a workflow or the caller template uses the github context other than as
 #   github.<name>, uses github.token, or names the job token's variable in a
-#   value or a key (YAML comments are not checked);
+#   value or a key (YAML comments are not checked). The same for the event: only
+#   github.event.<name>, never the whole payload, the nonce or the capability;
+# - a workflow uses an action other than checkout, upload-artifact and
+#   download-artifact;
 # - a workflow or a file under verify/ names an installer, a download command
 #   or a download module of Python (the list is in rule 10) outside the exact
 #   blocks listed there for that file, or pipes into a shell or an interpreter,
@@ -160,8 +173,9 @@ jobs:
                 elif has("with") and (.with | type) != "object" then "\(job): step with must be a mapping"
                 elif has("run") and ((.run | type) != "string" or (.run | test("\\$\\{\\{")))
                   then "\(job): a run script is not a string or contains an expression"
-                elif has("uses") and ((.uses | type) != "string" or (.uses | test("^actions/[a-z0-9-]+@[0-9a-f]{40}$") | not))
-                  then "\(job): uses must be actions/<name>@<40-hex SHA>"
+                elif has("uses") and ((.uses | type) != "string"
+                    or (.uses | test("\\Aactions/(checkout|upload-artifact|download-artifact)@[0-9a-f]{40}\\z") | not))
+                  then "\(job): uses must be actions/checkout, upload-artifact or download-artifact at a 40-hex SHA"
                 elif (.with.overwrite // false) != false then "\(job): overwrite must not be true"
                 elif has("uses") and (.uses | startswith("actions/checkout@"))
                     and [.with // {} | to_entries[] | select(.key | ascii_downcase == "persist-credentials") | .value] != [false]
@@ -194,6 +208,16 @@ jobs:
                       or test("\\$\\{\\{(\u0027[^\u0027]*\u0027|[^\u0027}]|\\}(?!\\}))*\\bgithub\\b(?!\\s*\\.\\s*(?!token\\b)[a-z_])"; "i"))]
                 | length > 0
                 then "\(file): the job token and the whole github context are not allowed" else empty end;
+            # The event, in the same way: github.event only as
+            # github.event.<name>, and client_payload only as
+            # client_payload.<name>, where the name is not the nonce or the
+            # capability. Anything else could print a secret in the job log:
+            # the whole event or payload, .* and an index with brackets.
+            def no_event(file):
+              if [.. | strings, (objects | keys[])
+                  | select(test("\\$\\{\\{(\u0027[^\u0027]*\u0027|[^\u0027}]|\\}(?!\\}))*(\\bgithub\\s*\\.\\s*event\\b(?!\\s*\\.\\s*[a-z_])|\\bclient_payload\\b(?!\\s*\\.\\s*(?!(nonce|bundle_capability)\\b)[a-z_]))"; "i"))]
+                | length > 0
+                then "\(file): the whole event or payload, the nonce and the capability are not allowed in an expression" else empty end;
           '
 
           report_problems() {
@@ -223,6 +247,8 @@ jobs:
                (.jobs.report | job_problems("scan.yml report";
                   ["concurrency", "env", "name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"];
                   {"id-token": "write"})),
+               (if .jobs.scan.name != "scan" then "scan.yml scan: the job name must stay scan" else empty end),
+               (if .jobs.report.name != "report" then "scan.yml report: the job name must stay report" else empty end),
                (if .jobs.report.needs != "scan" then "scan.yml report: needs must be scan" else empty end),
                (if (.jobs.scan.steps[0].id? // "") != "platform" then "scan.yml scan: the first step must be the platform gate (id platform)" else empty end),
                (if .jobs.scan["timeout-minutes"] != ("$" + "{{ startsWith(inputs.language_profile, \u0027java-\u0027) && 37 || 22 }}")
@@ -239,7 +265,7 @@ jobs:
                (if [.jobs[].steps[]? | .env? // {} | keys[] | select(startswith("VERIFIX_CALLBACK") or startswith("VERIFIX_OIDC"))] | length > 0
                   then "scan.yml: callback constants may be set only in the report job env" else empty end)
              end),
-            no_secrets("scan.yml"), no_token("scan.yml"),
+            no_secrets("scan.yml"), no_token("scan.yml"), no_event("scan.yml"),
             (.jobs.report.env.VERIFIX_CALLBACK_URL) as $cb
             | ([.jobs.scan.steps[]? | select(.id? == "fetch") | .run]) as $fetch
             | (if [.. | strings | select(test("https?://")) | select(. != $cb and (. as $s | $fetch | index([$s]) == null))] | length > 0
@@ -248,18 +274,29 @@ jobs:
                then "scan.yml: self-hosted and pull_request_target are not allowed" else empty end)
           '
 
-          # 2b. verify.yml structure: the dormant skeleton. This fixes the
-          #     keys, the permissions, the step ids and names, the values
-          #     that expressions fill in, the output, and the last script.
-          #     Rule 10 fixes the fetch command. The content of the platform,
-          #     validate and fetch scripts is covered by
+          # 2b. verify.yml structure (ADR-0035 section 5). This fixes the keys,
+          #     the permissions, the steps with their conditions, the values
+          #     that expressions fill in, the action settings and the outputs.
+          #     Rules 6, 7 and 10 fix the URLs, the pins and the download
+          #     commands. What the scripts do otherwise is covered by
           #     tests/verify-workflow.sh, not here. A later change that adds a
           #     job, a step or an output changes this list in the same review.
           #     A step name is shown before any step can mask a value in the
-          #     job log, so the names are exact too.
+          #     job log, so the names are exact too. Only here may a step have
+          #     an `if`, and each one is exact.
           # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems verify.yml "${verify_json}" '
             def expr(x): "$" + "{{ \(x) }}";
+            # The one payload value that an expression may fill in: no secret.
+            def fix_bundle_hash: expr("github.event.client_payload.bundle_sha256");
+            def dispatched: {
+              "SCHEMA_VERSION": expr("inputs.schema_version"), "SCAN_JOB_ID": expr("inputs.scan_job_id"),
+              "COMMIT_SHA": expr("inputs.commit_sha"), "LANGUAGE_PROFILE": expr("inputs.language_profile"),
+              "EVENT_ACTION": expr("github.event.action"), "RUNNER_ENV": expr("runner.environment")};
+            def stage_env: {"SCAN_JOB_ID": expr("inputs.scan_job_id"), "COMMIT_SHA": expr("inputs.commit_sha"),
+              "BUNDLE_SHA256": fix_bundle_hash};
+            # [step id, line] for each script line of the job that matches.
+            def script_lines(re): [.steps[] | .id as $id | .run // "" | split("\n")[] | select(test(re)) | [$id, .]];
             (if keys != ["defaults", "jobs", "name", "on", "permissions"] then "verify.yml: unexpected top-level keys" else empty end),
             (if .name != "verifix-verify" then "verify.yml: the workflow name must stay verifix-verify" else empty end),
             (if .permissions != {} then "verify.yml: top-level permissions must be {}" else empty end),
@@ -271,49 +308,105 @@ jobs:
                       | {"commit_sha": ., "language_profile": ., "scan_job_id": ., "schema_version": .})
                then "verify.yml: workflow_call must have exactly the four required string inputs, and nothing else"
              else empty end),
-            (if (.jobs | type) != "object" or (.jobs | keys) != ["verify"] then "verify.yml: the only job must be verify"
+            (if (.jobs | type) != "object" or (.jobs | keys) != ["report", "verify"] then "verify.yml: jobs must be exactly verify and report"
              else
-               (.jobs.verify
+               (.jobs.verify | del(.steps[].if)
                 | job_problems("verify.yml verify";
-                    ["concurrency", "env", "name", "permissions", "runs-on", "steps", "timeout-minutes"];
-                    {"contents": "read"}),
-                  (if .name != "verify" then "verify.yml verify: the job name must stay verify" else empty end),
+                    ["concurrency", "env", "name", "outputs", "permissions", "runs-on", "steps", "timeout-minutes"];
+                    {"contents": "read"})),
+               (.jobs.report
+                | job_problems("verify.yml report";
+                    ["concurrency", "env", "name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"];
+                    {"id-token": "write"})),
+               (.jobs.verify
+                | (if .name != "verify" then "verify.yml verify: the job name must stay verify" else empty end),
                   (if .["timeout-minutes"] != 22 then "verify.yml verify: timeout-minutes must stay 22" else empty end),
                   (if .concurrency != {"group": ("verifix-verify-" + expr("inputs.scan_job_id")), "cancel-in-progress": false}
                      then "verify.yml verify: concurrency must stay one group per job id, never cancelled" else empty end),
                   (if (.env | type) != "object" or (.env | keys) != ["VERIFIX_BUNDLE_URL"]
                      then "verify.yml verify: job env must hold exactly the bundle URL" else empty end),
-                  (if [.steps[] | has("uses")] | any then "verify.yml verify: no step may use an action" else empty end),
-                  (if [.steps[].id] != ["platform", "validate", "fetch", "stop"]
-                     then "verify.yml verify: the steps must be exactly platform, validate, fetch and stop, in this order" else empty end),
-                  (if [.steps[].name] != ["Check runner platform", "Validate and mask", "Fetch the fix bundle", "Stop: verify is not available yet"]
-                     then "verify.yml verify: the step names must stay exactly as they are" else empty end),
-                  (if [.steps[] | del(.id, .name, .run)] != [{}, {"env": {
-                         "SCHEMA_VERSION": expr("inputs.schema_version"), "SCAN_JOB_ID": expr("inputs.scan_job_id"),
-                         "COMMIT_SHA": expr("inputs.commit_sha"), "LANGUAGE_PROFILE": expr("inputs.language_profile"),
-                         "EVENT_ACTION": expr("github.event.action"), "RUNNER_ENV": expr("runner.environment")}}, {}, {}]
-                     then "verify.yml verify: only validate has an env, with exactly the six expected values" else empty end),
-                  (if .steps[-1].run != "echo \"::error::verifix: verify_not_available\"\nexit 1\n"
-                     then "verify.yml verify: the last step must be exactly the one that always fails" else empty end),
-                  (if [.steps[] | .run // "" | select(test("GITHUB_(ENV|PATH|STATE|STEP_SUMMARY)\\b|::(set-env|add-path|save-state)"))] | length > 0
-                     then "verify.yml verify: no script may write to GITHUB_ENV, GITHUB_PATH, GITHUB_STATE or the summary" else empty end),
-                  (if [.steps[] | .id as $id | .run // "" | split("\n")[] | select(test("GITHUB_OUTPUT|::set-output")) | [$id, .]]
-                       != [["fetch", "echo \"status=${status}\" >> \"${GITHUB_OUTPUT}\""]]
-                     then "verify.yml verify: the only output must be the status of the fetch step" else empty end))
+                  (if .outputs != {"artifact_name": expr("steps.results.outputs.artifact_name"),
+                         "artifact_id": expr("steps.upload.outputs.artifact-id"),
+                         "artifact_digest": expr("steps.upload.outputs.artifact-digest")}
+                     then "verify.yml verify: the job outputs must be exactly the name, id and digest of the artifact" else empty end),
+                  (if [.steps[] | [.id, .name]] != [
+                         ["platform", "Check runner platform"], ["validate", "Validate and mask"],
+                         ["fetch", "Fetch the fix bundle"], ["runner", "Fetch and verify the runner bundle"],
+                         ["check", "Check the fix bundle"], ["tools", "Fetch and verify Opengrep and the rules bundle"],
+                         ["checkout", "Check out the original commit"], ["commit", "Verify commit and enforce caps"],
+                         ["apply", "Apply the fix bundle"], ["engines", "Run Opengrep and Bandit"],
+                         ["results", "Write the results"], ["upload", "Upload results artifact"]]
+                     then "verify.yml verify: the steps must be exactly the twelve expected ones, by id and name, in this order" else empty end),
+                  (if [.steps[] | select(has("if")) | [.id, .if]] != [
+                         ["check", "steps.fetch.outputs.status == \u0027ok\u0027"],
+                         (("tools", "checkout", "commit", "apply") | [., "steps.check.outputs.status == \u0027ok\u0027"]),
+                         ["engines", "steps.apply.outputs.status == \u0027ok\u0027"]]
+                     then "verify.yml verify: the conditions of the steps must stay exactly as they are" else empty end),
+                  (if [.steps[] | select(has("env")) | [.id, .env]] != [
+                         ["validate", dispatched],
+                         ["check", stage_env], ["commit", {"COMMIT_SHA": expr("inputs.commit_sha")}],
+                         (("apply", "engines", "results") | [., stage_env])]
+                     then "verify.yml verify: the env of the steps must stay exactly as it is" else empty end),
+                  (if [.steps[] | select(has("uses") or has("with")) | [.id, (.uses // "" | split("@")[0]), .with]] != [
+                         ["checkout", "actions/checkout", {"ref": expr("inputs.commit_sha"), "path": "original",
+                            "persist-credentials": false, "fetch-depth": 1, "fetch-tags": false, "submodules": false,
+                            "lfs": false, "show-progress": false}],
+                         ["upload", "actions/upload-artifact", {
+                            "path": (expr("runner.temp") + "/verifix-out/" + expr("steps.results.outputs.artifact_name")),
+                            "archive": false, "if-no-files-found": "error", "retention-days": 1, "overwrite": false}]]
+                     then "verify.yml verify: only checkout and upload use an action, with exactly the expected settings" else empty end),
+                  (if script_lines("GITHUB_OUTPUT|::set-output") != [
+                         (("fetch", "check", "apply") | [., "echo \"status=${status}\" >> \"${GITHUB_OUTPUT}\""]),
+                         ["results", "echo \"artifact_name=${name}\" >> \"${GITHUB_OUTPUT}\""]]
+                     then "verify.yml verify: the only step outputs must be the three statuses and the artifact name" else empty end),
+                  (if script_lines("verifix-runner/") != [("check", "apply", "engines", "results")
+                         | [., "bash \"${RUNNER_TEMP}/verifix-runner/verify/verify.sh\" \(.)"]]
+                     then "verify.yml verify: each stage of verify.sh must run exactly once, in the step of that name, and nothing else of the runner bundle" else empty end)),
+               (.jobs.report
+                | (if .name != "report" then "verify.yml report: the job name must stay report" else empty end),
+                  (if .needs != "verify" then "verify.yml report: needs must be verify" else empty end),
+                  (if .["timeout-minutes"] != 8 then "verify.yml report: timeout-minutes must stay 8" else empty end),
+                  (if .concurrency != {"group": ("verifix-verify-report-" + expr("inputs.scan_job_id")), "cancel-in-progress": false}
+                     then "verify.yml report: concurrency must stay one group per job id, never cancelled" else empty end),
+                  (if (.env | type) != "object" or (.env | keys) != ["VERIFIX_CALLBACK_URL", "VERIFIX_OIDC_AUDIENCE"]
+                     then "verify.yml report: job env must hold exactly the two callback constants" else empty end),
+                  (if [.steps[] | .uses? // "" | select(startswith("actions/checkout@"))] | length > 0
+                     then "verify.yml report: the report job must never check out code" else empty end),
+                  (if [.steps[] | [.id, .name]] != [
+                         ["validate", "Validate inputs and verify outputs"], ["download", "Download results artifact"],
+                         ["body", "Verify artifact and build callback body"], ["send", "Send callback"]]
+                     then "verify.yml report: the steps must be exactly validate, download, body and send, by id and name, in this order" else empty end),
+                  (if [.steps[] | select(has("env")) | [.id, .env]] != [
+                         ["validate", dispatched + {"ARTIFACT_NAME": expr("needs.verify.outputs.artifact_name"),
+                            "ARTIFACT_ID": expr("needs.verify.outputs.artifact_id"),
+                            "ARTIFACT_DIGEST": expr("needs.verify.outputs.artifact_digest")}],
+                         ["body", stage_env + {"ARTIFACT_NAME": expr("needs.verify.outputs.artifact_name"),
+                            "ARTIFACT_DIGEST": expr("needs.verify.outputs.artifact_digest")}]]
+                     then "verify.yml report: the env of the steps must stay exactly as it is" else empty end),
+                  (if [.steps[] | select(has("uses") or has("with")) | [.id, (.uses // "" | split("@")[0]), .with]] != [
+                         ["download", "actions/download-artifact", {"artifact-ids": expr("needs.verify.outputs.artifact_id"),
+                            "path": (expr("runner.temp") + "/verifix-in"), "digest-mismatch": "error"}]]
+                     then "verify.yml report: only download uses an action, with exactly the expected settings" else empty end),
+                  (if script_lines("GITHUB_OUTPUT|::set-output") != []
+                     then "verify.yml report: no step may set an output" else empty end),
+                  (if script_lines("capability|VERIFIX_BUNDLE_URL|actions/bundle|verifix-(bundle|runner|verify|engine|rules)\\b") != []
+                     then "verify.yml report: the report job must not name the fix bundle, its capability or the runner bundle" else empty end)),
+               (if [.jobs[].steps[] | .run // "" | select(test("GITHUB_(ENV|PATH|STATE|STEP_SUMMARY)\\b|::(set-env|add-path|save-state)"))] | length > 0
+                  then "verify.yml: no script may write to GITHUB_ENV, GITHUB_PATH, GITHUB_STATE or the summary" else empty end)
              end),
-            no_secrets("verify.yml"), no_token("verify.yml"),
-            (if [.. | strings, (objects | keys[]) | select(contains("$" + "{{"))] | sort
-                 != ([("inputs.schema_version", "inputs.scan_job_id", "inputs.commit_sha", "inputs.language_profile",
-                       "github.event.action", "runner.environment") | expr(.)]
-                     + ["verifix-verify-" + expr("inputs.scan_job_id")] | sort)
-               then "verify.yml: an expression outside the env of validate and the concurrency group" else empty end),
+            no_secrets("verify.yml"), no_token("verify.yml"), no_event("verify.yml"),
+            (if [del(.jobs[]?.outputs?, .jobs[]?.concurrency?, .jobs[]?.steps[]?.env?, .jobs[]?.steps[]?.with?)
+                 | .. | strings, (objects | keys[]) | select(contains("$" + "{{"))] | length > 0
+               then "verify.yml: an expression outside its expected places" else empty end),
             (if [.. | strings, (objects | keys[]) | select(test("\\bsecrets\\b|github\\.token|GITHUB[_]TOKEN"; "i"))] | length > 0
                then "verify.yml: secrets and tokens are not allowed" else empty end),
-            (if [.. | strings, (objects | keys[]) | select(test("https?://"; "i"))] != [.jobs.verify.env.VERIFIX_BUNDLE_URL]
-               then "verify.yml: a URL appears outside VERIFIX_BUNDLE_URL" else empty end),
+            ([.jobs.verify.env.VERIFIX_BUNDLE_URL, .jobs.report.env.VERIFIX_CALLBACK_URL,
+                (.jobs.verify.steps[]? | select(.id? == "runner" or .id? == "tools") | .run)]) as $with_url
+            | (if [.. | strings, (objects | keys[]) | select(test("https?://"; "i")) | select(. as $s | $with_url | index([$s]) == null)] | length > 0
+               then "verify.yml: a URL appears outside the two constants and the steps runner and tools" else empty end),
             (if [.. | strings, (objects | keys[]) | select(test("self-hosted|pull_request_target"))] | length > 0
                then "verify.yml: self-hosted and pull_request_target are not allowed" else empty end),
-            (if [del(.jobs[]?.steps[]?.run?) | .. | strings, (objects | keys[])
+            (if [del(.jobs[]?.steps[]?.run?) | .. | strings, (objects | keys[]) | select(. != fix_bundle_hash)
                  | select(test("nonce|capability|client_payload|toJSON"; "i"))] | length > 0
                then "verify.yml: the nonce, the capability and the payload may be named only in a run script" else empty end)
           '
@@ -330,7 +423,7 @@ jobs:
                   ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
                (if .jobs | to_entries | any(.value.name != .key) then "release-check.yml: each job name must equal its job id" else empty end)
              end),
-            no_secrets("release-check.yml"), no_token("release-check.yml")
+            no_secrets("release-check.yml"), no_token("release-check.yml"), no_event("release-check.yml")
           '
 
           # 4. Caller template: exact shape, and the only file in templates/.
@@ -349,43 +442,45 @@ jobs:
                (if (.jobs.verifix.with | type) != "object" or (.jobs.verifix.with | keys) != ["commit_sha", "language_profile", "scan_job_id", "schema_version"]
                   then "caller: with must pass exactly the four inputs" else empty end)
              end),
-            no_secrets("caller"), no_token("caller")
+            no_secrets("caller"), no_token("caller"), no_event("caller")
           '
           found="$(find templates -mindepth 1 -printf '%y %p\n' 2> /dev/null)" || fail "templates/: cannot be listed"
           [[ "${found}" == "f ${caller}" ]] || fail "templates/: only caller-verifix.yml is expected, as a regular file"
 
-          # 4b. fixtures.yml: the test workflow. Read-only jobs only. Its job
-          #     names are required checks, so each job must run its own test
-          #     scripts, in plain steps whose failure fails the job. The unit
-          #     job runs the tests of the verify.yml scripts, which rule 2b
-          #     relies on.
+          # 4b. fixtures.yml: the test workflow. Read-only jobs only. All its
+          #     jobs but verify-e2e are required checks. Each job must run its
+          #     own test scripts, in plain steps whose failure fails the job.
+          #     The unit job runs the tests of the verify.yml scripts, which
+          #     rule 2b relies on. An unknown job id is text from the pull
+          #     request, so a fixed label is printed in its place.
           # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems fixtures.yml "${fixtures_json}" '
+            ["bandit-e2e", "bandit-install", "bandit-unit", "e2e", "release-check-selftest", "runner-bundle", "unit",
+             "verify-e2e", "verify-unit"] as $known
+            | def job_label: . as $id | if any($known[]; . == $id) then "fixtures.yml \($id)" else "fixtures.yml, an unknown job" end;
             (if keys != ["jobs", "name", "on", "permissions"] then "fixtures.yml: unexpected top-level keys" else empty end),
             (if .permissions != {} then "fixtures.yml: top-level permissions must be {}" else empty end),
             (if .on != {"push": {"branches": ["main"]}, "pull_request": null}
                then "fixtures.yml: the triggers must be exactly push to main and a plain pull_request" else empty end),
             (if (.jobs | type) != "object" or (.jobs | length) == 0 then "fixtures.yml: jobs must be a non-empty mapping"
              else
-               (.jobs | to_entries[] | .key as $k | .value | job_problems("fixtures.yml \($k)";
+               (.jobs | to_entries[] | (.key | job_label) as $name | .value | job_problems($name;
                     ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
-               (if (.jobs | keys) != ["bandit-e2e", "bandit-install", "bandit-unit", "e2e", "release-check-selftest",
-                                      "runner-bundle", "unit", "verify-unit"]
-                  then "fixtures.yml: the jobs must be exactly the eight required checks" else empty end),
+               (if (.jobs | keys) != $known
+                  then "fixtures.yml: the jobs must be exactly the eight required checks and verify-e2e" else empty end),
                (if .jobs | to_entries | any(.value.name != .key) then "fixtures.yml: each job name must equal its job id" else empty end),
                (.jobs | to_entries[]
                 | (if .key == "unit" then ["unit", "verify-workflow"] else [.key] end | map([["name", "run"], "bash tests/\(.).sh"])) as $want
                 | if [.value.steps[]? | select(.run? // "" | test("bash tests/")) | [keys, .run]] != $want
-                    then "fixtures.yml \(.key): the job must run exactly its own test scripts, each once in a plain step" else empty end)
+                    then "\(.key | job_label): the job must run exactly its own test scripts, each once in a plain step" else empty end)
              end),
-            no_secrets("fixtures.yml"), no_token("fixtures.yml"),
+            no_secrets("fixtures.yml"), no_token("fixtures.yml"), no_event("fixtures.yml"),
             (if [.. | strings | select(test("self-hosted|pull_request_target"))] | length > 0
                then "fixtures.yml: self-hosted and pull_request_target are not allowed" else empty end)
           '
 
           # 5. Version comments on uses lines. yq reads the comment; jq
           #    cannot see comments, so this is the one check made on yq output.
-          #    verify.yml has no uses today, so it must have no comment either.
           comment_re='^(# ?)?v[0-9]+\.[0-9]+\.[0-9]+$'
           for f in "${scan}" "${verify}" "${check}" "${fixtures}"; do
             json="${work}/$(basename "${f}").json"
@@ -439,6 +534,9 @@ jobs:
             "${verify_json}" > /dev/null 2>&1 \
             || fail "verify.yml: VERIFIX_BUNDLE_URL is not https://<callback host>/v1/actions/bundle"
           echo "release-check: the bundle URL is on the callback host"
+          jq -e --slurpfile scan "${scan_json}" '.jobs.report.env == $scan[0].jobs.report.env' \
+            "${verify_json}" > /dev/null 2>&1 \
+            || fail "verify.yml report: the callback URL and the audience must equal those of scan.yml"
 
           # 7. Supply chain of the scan job (ADR-0030 section 7, RC1 AC-12).
           #    The engine and the rules come only from two literal github.com
@@ -459,32 +557,101 @@ jobs:
             || fail "scan.yml fetch: exactly two URLs, the Opengrep binary then the rules asset, as github.com literals"
           mapfile -t calls < <(grep -E '^[[:space:]]*fetch_verified[[:space:]]' "${fetch_run}")
           [[ "${#calls[@]}" -eq 2 ]] || fail "scan.yml fetch: exactly two fetch_verified calls"
-          flat="$(tr '\n' ' ' < "${fetch_run}")"
-          call_re='fetch_verified (opengrep|rules)[\ ]+"(https://[^"]+)"[\ ]+"([0-9a-f]{64})"[\ ]+"\$\{RUNNER_TEMP\}/'
-          rest="${flat}"
-          seen=""
-          while [[ "${rest}" =~ $call_re ]]; do
-            case "${BASH_REMATCH[1]}" in
-              opengrep)
-                [[ "${BASH_REMATCH[2]}" == "${urls[0]}" ]] || fail "scan.yml fetch: the opengrep call must use the Opengrep URL"
-                [[ "${BASH_REMATCH[3]}" == "${opengrep_sha256}" ]] \
-                  || fail "scan.yml fetch: the Opengrep pin must equal the engines.json linux-x64 SHA-256" ;;
-              rules)
-                [[ "${BASH_REMATCH[2]}" == "${urls[1]}" ]] || fail "scan.yml fetch: the rules call must use the rules URL" ;;
-            esac
-            seen+="${BASH_REMATCH[1]} "
-            rest="${rest#*"${BASH_REMATCH[0]}"}"
-          done
-          [[ "${seen}" == "opengrep rules " ]] || fail "scan.yml fetch: each fetch_verified call needs a literal URL and a literal SHA-256"
-          line_of() { grep -n -m 1 -E "$1" "${fetch_run}" | cut -d ':' -f 1; }
-          hash_line="$(line_of 'sha256sum')"
-          chmod_line="$(line_of '(^|[^[:alnum:]_])chmod ')"
-          tar_line="$(line_of '(^|[^[:alnum:]_-])tar ')"
-          [[ -n "${hash_line}" && -n "${chmod_line}" && -n "${tar_line}" ]] || fail "scan.yml fetch: sha256sum, chmod and tar are expected"
-          (( hash_line < chmod_line && hash_line < tar_line )) || fail "scan.yml fetch: the hash check must come before any chmod or tar"
+          # The part below the main marker must be exactly the text on standard
+          # input, comments included. There <url> stands for any github.com
+          # literal and <sha256> for any literal pin, each alone on its line, so
+          # a new version needs no change here. The URLs themselves are checked
+          # above, and rule 11 pins the part above the marker.
+          # exact_main <label> <script file>
+          main_of() { sed '1,/^# ---- verifix: main ----$/d' "$1"; }
+          pin_re='^  "([0-9a-f]{64})" \\$'
+          pins_of() { main_of "$1" | sed -nE "s/${pin_re}/\\1/p"; }
+          exact_main() {
+            local actual want
+            want="$(cat)"
+            actual="$(main_of "$2" | sed -E -e 's|^  "https://github\.com/[A-Za-z0-9_.+/-]+" \\$|  "<url>" \\|' -e "s/${pin_re}/  \"<sha256>\" \\\\/")"
+            [[ "${actual}" == "${want}" ]] \
+              || fail "$1: not exactly the expected main part, where each fetch_verified call needs a literal URL and a literal SHA-256"
+          }
+          exact_main "scan.yml fetch" "${fetch_run}" << 'MAIN'
+          mkdir "${RUNNER_TEMP}/verifix-engine"
+          fetch_verified opengrep \
+            "<url>" \
+            "<sha256>" \
+            "${RUNNER_TEMP}/verifix-engine/opengrep" "${OPENGREP_MAX_BYTES}"
+          install_opengrep "${RUNNER_TEMP}/verifix-engine/opengrep"
+          fetch_verified rules \
+            "<url>" \
+            "<sha256>" \
+            "${RUNNER_TEMP}/verifix-rules.tar" "${RULES_MAX_BYTES}"
+          extract_rules "${RUNNER_TEMP}/verifix-rules.tar" "${RUNNER_TEMP}/verifix-rules"
+          echo "verifix: opengrep ${OPENGREP_VERSION} and rules ${RULES_VERIFIX_VERSION} verified"
+          MAIN
+          mapfile -t pins < <(pins_of "${fetch_run}")
+          [[ "${#pins[@]}" -eq 2 && "${pins[0]}" == "${opengrep_sha256}" ]] \
+            || fail "scan.yml fetch: the Opengrep pin must equal the engines.json linux-x64 SHA-256"
+          # Prints nothing when no line matches; hash_first reports that.
+          line_of() { grep -n -m 1 -E "$2" "$1" | cut -d ':' -f 1 || true; }
+          # hash_first <label> <script file>
+          hash_first() {
+            local hash_line chmod_line tar_line
+            hash_line="$(line_of "$2" 'sha256sum')"
+            chmod_line="$(line_of "$2" '(^|[^[:alnum:]_])chmod ')"
+            tar_line="$(line_of "$2" '(^|[^[:alnum:]_-])tar ')"
+            [[ -n "${hash_line}" && -n "${chmod_line}" && -n "${tar_line}" ]] || fail "$1: sha256sum, chmod and tar are expected"
+            (( hash_line < chmod_line && hash_line < tar_line )) || fail "$1: the hash check must come before any chmod or tar"
+          }
+          hash_first "scan.yml fetch" "${fetch_run}"
           n="$(jq '[.jobs.scan.steps[] | select(.id? != "fetch") | .run // "" | select(test("(^|[^[:alnum:]_-])(chmod|tar|curl|wget) "))] | length' "${scan_json}")"
           [[ "${n}" == "0" ]] || fail "scan.yml: only the fetch step may download, extract or chmod"
           echo "release-check: scan supply chain pinned (opengrep ${opengrep_sha256})"
+
+          # 7b. Supply chain of verify.yml (ADR-0035 section 3.7). It shares the
+          #     action pins, the fetch script and the callback script with
+          #     scan.yml, whose copies are checked above and in rule 10. The
+          #     runner bundle is one more github.com literal with a literal
+          #     pin; rule 10 compares that pin with runner-bundle/SHA256.
+          # same_script <verify.yml job> <step id> <scan.yml job> <id or name> <value>
+          # Exactly one step may match on each side. Rules 7 and 11 find the
+          # fetch step by its id, so this does too. The callback step of
+          # scan.yml has no id, only a name.
+          same_script() {
+            jq -e --slurpfile scan "${scan_json}" --arg job "$1" --arg id "$2" --arg scan_job "$3" --arg key "$4" --arg value "$5" '
+              [.jobs[$job].steps[] | select(.id? == $id) | .run] as $here
+              | [$scan[0].jobs[$scan_job].steps[] | select(.[$key]? == $value) | .run] as $there
+              | ($here | length == 1 and (.[0] | type == "string")) and $here == $there
+            ' "${verify_json}" > /dev/null 2>&1 \
+              || fail "verify.yml $2: the script must be the same text as the one step of scan.yml with the $4 \"$5\""
+          }
+          same_script verify tools scan id fetch
+          same_script report send report name "Send callback"
+          jq -e --slurpfile scan "${scan_json}" '
+            [.jobs[].steps[].uses // empty] | sort == ([$scan[0].jobs[].steps[].uses // empty] | sort)
+          ' "${verify_json}" > /dev/null 2>&1 || fail "verify.yml: each action must have the same SHA as in scan.yml"
+          runner_run="${work}/runner.run"
+          jq -r '.jobs.verify.steps[] | select(.id == "runner") | .run' "${verify_json}" > "${runner_run}"
+          runner_url_re='^https://github\.com/Protevix-Infosec/verifix-actions/releases/download/runner-([0-9]+\.[0-9]+\.[0-9]+)/verifix-runner-([0-9]+\.[0-9]+\.[0-9]+)\.tar$'
+          mapfile -t urls < <(grep -oE 'https?://[^"[:space:]]+' "${runner_run}" | grep -vF -e "\\")
+          [[ "${#urls[@]}" -eq 1 && "${urls[0]}" =~ $runner_url_re && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] \
+            || fail "verify.yml runner: exactly one URL, the runner bundle of one release, as a github.com literal"
+          mapfile -t calls < <(grep -E '^[[:space:]]*fetch_verified[[:space:]]' "${runner_run}")
+          [[ "${#calls[@]}" -eq 1 ]] || fail "verify.yml runner: exactly one fetch_verified call"
+          exact_main "verify.yml runner" "${runner_run}" << 'MAIN'
+          fetch_verified runner \
+            "<url>" \
+            "<sha256>" \
+            "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_MAX_BYTES}"
+          extract_runner "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_TEMP}/verifix-runner"
+          echo "verifix: runner bundle verified"
+          MAIN
+          runner_sha256="$(pins_of "${runner_run}")"
+          function_of() { sed -n '/^fetch_verified() {$/,/^}$/p' "$1"; }
+          [[ -n "$(function_of "${runner_run}")" && "$(function_of "${runner_run}")" == "$(function_of "${fetch_run}")" ]] \
+            || fail "verify.yml runner: fetch_verified must be the same function as in scan.yml"
+          hash_first "verify.yml runner" "${runner_run}"
+          n="$(jq '[.jobs[].steps[] | select(.id != "runner" and .id != "tools") | .run // "" | select(test("(^|[^[:alnum:]_-])(chmod|tar|unzip) "))] | length' "${verify_json}")"
+          [[ "${n}" == "0" ]] || fail "verify.yml: only the steps runner and tools may extract or chmod"
+          echo "release-check: verify supply chain equals that of scan.yml, plus the runner bundle"
 
           # 8. Every workflow file is a regular file that this check reads, so
           #    no other file can hold an unpinned action or an unchecked
@@ -528,7 +695,8 @@ jobs:
           #     review of each change.
           words='pip(?!(e|es|ed|ing|efail|estatus|eline|elines)\b)|\b(uvx?|conda|(micro)?mamba|poetry|pdm|easy_install|setup\.py)\b|curl|wget|urllib|urlopen|http\.client|\bfrom\s+http\s+import\b'
           # Not .git, --no-git-ignore or "Git's"; a path before the name counts.
-          words+='|(^|[^\w.-])(git(?!\x27s\b)|gh|npm|npx|apt)(?!\w)|/dev/(tcp|udp)\b|\brequests\b|\b_?socket\b'
+          words+='|(^|[^\w.-])(git(?!\x27s\b)|gh|npm|npx|pnpm|yarn|apt|docker|podman)(?!\w)|/dev/(tcp|udp)\b'
+          words+='|\brequests\b|\b_?socket\b|\b(httpx|aiohttp)\b'
           # A single | (or |&), and one of these names before that command ends.
           piped='(?<!\|)\|&?(\s|#[^\n]*\n)*[^|;&\n]*?((?<![\w.-])((ba|da|a|k|mk|z|c|tc|fi)?sh|busybox|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|source)(?![\w-])(?!\.\w)|\$\{?(SHELL|BASH)\b|(?<!\S)\.\s+/dev/)'
           # only_expected <label> <text file> <blocks file>: the blocks are
@@ -600,8 +768,11 @@ jobs:
           only_expected scan.yml "${work}/scan.text" "${work}/scan.blocks"
 
           # The fix bundle is the one download without a pinned SHA-256: its
-          # hash comes with the dispatch, and the fetch step checks it.
-          jq -r "${texts}" "${verify_json}" > "${work}/verify-yml.text" 2> /dev/null || fail "verify.yml: unexpected shape"
+          # hash comes with the dispatch, and the fetch step checks it. The
+          # steps tools and send are left out: rule 7b proved that they are the
+          # text of scan.yml, which was checked just above.
+          jq -r "del(.jobs[].steps[] | select(.id == \"tools\" or .id == \"send\") | .run) | ${texts}" \
+            "${verify_json}" > "${work}/verify-yml.text" 2> /dev/null || fail "verify.yml: unexpected shape"
           cat > "${work}/verify-yml.blocks" << 'BLOCKS'
               status="$(printf 'header = "Authorization: Bearer %s"\n' "${capability}" \
                 | curl --disable --config - --silent --fail \
@@ -612,6 +783,14 @@ jobs:
                     "${VERIFIX_BUNDLE_URL}" 2> /dev/null)" || rc=$?
           ---
               echo "verifix: bundle fetch attempt ${attempt}: HTTP ${status}, curl exit ${rc}"
+          ---
+            curl --silent --show-error --fail --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-filesize "${max_bytes}" --connect-timeout 10 --max-time 120 \
+              --retry 2 --retry-delay 3 \
+              --output "${file}" "${url}" || fail "${name}_download_failed"
+          ---
+          head_sha="$(git -C original rev-parse HEAD)"
           BLOCKS
           only_expected verify.yml "${work}/verify-yml.text" "${work}/verify-yml.blocks"
 
@@ -665,7 +844,7 @@ jobs:
           # job gets, so its whole text is pinned: a change to it also changes
           # this value, in the same review. SHA256 is 64 lower-case hex digits
           # and a line feed; tests/runner-bundle.sh compares it with the bundle.
-          build_sha256="b90da635f392f0dc48c810d523268a64927b05304d6521b76ecf9bcad21963a7"
+          build_sha256="42c87ad0f472422bebaf06905c5d501a5f228ebbf135bc19da084bf48b547395"
           bundle_files="$(find runner-bundle -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
             || fail "runner-bundle/: cannot be listed"
           [[ "${bundle_files}" == $'f runner-bundle/SHA256\nf runner-bundle/build.sh' ]] \
@@ -674,6 +853,32 @@ jobs:
             || fail "runner-bundle/build.sh: not the pinned script; a change to it must also change build_sha256 in release-check.yml"
           jq -e -Rs 'test("\\A[0-9a-f]{64}\n\\z")' runner-bundle/SHA256 > /dev/null 2>&1 \
             || fail "runner-bundle/SHA256: must be exactly 64 lower-case hex digits and a line feed"
+          # The bundle that verify.yml fetches is the one built from this
+          # commit: a changed bundled file needs a new release and a new pin
+          # (docs/RELEASING.md).
+          [[ "$(< runner-bundle/SHA256)" == "${runner_sha256}" ]] \
+            || fail "verify.yml runner: the pin of the runner bundle must equal runner-bundle/SHA256"
+
+          # 11. The part of the two fetch scripts above the main marker: the
+          #     functions and constants that the exact main part of rule 7 uses.
+          #     Its text is pinned, comments included, so nothing there can
+          #     redefine a function, skip the main part or fetch something else.
+          #     The three version constants are left out: a new version changes
+          #     only them, the URL and the pin. Any other change also changes the
+          #     value here, in the same review (docs/RELEASING.md). The step tools
+          #     of verify.yml has the same text as scan.yml (rule 7b).
+          fetch_head_sha256="667f8ac29c2c34380061d423622095bfe34bd99610590e563bf8c0a940cf6e31"
+          runner_head_sha256="92fd7feca09da855d00c11d3f2ae32d5217e40d3d386c06d4bd0a41f8a993937"
+          # exact_head <label> <script file> <sha256>
+          exact_head() {
+            local actual
+            actual="$(sed '/^# ---- verifix: main ----$/,$d' "$2" \
+              | sed -E 's/^(OPENGREP|RULES_VERIFIX|RULES_GITLAB)_VERSION="[A-Za-z0-9.+-]+"$/\1_VERSION=/' | sha256sum)"
+            [[ "${actual}" == "$3  -" ]] \
+              || fail "$1: the part above the main marker is not the pinned text; a change to it must also change its SHA-256 in release-check.yml"
+          }
+          exact_head "scan.yml fetch" "${fetch_run}" "${fetch_head_sha256}"
+          exact_head "verify.yml runner" "${runner_run}" "${runner_head_sha256}"
 
           echo "release-check: policy checks passed"
 
