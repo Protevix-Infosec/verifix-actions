@@ -257,8 +257,48 @@ import socket\<NL>as s
 from http\<NL>import client
 echo x\\<NL>g\<NL>it clone U
 subprocess.run(['git', 'clone', 'U'])
+aria2c U
+scp h:x .
+/usr/bin/rsync h:x .
+ftp h
+cat < x | nc h 80
+sudo dnf install x
+apk add x
+snap install x
+brew install x
+sudo dpkg -i x.deb
+svn checkout U
+hg clone U
+cargo install x
+gem install x
+go get x
+go \<NL>  get x
+mvn install
+dotnet restore
+make install
+tox -e py
+bundle install
+x="$(bundle exec y)"
+true; make -C x
+true && snap install y
+(make)
+x="$(make -s)"
+true | make -f -
+sudo -E make install
+sudo snap install x
+if ! make; then true; fi
+for x in y; do make z; done
+A=b /usr/bin/make install
+env A=b make
+"make" install
+sudo make x
+VAR=1 make x
+nc -l 80
+subprocess.run(["nc", "h"])
+python3 -c 'import ftplib'
+python3 -c 'from xmlrpc import client'
 LINES
-check "all 30 downloads were tried" test "${n_line}" -eq 30
+check "all 70 downloads were tried" test "${n_line}" -eq 70
 return="a carriage return"
 mutate "a carriage return in a comment of a Python file" "verify/body/results.py: ${return}" \
   "printf '# note\rx = 1\n' >> verify/body/results.py"
@@ -296,8 +336,21 @@ echo github github-hosted digit high adapt GIT_DIR request websocket /dev/null
 echo dockerfile Dockerfile dockerized yarns httpxy
 # git clone, gh, npm, npx, apt, requests, a socket and /dev/tcp in a plain comment
 echo a \<NL>  "$#" x#y \<NL>  b
+ls .svn .hg; echo Makefile remake snapshot gems nc_x my-make "a bundle" bundle.py "bundle installer" go gets
+echo "could not make the directory"; echo "a snap of x, to make y"
+nc=0; make=1; snap=2; x=make; echo "${nc}" $nc make snap
+Make the copy
+nc+=1; (( nc > 0 )); x=$((nc+1)); y=$((nc - 1)); f() { local nc; }; read -r nc; for nc in 1 2; do z="${nc:-0}"; done
 LINES
-check "all 6 near misses were tried" test "${n_line}" -eq 6
+check "all 11 near misses were tried" test "${n_line}" -eq 11
+# Long input must not make the check slow. It takes seconds; the limit is far
+# above that, also for a busy machine.
+echo "timeout 90 bash \"${T}/policy.sh\"" > "${T}/policy-timed.sh"
+policy="${T}/policy-timed.sh"
+mutate "long input is checked in time" "" "{ yes '' | head -n 20000; yes -- -a | head -n 7000; yes A=b | head -n 5000; yes env | head -n 5000
+  yes ';-' | head -n 50000 | tr -d '\n'; echo; yes '(A=' | head -n 33000 | tr -d '\n'; echo
+  yes a/ | head -n 50000 | tr -d '\n'; echo; printf '%100000s\n' ''; } >> ${bandit}"
+unset policy
 mutate "an env value that ends in a backslash does not join the next one" "fixtures.yml: pip, another installer" \
   "yq -i '.jobs.unit.steps[0].env = {\"A\": \"x\\\\\", \"B\": \"g\\\\\nit clone U\"}' ${fixtures}"
 mutate "a changed git command in the scan job" "scan.yml: ${changed}" "sed -i 's/ rev-parse HEAD)/ rev-parse HEAD~1)/' ${scan}"
@@ -446,8 +499,9 @@ mutate "Bandit in the scan job" "must not use Bandit or pip" \
   "eval \"\${ADD}\"; add ${scan} 'bash verify/bandit/bandit.sh install'"
 mutate "a hashed pip install in the scan job" "must not use Bandit or pip" \
   "eval \"\${ADD}\"; add ${scan} 'pip install --require-hashes --only-binary=:all: -r x.txt'"
-mutate "a Bandit step name in the scan job" "must not use Bandit or pip" \
+mutate "a Bandit step name in the scan job" "the steps must be exactly the seven expected ones" \
   "sed -i 's/^      - name: Validate inputs$/      - name: Validate BANDIT inputs/' ${scan}"
+mutate "Bandit in upper case in a script of scan.yml" "must not use Bandit or pip" "eval \"\${ADD}\"; add ${scan} 'x=BANDIT'"
 mutate "a comment about Bandit in scan.yml passes" "" "sed -i '1s/^/# Bandit is not used here.\n/' ${scan}"
 
 # verify.yml: its exact structure.
@@ -606,19 +660,22 @@ vary "a line added to tools" "${same_tools}" "${job}.steps[$(at ${job} tools)].r
 vary "a line added to send" "${same_send}" "${report}.steps[3].run += \"true\\n\""
 mutate "scan.yml's callback script changed alone" "${same_send}" "sed -i 's/^          max_attempts=4\$/          max_attempts=5/' ${scan}"
 # The step of scan.yml that tools is compared with is the one with the id fetch,
-# as in rules 7 and 11, whatever its name is. Only one step may match.
+# as in rules 7 and 11. Rule 2 fixes the steps of scan.yml by id and name, so a
+# second step that could match is refused there already.
+scan_steps="scan.yml scan: the steps must be exactly the seven expected ones, by id and name, in this order"
+report_steps="scan.yml report: the steps must be exactly the four expected ones, by id and name, in this order"
 other='{"name": "Fetch and verify Opengrep and the rules bundle", "run": "true"}'
 old_name="yq -i '(.jobs.scan.steps[] | select(.id == \"fetch\")).name = \"Fetch\" | .jobs.scan.steps += [${other}]' ${scan}"
-mutate "another step of scan.yml under the name of the fetch step, and tools with its script" "${same_tools}" \
+mutate "another step of scan.yml under the name of the fetch step, and tools with its script" "${scan_steps}" \
   "${old_name}; yq -i '${job}.steps[$(at ${job} tools)].run = \"true\"' ${verify}"
-mutate "another step of scan.yml under the name of the fetch step does not matter to tools" "" "${old_name}"
-mutate "a second step with the id fetch in scan.yml" "the scan job needs exactly one step with id fetch" \
+mutate "another step of scan.yml under the name of the fetch step" "${scan_steps}" "${old_name}"
+mutate "a second step with the id fetch in scan.yml" "${scan_steps}" \
   "yq -i '.jobs.scan.steps += [.jobs.scan.steps[] | select(.id == \"fetch\")]' ${scan}"
-mutate "the callback step of scan.yml twice" "${same_send}" \
+mutate "the callback step of scan.yml twice" "${report_steps}" \
   "yq -i '.jobs.report.steps += [.jobs.report.steps[] | select(.name == \"Send callback\")]' ${scan}"
-mutate "a second step named Send callback in scan.yml" "${same_send}" \
+mutate "a second step named Send callback in scan.yml" "${report_steps}" \
   "yq -i '.jobs.report.steps += [{\"name\": \"Send callback\", \"run\": \"true\"}]' ${scan}"
-mutate "no step named Send callback in scan.yml" "${same_send}" "sed -i 's/^      - name: Send callback\$/      - name: Send/' ${scan}"
+mutate "no step named Send callback in scan.yml" "${report_steps}" "sed -i 's/^      - name: Send callback\$/      - name: Send/' ${scan}"
 for id in checkout upload; do
   vary "another SHA for ${id}" "each action must have the same SHA as in scan.yml" \
     "${job}.steps[$(at ${job} ${id})].uses |= sub(\"@.\", \"@0\")"
@@ -774,9 +831,11 @@ mutate "verify.yml: another log line for an attempt" "verify.yml: ${changed}" "s
 mutate "verify.yml: a second download" "verify.yml: pip, another installer" "eval \"\${ADD}\"; add ${verify} 'curl -o x U'"
 mutate "verify.yml: pip" "verify.yml: pip, another installer" "eval \"\${ADD}\"; add ${verify} 'pip install x'"
 mutate "verify.yml: a pipe into a shell" "verify.yml: ${piped}" "eval \"\${ADD}\"; add ${verify} 'cat x | sh'"
-# Nothing calls verify.yml, and scan.yml does not name what belongs to it.
+# Only the job verify of scan.yml calls verify.yml, and scan.yml does not name
+# what belongs to it.
 call='{"uses": "./.github/workflows/verify.yml"}'
-mutate "scan.yml calls verify.yml" "scan.yml: jobs must be exactly" "yq -i '.jobs.verify = ${call}' ${scan}"
+mutate "scan.yml calls verify.yml without its condition, permissions and inputs" "scan.yml verify: the job must be exactly" \
+  "yq -i '.jobs.verify = ${call}' ${scan}"
 mutate "scan.yml's scan job calls verify.yml" "scan.yml scan: unexpected job keys" "yq -i '.jobs.scan = ${call}' ${scan}"
 mutate "fixtures.yml calls verify.yml" "fixtures.yml, an unknown job: unexpected job keys" "yq -i '.jobs.verify = ${call}' ${fixtures}"
 mutate "release-check.yml calls verify.yml" "release-check.yml: jobs must be exactly" \
@@ -784,20 +843,218 @@ mutate "release-check.yml calls verify.yml" "release-check.yml: jobs must be exa
 mutate "the caller template calls verify.yml" "caller: the job must call scan.yml" \
   "sed -i 's|workflows/scan.yml@|workflows/verify.yml@|' templates/caller-verifix.yml"
 mutate "a second copy of verify.yml" "unexpected file in .github/workflows" "cp ${verify} .github/workflows/verify.yaml"
-for word in verify.yml verify.yaml runner-bundle/SHA256 verifix-runner-1.0.0.tar /v1/actions/bundle verifix-bundle \
+not_named="a scan job must not name a path under verify/, the runner bundle, the fix bundle or its capability"
+only_call="verify.yml may be named only in the call of the job verify and in YAML comments"
+for word in verify/verify.sh verify/limits.json runner-bundle/SHA256 verifix-runner-1.0.0.tar /v1/actions/bundle verifix-bundle \
   VERIFIX_BUNDLE_URL bundle_sha256 bundle_capability; do
-  mutate "scan.yml names ${word}" "a scan job must not name verify.yml" "eval \"\${ADD}\"; add ${scan} 'x=${word}'"
+  mutate "scan.yml names ${word}" "${not_named}" "eval \"\${ADD}\"; add ${scan} 'x=${word}'"
 done
-mutate "scan.yml has an env key named after the capability" "a scan job must not name verify.yml" \
+for word in verify.yml verify.yaml VERIFY.YML; do
+  mutate "scan.yml names ${word} in a script" "${only_call}" "eval \"\${ADD}\"; add ${scan} 'x=${word}'"
+  mutate "scan.yml names ${word} in a comment of a script" "${only_call}" "eval \"\${ADD}\"; add ${scan} '# as in ${word}'"
+done
+mutate "scan.yml names verify.yml in an input description" "${only_call}" \
+  "yq -i '.on.workflow_call.inputs.commit_sha.description = \"for verify.yml\"' ${scan}"
+mutate "a YAML comment in scan.yml says verify.yml and passes" "" "sed -i '1s/^/# verify.yml\n/' ${scan}"
+mutate "scan.yml has an env key named after the capability" "scan.yml scan: the env of the steps must stay exactly as it is" \
   "sed -i '0,/^          SCAN_JOB_ID: /s//          CAPABILITY: x\n&/' ${scan}"
 # Each word alone, in a script line and in a YAML comment.
 for word in "fix bundle" fix-bundle fix_bundle FixBundle "runner bundle" runner_bundle "Verifix runner" verifix-verify \
-  verifix_verify bundle_url VERIFY.YML; do
-  mutate "scan.yml says ${word}" "a scan job must not name verify.yml" "eval \"\${ADD}\"; add ${scan} 'x=\"${word}\"'"
+  verifix_verify bundle_url verify/bundle; do
+  mutate "scan.yml says ${word}" "${not_named}" "eval \"\${ADD}\"; add ${scan} 'x=\"${word}\"'"
 done
-for word in verify.yml "fix bundle" runner-bundle bundle_capability; do
-  mutate "a YAML comment in scan.yml says ${word}" "a scan job must not name verify.yml" "sed -i '1s/^/# ${word}\n/' ${scan}"
+for word in verify/verify.sh "fix bundle" runner-bundle bundle_capability; do
+  mutate "a YAML comment in scan.yml says ${word}" "${not_named}" "sed -i '1s|^|# ${word}\n|' ${scan}"
 done
+# Rule 5 in the other workflows, and names of runners and triggers in scan.yml.
+for f in ${scan} .github/workflows/release-check.yml ${fixtures}; do
+  used='.jobs[] | select(has("steps")) | .steps[] | select(.uses == "actions/checkout@*") | .uses'
+  mutate "${f}: an action without a version comment" "${f}: a uses version comment is not vX.Y.Z" \
+    "yq -i '(${used}) line_comment = \"\"' ${f}"
+  mutate "${f}: an action with a malformed version comment" "${f}: a uses version comment is not vX.Y.Z" \
+    "yq -i '(${used}) line_comment = \"v7.0\"' ${f}"
+done
+# scan.yml: its exact structure, and the routing to verify.yml.
+# alter <name> <expected message fragment> <yq program>: changes scan.yml.
+alter() { mutate "scan.yml: $1" "$2" "yq -i '$3' ${scan}"; }
+# script_line <name> <expected message fragment> <job> <step name> <line>: adds
+# the line at the end of that step's script.
+script_line() {
+  export LINE="$5"$'\n'
+  alter "$1" "$2" "(.jobs.$3.steps[] | select(.name == \"$4\")).run += strenv(LINE)"
+}
+alter "another top-level key" "scan.yml: unexpected top-level keys" '.env.X = "1"'
+alter "another workflow name" "scan.yml: the workflow name must stay" '.name = "scan"'
+alter "top-level permissions" "scan.yml: top-level permissions must be {}" '.permissions = {"contents": "read"}'
+alter "another default shell" "scan.yml: defaults must be" '.defaults.run.shell = "sh"'
+alter "a second trigger" "scan.yml: the only trigger" '.on.push = {"branches": ["main"]}'
+inputs="scan.yml: workflow_call must have exactly the four required string inputs"
+alter "a fifth input" "${inputs}" '.on.workflow_call.inputs.x = {"type": "string", "required": true}'
+alter "an input removed" "${inputs}" 'del(.on.workflow_call.inputs.commit_sha)'
+alter "an optional input" "${inputs}" '.on.workflow_call.inputs.commit_sha.required = false'
+alter "an input with a default" "${inputs}" '.on.workflow_call.inputs.commit_sha.default = "x"'
+alter "another input type" "${inputs}" '.on.workflow_call.inputs.commit_sha.type = "number"'
+alter "a workflow output" "${inputs}" '.on.workflow_call.outputs.x.value = "x"'
+alter "a workflow secret" "scan.yml: secrets are not allowed" '.on.workflow_call.secrets.X.required = true'
+three_jobs="scan.yml: jobs must be exactly scan, report and verify"
+for key in scan report verify; do
+  alter "no job ${key}" "${three_jobs}" "del(.jobs.${key})"
+done
+alter "a fourth job" "${three_jobs}" '.jobs.more = .jobs.report'
+alter "a second job that calls verify.yml" "${three_jobs}" '.jobs.more = .jobs.verify'
+alter "the calling job under another id" "${three_jobs}" '.jobs.check = .jobs.verify | del(.jobs.verify)'
+# The calling job.
+calling="scan.yml verify: the job must be exactly the local call of verify.yml"
+for ref in Protevix-Infosec/verifix-actions/.github/workflows/verify.yml@v0.3.0 \
+  Protevix-Infosec/verifix-actions/.github/workflows/verify.yml@3d3c42e5aac5ba805825da76410c181273ba90b1 \
+  someone/verifix-actions/.github/workflows/verify.yml@3d3c42e5aac5ba805825da76410c181273ba90b1 \
+  ./.github/workflows/verify.yml@main ./.github/workflows/verify.yaml ./.github/workflows/scan.yml \
+  .github/workflows/verify.yml; do
+  alter "the job verify calls ${ref}" "${calling}" ".jobs.verify.uses = \"${ref}\""
+done
+for change in '.name = "verify"' '.steps = [{"run": "true"}]' '.permissions.actions = "read"' '.permissions.contents = "write"' \
+  '.permissions = "write-all"' '.secrets = "inherit"' '.needs = "scan"' '."timeout-minutes" = 30' '."runs-on" = "ubuntu-24.04"' \
+  '.concurrency.group = "x"' '.strategy.matrix.x = [1]' '."continue-on-error" = true' '.env.X = "1"' '.outputs.x = "x"' \
+  '.with.x = "1"' '.with.schema_version = "2"' '.with.commit_sha = "${{ github.event.client_payload.commit_sha }}"' \
+  '.with.language_profile = "${{ inputs.commit_sha }}"'; do
+  alter "a change to the job verify: ${change}" "${calling}" ".jobs.verify${change}"
+done
+for key in permissions permissions.contents 'permissions."id-token"' uses with with.scan_job_id; do
+  alter "the job verify without ${key}" "${calling}" "del(.jobs.verify.${key})"
+done
+alter "inherited secrets for the job verify" "scan.yml: secrets are not allowed" '.jobs.verify.secrets = "inherit"'
+# The conditions that route a payload.
+alter "no condition on the job verify" "${calling}" 'del(.jobs.verify.if)'
+alter "no condition on the job scan" "scan.yml scan: the condition must stay" 'del(.jobs.scan.if)'
+for change in 'sub("verify", "VERIFY")' 'sub("=", "!")' '. + " || always()"' '"always()"' 'true' 'sub("kind", "Kind")' \
+  '"${{ " + . + " }}"' 'sub("client_payload.", "client_payload.x.")'; do
+  alter "another condition on the job verify: ${change}" "${calling}" ".jobs.verify.if |= (${change})"
+  alter "another condition on the job scan: ${change}" "scan.yml scan: the condition must stay" ".jobs.scan.if |= (${change})"
+done
+alter "the two conditions swapped" "${calling}" \
+  '.jobs.scan.if as $c | .jobs.scan.if = .jobs.verify.if | .jobs.verify.if = $c'
+for value in 'always()' "github.event.client_payload.kind != \\\"verify\\\""; do
+  alter "a condition on the job report: ${value}" "scan.yml report: unexpected job keys" ".jobs.report.if = \"${value}\""
+done
+alter "the job report does not wait" "scan.yml report: unexpected job keys" 'del(.jobs.report.needs)'
+alter "the job report waits for more" "scan.yml report: needs must be scan" '.jobs.report.needs = ["scan", "verify"]'
+# The steps: ids, names and order.
+true_step='{"name": "More", "run": "true"}'
+for i in 0 1 2 3 4 5 6; do
+  alter "scan step ${i} left out" "${scan_steps}" "del(.jobs.scan.steps[${i}])"
+  alter "another name for scan step ${i}" "${scan_steps}" ".jobs.scan.steps[${i}].name += \" x\""
+  alter "another id for scan step ${i}" "${scan_steps}" ".jobs.scan.steps[${i}].id = \"x\""
+done
+for i in 0 1 2 3; do
+  alter "report step ${i} left out" "${report_steps}" "del(.jobs.report.steps[${i}])"
+  alter "another name for report step ${i}" "${report_steps}" ".jobs.report.steps[${i}].name += \" x\""
+  alter "another id for report step ${i}" "${report_steps}" ".jobs.report.steps[${i}].id = \"x\""
+done
+fetch_at="$(yq '.jobs.scan.steps | to_entries | .[] | select(.value.id == "fetch") | .key' "${repo}/${scan}")"
+alter "a step before fetch" "${scan_steps}" ".jobs.scan.steps |= .[:${fetch_at}] + [${true_step}] + .[${fetch_at}:]"
+alter "a step after fetch" "${scan_steps}" ".jobs.scan.steps |= .[:$((fetch_at + 1))] + [${true_step}] + .[$((fetch_at + 1)):]"
+alter "a step after the last one" "${scan_steps}" ".jobs.scan.steps += [${true_step}]"
+alter "a step of the report job before the first one" "${report_steps}" ".jobs.report.steps |= [${true_step}] + ."
+alter "the report steps in another order" "${report_steps}" '.jobs.report.steps |= [.[0], .[2], .[1], .[3]]'
+alter "the scan steps in another order" "${scan_steps}" '.jobs.scan.steps |= [.[0], .[2], .[1]] + .[3:]'
+# The env, the action settings and the outputs.
+scan_env="scan.yml scan: the env of the steps must stay exactly as it is"
+report_env="scan.yml report: the env of the steps must stay exactly as it is"
+alter "BASH_ENV on the fetch step" "${scan_env}" "(.jobs.scan.steps[] | select(.id == \"fetch\")).env.BASH_ENV = \"src/x.sh\""
+alter "BASH_ENV on the validate step" "${scan_env}" "(.jobs.scan.steps[] | select(.id == \"validate\")).env.BASH_ENV = \"x\""
+alter "another commit in the env of the scan step" "${scan_env}" \
+  "(.jobs.scan.steps[] | select(.id == \"scan\")).env.COMMIT_SHA = \"\${{ github.sha }}\""
+alter "a value missing in the env of validate" "${scan_env}" "del(.jobs.scan.steps[1].env.LANGUAGE_PROFILE)"
+alter "BASH_ENV on the callback step" "${report_env}" ".jobs.report.steps[3].env.BASH_ENV = \"x\""
+alter "another digest in the env of the body step" "${report_env}" ".jobs.report.steps[2].env.ARTIFACT_DIGEST = \"x\""
+alter "an env of the scan job" "scan.yml scan: unexpected job keys" '.jobs.scan.env.BASH_ENV = "x"'
+alter "another value in the env of the report job" "job env must hold exactly the two callback constants" '.jobs.report.env.BASH_ENV = "x"'
+scan_uses="scan.yml scan: only the checkout and the upload use an action, with exactly the expected settings"
+for change in '[2].with.ref = "main"' '[2].with.path = "."' '[2].with.submodules = true' '[2].with.token = "x"' '[2].with."fetch-depth" = 0' \
+  '[6].with."retention-days" = 90' '[6].with.name = "x"' '[6].with.archive = true' '[6].with."if-no-files-found" = "warn"' \
+  '[6].with.path = "src"' '[4].with.x = "1"'; do
+  alter "an action setting: ${change}" "${scan_uses}" ".jobs.scan.steps${change}"
+done
+alter "the artifact without an overwrite setting" "${scan_uses}" 'del(.jobs.scan.steps[6].with.overwrite)'
+report_uses="scan.yml report: only the download uses an action, with exactly the expected settings"
+alter "a digest mismatch that only warns" "${report_uses}" '.jobs.report.steps[1].with."digest-mismatch" = "warn"'
+alter "a download by name" "${report_uses}" 'del(.jobs.report.steps[1].with."artifact-ids") | .jobs.report.steps[1].with.name = "x"'
+scan_outputs="scan.yml scan: the job outputs must be exactly the name, id and digest of the artifact"
+alter "another job output" "${scan_outputs}" '.jobs.scan.outputs.x = "${{ steps.scan.outputs.x }}"'
+alter "another value of a job output" "${scan_outputs}" '.jobs.scan.outputs.artifact_digest = "x"'
+alter "an output of the report job" "scan.yml report: unexpected job keys" '.jobs.report.outputs.x = "x"'
+one_output="scan.yml scan: the only step output must be the artifact name"
+for cmd in 'echo "x=1" >> "${GITHUB_OUTPUT}"' 'echo "::set-output name=x::y"'; do
+  script_line "an output of the platform step: ${cmd}" "${one_output}" scan "Check runner platform" "${cmd}"
+  script_line "an output of the report job: ${cmd}" "scan.yml report: no step may set an output" report "Send callback" "${cmd}"
+done
+script_line "a second output of the scan step" "${one_output}" scan "Scan (Opengrep)" 'echo "artifact_name=x" >> "${GITHUB_OUTPUT}"'
+no_files="scan.yml: no script may write to GITHUB_ENV, GITHUB_PATH, GITHUB_STATE or the summary"
+for name in GITHUB_ENV GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY; do
+  script_line "a scan step that writes ${name}" "${no_files}" scan "Validate inputs" "echo x >> \"\${${name}}\""
+  script_line "a report step that writes ${name}" "${no_files}" report "Validate inputs and scan outputs" "echo x >> \"\${${name}}\""
+done
+for word in set-env add-path save-state; do
+  script_line "the old command ${word}" "${no_files}" scan "Validate inputs" "echo \"::${word} name=x::y\""
+done
+for word in self-hosted pull_request_target; do
+  script_line "the word ${word} in a script" "scan.yml: self-hosted and pull_request_target are not allowed" scan \
+    "Validate inputs" "x=${word}"
+done
+# Expressions and names outside their expected places.
+scan_places="scan.yml: an expression outside its expected places"
+alter "an expression in a step name" "${scan_places}" '.jobs.scan.steps[1].name = "${{ github.sha }}"'
+alter "an expression in an input description" "${scan_places}" '.on.workflow_call.inputs.commit_sha.description = "${{ github.sha }}"'
+alter "an expression in the workflow name" "${scan_places}" '.name = "${{ github.sha }}"'
+alter "an expression in the env of the report job" "${scan_places}" '.jobs.report.env.X = "${{ github.sha }}"'
+scan_inside="scan.yml: the nonce and the payload may be named only in a run script and in the two conditions"
+for word in nonce client_payload toJSON; do
+  alter "only the word ${word} in an env" "${scan_inside}" ".jobs.scan.steps[4].env.X = \"${word}\""
+done
+alter "the payload in another condition" "${scan_inside}" '.jobs.report.if = "github.event.client_payload.kind"'
+alter "a URL in a key" "a URL appears outside" '.jobs.scan.steps[4].env."HTTPS://example.com/x" = "1"'
+# The script lines that read the event file or name the nonce.
+event_lines="scan.yml: the script lines that name the nonce, the payload or the event file must be exactly the expected ones"
+n_line=0
+while IFS= read -r line; do
+  n_line=$((n_line + 1))
+  for place in "scan@Check runner platform" "scan@Validate inputs" "scan@Scan (Opengrep)" "report@Validate inputs and scan outputs" \
+    "report@Verify artifact and build callback body"; do
+    script_line "${place#*@}: ${line}" "${event_lines}" "${place%%@*}" "${place#*@}" "${line}"
+  done
+done << 'LINES'
+cat "${GITHUB_EVENT_PATH}"
+cat $GITHUB_EVENT_PATH
+jq . "${event}"
+echo "${nonce}"
+payload_field nonce '.*'
+jq -r .client_payload "${x}"
+cat "${RUNNER_TEMP}/_github_workflow/event.json"
+cat "${GITHUB_EVENT_PATH}" # note
+echo "${NONCE}"
+jq -r .Client_Payload "${x}"
+cat "${Event}"
+LINES
+check "all 11 uses of the event were tried" test "${n_line}" -eq 11
+# A line that starts with # is a comment only outside strings and here-documents.
+print='$(cat "${GITHUB_EVENT_PATH}")'
+script_line "the event in a string, after a #" "${event_lines}" scan "Validate inputs" $'echo "log\n# '"${print}"'"'
+script_line "the event in a here-document, after a #" "${event_lines}" report "Validate inputs and scan outputs" \
+  $'cat << END\n# '"${print}"$'\nEND'
+script_line "a comment line about the event joined to the line before it" "${event_lines}" scan "Validate inputs" \
+  $'echo x \\\n# the event'
+body_step="Verify artifact and build callback body"
+mask='echo "::add-mask::${nonce}"'
+script_line "a listed line repeated" "${event_lines}" report "${body_step}" "${mask}"
+export LINE="${mask}"$'\n'
+mutate "scan.yml: a listed line moved to another step" "${event_lines}" \
+  "sed -i '/^ *echo \"::add-mask::\${nonce}\"\$/d' ${scan}
+  yq -i '(.jobs.report.steps[] | select(.name == \"Send callback\")).run |= strenv(LINE) + .' ${scan}"
+script_line "a script comment about the nonce and the event passes" "" scan "Validate inputs" '# The nonce is in the event file, see EVENT_PATH.'
+mutate "scan.yml: the event printed by a check of its form" "${event_lines}" \
+  "sed -i 's|^\( *\"\${event}\"\) > /dev/null 2>&1 .. fail \"event_payload_invalid\"\$|\1|' ${scan}"
+mutate "scan.yml: a seventh payload field" "${event_lines}" "sed -i 's/keys == \[\"commit_sha\", /&\"extra\", /' ${scan}"
+mutate "scan.yml: the text 1 accepted as the schema version" "${event_lines}" "sed -i 's/ | \. == 2 or \. == \"2\"/& or . == \"1\"/' ${scan}"
 # The step names, and expressions outside their expected places.
 places="verify.yml: an expression outside its expected places"
 vary "an expression in a step name" "${places}" "${job}.steps[1].name = \"\${{ github.sha }}\""
@@ -860,7 +1117,7 @@ for change in 'del(.on.push)' 'del(.on.pull_request)' '.on.push.branches = ["dev
   mutate "fixtures.yml triggers: ${change}" "${triggers}" "yq -i '${change}' ${fixtures}"
 done
 for word in "fix  bundle" "runner - bundle" "verifix -_ runner" "verifix  verify"; do
-  mutate "scan.yml says ${word}, with a run between the words" "a scan job must not name verify.yml" \
+  mutate "scan.yml says ${word}, with a run between the words" "${not_named}" \
     "sed -i '1s/^/# ${word}\n/' ${scan}"
 done
 one="fixtures.yml unit: ${own}"
@@ -1084,7 +1341,7 @@ mutate "persist-credentials twice, in another case" "fixtures.yml unit: ${keeps}
   "yq -i '${this}.with.\"Persist-Credentials\" = true' ${fixtures}"
 vary "a checkout that keeps its credentials" "verify.yml verify: ${keeps}" "${job}.steps |= [${checkout}] + ."
 report_cases
-check "every case has run" test "${n}" -gt 700
+check "every case has run" test "${n}" -gt 1000
 check "actionlint reads every workflow" test "$(yq '.jobs.policy.steps[] | select(.name == "actionlint") | .run' \
   "${repo}/.github/workflows/release-check.yml" | grep -oE '\.github/workflows/[a-z-]+\.yml' | sort | paste -sd ' ')" \
   == "$(cd "${repo}" && find .github/workflows -type f | sort | paste -sd ' ')"

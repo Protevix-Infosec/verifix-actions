@@ -1,7 +1,8 @@
 # Verifix reusable verify workflow: checks one proposed fix.
 #
-# NOT IN USE YET: nothing calls this workflow. scan.yml does not route to it
-# and the caller template does not name it. A later change adds the routing.
+# Called only by the job `verify` of scan.yml, for a dispatch payload of the kind
+# `verify`. That is a local reference, so both files are from the same commit.
+# The caller template names scan.yml only.
 # Design: Verifix ADR-0026 (Accepted) sections 1 to 4, ADR-0030 (Accepted)
 # sections 3 to 7 (fix bundle, dispatch payload v2, bundle fetch, verify job,
 # pinned engines) and ADR-0035 (Accepted) sections 3 to 5 (this file, the

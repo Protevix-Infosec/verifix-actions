@@ -1,15 +1,32 @@
 # verifix-actions
 
-The public reusable GitHub Actions workflow that Verifix runs in a customer's own GitHub Actions. Verifix never runs customer code on its own infrastructure. It sends a `repository_dispatch` event to the customer's repository. A small caller file there calls the workflow in this repository, pinned by full commit SHA, and the workflow reports back to Verifix with one authenticated HTTPS callback.
+The public reusable GitHub Actions workflows that Verifix runs in a customer's own GitHub Actions. Verifix never runs customer code on its own infrastructure. It sends a `repository_dispatch` event to the customer's repository. A small caller file there calls `scan.yml` in this repository, pinned by full commit SHA, and the workflow reports back to Verifix with one authenticated HTTPS callback.
 
-## What the workflow does
+## What the workflows do
 
-This is release candidate RC1. v0 (the M1 demo release) ran a stub scan; RC1 runs a real Opengrep scan. `.github/workflows/scan.yml` has two jobs.
+There are two reusable workflows. `scan.yml` scans a commit, and `verify.yml` checks a proposed fix. The caller file names only `scan.yml`. v0.1.0 (the M1 demo release) ran a stub scan, and the RC1 releases `v0.2.0-rc.1` and `v0.2.0-rc.2` run a real Opengrep scan. None of them has `verify.yml`, and no release with it has been tagged yet.
+
+### Routing
+
+For a release with `verify.yml`, Verifix sends dispatch payload version 2. Its `kind` decides which jobs of `scan.yml` run (Verifix ADR-0035 §3):
+
+| `kind` | What runs |
+| --- | --- |
+| `verify` | The job `verify` of `scan.yml`. It has no steps: it calls `./.github/workflows/verify.yml`, which GitHub takes from the same commit as `scan.yml`. So one pinned SHA covers both files. `scan` and `report` are skipped |
+| Anything else, or none | The jobs `scan` and `report`. Their Validate steps accept only the exact text `scan`. The job `verify` is skipped |
+
+GitHub compares text without regard to case, so `VERIFY` also goes to `verify.yml`, whose Validate steps accept only the exact text `verify`. Every run therefore has a skipped job. Payload version 1 is refused. Only the releases without `verify.yml` accept it.
+
+The calling job has `contents: read` and `id-token: write`, because a called workflow can only keep or reduce the permissions of its caller. No code runs with both: each job in `verify.yml` has one of them.
+
+### Scan
+
+`.github/workflows/scan.yml` scans a commit in two jobs.
 
 **scan** (`contents: read` only, no OIDC access):
 
 1. Checks that the runner is Linux X64. Any other platform fails with `unsupported_runner_arch` before anything is downloaded.
-2. Validates every input against a strict pattern. `language_profile` is `<ecosystem>-<runtime>` from the supported matrix: `python-3.11`, `python-3.12`, `javascript-20`, `javascript-22`, `java-17` or `java-21`. A `java-*` profile gets the longer Java time limit.
+2. Validates the dispatch payload in the event file: exactly the six fields `schema_version` (2), `kind` (`scan`), `scan_job_id`, `commit_sha`, `language_profile` and `nonce`, each value but the nonce in its exact form. The four inputs must equal the dispatched values. A refused value is never printed. `language_profile` is `<ecosystem>-<runtime>` from the supported matrix: `python-3.11`, `python-3.12`, `javascript-20`, `javascript-22`, `java-17` or `java-21`. A `java-*` profile gets the longer Java time limit.
 3. Checks out the dispatched commit with `persist-credentials: false`, and confirms that `git rev-parse HEAD` equals it.
 4. Enforces the caps of at most 10,000 files and 200 MB. Over a cap, the job fails and no scan runs.
 5. Downloads the Opengrep 1.33.1 binary from the Opengrep GitHub release and the Verifix rules bundle from this repository's `rules-<version>` release. Each file must match a SHA-256 pin baked into `scan.yml` before it is made executable, listed or extracted. A mismatch fails the job. The bundle is a plain tar. It is accepted only if:
@@ -22,11 +39,12 @@ This is release candidate RC1. v0 (the M1 demo release) ran a stub scan; RC1 run
 
 **report** (`id-token: write` only, never checks out code):
 
-1. Downloads the artifact by id and checks its SHA-256 against the scan job's output.
-2. Checks the results against the closed v2 schema: exact fields, one `opengrep` engine entry at the pinned version, valid paths and lines, no duplicate items, and no findings unless the scan is `ok`.
-3. Builds the v2 callback body (`version: 2`, `kind: "scan"`, with `scan_status`, `engines` and `findings`). The nonce is read from the dispatch event and is never printed.
-4. Requests a GitHub OIDC token with audience `verifix:local:actions-callback:v1`.
-5. POSTs the body to `https://verifix-cb.protevixinfosec.com/v1/actions/callback`. It retries at most 3 times, only on 5xx or network errors, honouring `Retry-After` and requesting a new token for each attempt.
+1. Validates the payload and the inputs again, in the same way, and the outputs of the scan job.
+2. Downloads the artifact by id and checks its SHA-256 against the scan job's output.
+3. Checks the results against the closed v2 schema: exact fields, one `opengrep` engine entry at the pinned version, valid paths and lines, no duplicate items, and no findings unless the scan is `ok`.
+4. Builds the v2 callback body (`version: 2`, `kind: "scan"`, with `scan_status`, `engines` and `findings`). The nonce is read from the dispatch event, checked against its exact form and masked in the job log.
+5. Requests a GitHub OIDC token with audience `verifix:local:actions-callback:v1`.
+6. POSTs the body to `https://verifix-cb.protevixinfosec.com/v1/actions/callback`. It retries at most 3 times, only on 5xx or network errors, honouring `Retry-After` and requesting a new token for each attempt.
 
 The callback URL and the audience are constants baked into each release. They are never read from the event or from inputs. This release's hostname is the local demo tunnel, so it pairs with the `local` audience. A production release changes both.
 
@@ -39,7 +57,7 @@ The callback URL and the audience are constants baked into each release. They ar
 
 ## Bandit for verify jobs
 
-`verify/bandit/bandit.sh` runs Bandit 1.9.4, the second engine for Python findings (Verifix ADR-0011, ADR-0020 and ADR-0030 §7). Only the verify job runs it (see below), and nothing calls that workflow yet. Scan jobs never run Bandit.
+`verify/bandit/bandit.sh` runs Bandit 1.9.4, the second engine for Python findings (Verifix ADR-0011, ADR-0020 and ADR-0030 §7). Only the verify job runs it (see below). Scan jobs never run Bandit.
 
 - `bandit.sh install` checks for CPython 3.12 on x86_64. It then installs `requirements/bandit-1.9.4.lock.txt` from PyPI into a new virtual environment under `RUNNER_TEMP`, with `--require-hashes` and wheels only. If PyPI is unreachable or a hash differs, it fails.
 - `bandit.sh run <target> <covered.json> <out.json>` scans the target with the Verifix `engines.json` arguments and `verify/bandit/bandit.ini`. `# nosec` comments, `.bandit` files and other configuration in the repository have no effect.
@@ -60,7 +78,7 @@ Both commands take an optional last argument, a number of seconds, for a job wit
 
 ## Scripts of the verify job
 
-These scripts are the stages of the verify job of Verifix ADR-0035. Only `verify.yml` runs them, from the runner bundle (see below), and nothing calls that workflow yet. The edit format of the fix bundle is that of Verifix ADR-0036 section 6 (accepted).
+These scripts are the stages of the verify job of Verifix ADR-0035. Only `verify.yml` runs them, from the runner bundle (see below). The edit format of the fix bundle is that of Verifix ADR-0036 section 6 (accepted).
 
 - `verify/verify.sh check|apply|engines|results` runs the stages of the job. A refused bundle, a failed apply or a failed engine does not fail the job: the stage ends normally and the results file says what happened. All engines share one deadline, 20 minutes after the start of the job. An engine that has no time left is reported as a timeout. A script that reaches its outer limit has no result, which is an error.
 - `verify/bundle/bundle.py check|apply` checks a fix bundle and makes the patched tree. The patched tree is a copy of the checkout without `.git`, with the edits; the checkout itself is only read. A bundle that breaks a rule is refused (`bundle_rejected`). So is a fix whose source file is missing, is a symlink, is over 1,000,000 bytes, or is not byte for byte the version that the bundle names (`apply_failed`). Only existing `.py` files can be changed, and never `conftest.py`, `setup.py`, `noxfile.py`, `sitecustomize.py`, `usercustomize.py`, a `.py` file named like a tool configuration (`vitest.config.py`, for example) or whose name starts with `Dockerfile`, or anything under `.github/`, `.circleci/` or a directory named `sitecustomize` or `usercustomize`. Upper and lower case make no difference. The refused names that no accepted ADR has, and the limits of the tree and of a source file, follow Verifix ADR-0041 (accepted). The patched tree appears only when it is complete. `verify/bundle/limits.json` holds the limits, and `tests/fixtures/verify/vector/` one example with its exact result.
@@ -73,9 +91,9 @@ The results file holds the paths of the covered files, rule and check ids, CWE n
 
 A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the nine files a verify job needs into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. The bundle is published as the asset `verifix-runner-<version>.tar` of this repository's `runner-<version>` release. `verify.yml` downloads it and checks the SHA-256 pin baked into the workflow, which must equal `runner-bundle/SHA256`. `docs/RELEASING.md` says how to publish one.
 
-## Verify workflow (not in use yet)
+## Verify workflow
 
-`.github/workflows/verify.yml` checks a proposed fix in the customer's own GitHub Actions (Verifix ADR-0030 and ADR-0035). It is complete, but **nothing calls it**: `scan.yml` does not route to it, and the caller template does not name it. A later change adds the routing. It has two jobs.
+`.github/workflows/verify.yml` checks a proposed fix in the customer's own GitHub Actions (Verifix ADR-0030 and ADR-0035). `scan.yml` calls it for a payload of the kind `verify` (see Routing). Verify dispatch is not in use yet. Later, only a repository whose pinned SHA has `verify` in the `kinds` of its allow-list entry may get such a payload. The workflow has two jobs.
 
 **verify** (`contents: read` only, no OIDC access):
 
@@ -116,15 +134,21 @@ The full checklist is in [`docs/RELEASING.md`](docs/RELEASING.md). It includes t
 2. Do the cross-repo pin check on the merged commit and record its full SHA. Customers and Verifix pin this SHA, never the tag.
 3. Add the SHA to the Verifix allow-list (`policies/verifix-actions-allowlist.yaml`, owner-approved) **for the local environment only**, naming the planned tag.
 4. Pin the SHA in the caller file of the demo repository `verifix-demo-flask`.
-5. Pass the tag gate: one real run on that repository whose callback the Verifix API accepts. If it fails, remove the allow-list entry and do not tag.
+5. Pass the tag gate: one real scan run and, for a release that supports verify, one real verify run on that repository, each with status `ok` for every engine and confirmed by Verifix, not only an accepted callback. If one fails, do not tag, and withdraw the commit as the checklist describes.
 6. Tag exactly the allow-listed commit, and record the run in the release notes.
 
-To withdraw a release, remove its allow-list entry and restart Verifix. Verifix then refuses its callbacks.
+To withdraw a release, remove its allow-list entry, update the Verifix checkout to the merged commit, and restart the API and the worker. Verifix then refuses its callbacks.
 
 `release-check.yml` runs on every push and pull request. It parses the workflows with the runner image's `yq` (v4) and fails when:
 
 - the baked callback hostname and audience do not pair up. A hostname must be in exactly one allow-list in `release-check.yml` and be paired with that list's audience: `local_hosts` (today `verifix-cb.protevixinfosec.com`) with `local`, and `prod_hosts` with `prod`. `prod_hosts` is empty until a production hostname exists, so every prod pairing fails today;
 - a workflow has an unexpected shape, for example extra top-level or job keys, flow-style steps, or anchors and aliases;
+- `scan.yml` changes in structure:
+  - its jobs are not exactly `scan`, `report` and `verify`, or the conditions that route a payload change;
+  - the job `verify` is anything but the call of `./.github/workflows/verify.yml` with its two permissions and the four inputs;
+  - the permissions, timeouts, concurrency, steps, env, action settings or outputs of the other two change;
+  - an expression or a URL is outside its expected place, or a script writes to `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE` or the summary;
+  - a script line that reads the event file or names the nonce is added, changed or removed;
 - an action is not `actions/checkout`, `actions/upload-artifact` or `actions/download-artifact`, pinned by full SHA with a version comment;
 - a job lacks the expected explicit permissions or a timeout, or `runs-on` is not `ubuntu-24.04`;
 - `overwrite: true` is used;
@@ -152,11 +176,11 @@ To withdraw a release, remove its allow-list entry and restart Verifix. Verifix 
 - `verify.yml` differs from `scan.yml` in an action pin, the fetch of Opengrep and the rules, the callback script, the callback URL or the audience, or its bundle URL is not on the callback host;
 - the runner bundle in `verify.yml` is not one github.com literal with a literal pin that equals `runner-bundle/SHA256`, or is unpacked before the hash check;
 - the script that fetches Opengrep and the rules, or the one that fetches the runner bundle, differs from the text recorded in `release-check.yml` in anything but versions, URLs and pins;
-- `scan.yml` names Bandit or pip outside YAML comments, or names `verify.yml`, the runner bundle, the fix bundle or its capability, also in a comment;
+- `scan.yml` names Bandit or pip outside YAML comments, or names a path under `verify/`, the runner bundle, the fix bundle or its capability, also in a comment, or names `verify.yml` anywhere but in the call of the job `verify` and in YAML comments;
 - actionlint, which is pinned by version and checksum, reports a problem.
 
 `fixtures.yml` runs the tests in `tests/` against the exact `run:` text of `scan.yml` and `verify.yml`:
-- unit tests of `scan.yml` (platform gate, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
+- unit tests of `scan.yml` (platform gate, payload and input checks of both jobs, pin refusals, malicious bundles, engine stubs, closed results, parity with the Verifix reference, the report body);
 - tests of the `verify.yml` steps, in the same `unit` job: payload and input checks, masking, the downloads, what follows from each failure, the caps, hostile artifacts, the callback body and its sending;
 - both jobs of `verify.yml` with the published runner bundle, the real engines and Bandit from PyPI (`verify-e2e`);
 - a real Opengrep scan of `tests/fixtures/repo`, also with `verify/opengrep/opengrep.sh`;
@@ -178,14 +202,14 @@ Required repository settings:
 
 ## Customer setup
 
-1. **Allow this workflow.** If your organization or repository restricts Actions, open Settings > Actions > General and choose to allow actions and reusable workflows created by GitHub. Also allow `Protevix-Infosec/verifix-actions/.github/workflows/scan.yml@*`, or the specific SHA. The workflow uses only `actions/checkout`, `actions/upload-artifact` and `actions/download-artifact`, all pinned by SHA. The scan job also downloads the pinned Opengrep binary and the Verifix rules bundle from github.com release assets, so the runner needs outbound access to github.com. It is compatible with the "require actions to be pinned to a full-length commit SHA" policy.
-2. **Commit the caller file.** Copy `templates/caller-verifix.yml` to `.github/workflows/verifix.yml` on your default branch, and replace `<FULL_SHA>` with the release SHA Verifix gives you. Do not add triggers, secrets or permissions. Verifix checks that the file matches the template.
+1. **Allow these workflows.** If your organization or repository restricts Actions, open Settings > Actions > General and choose to allow actions and reusable workflows created by GitHub. Also allow `Protevix-Infosec/verifix-actions/*`. An entry for `scan.yml` alone may not be enough, because `scan.yml` calls `verify.yml` in the same repository; widen it before you move to a release that has both. The workflows use only `actions/checkout`, `actions/upload-artifact` and `actions/download-artifact`, all pinned by SHA. The jobs also download the pinned Opengrep binary and the Verifix bundles from github.com release assets, so the runner needs outbound access to github.com. A verify job also needs access to `verifix-cb.protevixinfosec.com` for the fix bundle and to PyPI for Bandit; every report job sends its callback to that host. Every action in them is pinned to a full-length commit SHA. If you require that with the policy "require actions to be pinned to a full-length commit SHA": it has not been tested whether the policy accepts the call from `scan.yml` to `verify.yml`, which is a local reference to the same commit.
+2. **Commit the caller file.** Copy `templates/caller-verifix.yml` to `.github/workflows/verifix.yml` on your default branch, and replace `<FULL_SHA>` with the release SHA Verifix gives you. Do not add triggers, secrets or permissions. Verifix does not compare the whole file with the template. It reads the file on your default branch and looks for exactly one line that pins `scan.yml` by its full SHA, as the `uses` of a job. It sends nothing if it cannot read that line with certainty, or if the SHA is not on its allow-list.
 3. **GitHub-hosted runners only.** The workflow uses `ubuntu-24.04`, and Verifix refuses tokens from self-hosted runners.
 
 ## Files
 
-- `.github/workflows/scan.yml`: the reusable workflow.
-- `.github/workflows/verify.yml`: the verify workflow, which nothing calls yet. `tests/verify-workflow.sh` and `tests/verify-e2e.sh` test it; `tests/job.sh` runs its jobs step by step for them.
+- `.github/workflows/scan.yml`: the reusable workflow that the caller file names. It runs scans and routes verify jobs. `tests/unit.sh` and `tests/e2e.sh` test it.
+- `.github/workflows/verify.yml`: the verify workflow, which `scan.yml` calls. `tests/verify-workflow.sh` and `tests/verify-e2e.sh` test it; `tests/job.sh` runs its jobs step by step for them.
 - `.github/workflows/release-check.yml`: the policy and lint gate for this repository.
 - `templates/caller-verifix.yml`: the caller file customers commit.
 - `.github/workflows/fixtures.yml` and `tests/`: tests of the workflow scripts, run against the exact `run:` text in `scan.yml` and `verify.yml`.
