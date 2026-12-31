@@ -64,6 +64,7 @@ vfxtest_active=()
 vfxtest_failed=""
 core_pattern=/proc/sys/kernel/core_pattern
 vfxtest_core=""
+vfxtest_tries=300
 
 # vfxtest_there: prints what is there of it.
 vfxtest_there() {
@@ -89,10 +90,52 @@ take_machine() {
   vfxtest_core="$(cat "${core_pattern}")" || no_setup "kernel.core_pattern cannot be read"
 }
 
+# end_children: ends what this script has started itself and what came from that, and
+# waits about 30 s. A command of root ends on its own, and its caller waits for it. All
+# are stopped before the first one gets TERM, so that hardly any can start another one
+# that is not seen. Fails if something still runs after that, or cannot be listed.
+end_children() {
+  local try pid new told="" found=() own=()
+  for ((try = 0; try < vfxtest_tries; try++)); do
+    # The processes of this search are not listed, but it must have seen them: only
+    # then its last word is "end". Without it, the search is made again.
+    read -ra found <<< "$(self="${BASHPID}"
+      ps -eo pid=,ppid=,stat= | awk -v script="$$" -v self="${self}" -v known="${own[*]}" '
+        { up[$1] = $2; if ($3 !~ /^Z/) live[$1] = 1 }
+        END {
+          n = split(script " " known, list, " ")
+          for (i = 1; i <= n; i++) top[list[i]] = 1
+          delete live[script]
+          for (pid in live) for (p = pid; p > 1 && p != self; p = up[p]) if (p in top) { printf "%s ", pid; break }
+          if (script in up && self in up) printf "end"
+        }')"
+    if [[ "${found[*]}" == *end ]]; then
+      unset "found[-1]"
+      new=""
+      for pid in "${found[@]}"; do if [[ " ${own[*]} " != *" ${pid} "* ]]; then new=yes; fi; done
+      own=("${found[@]}")
+      if [[ -n "${told}" ]]; then
+        if [[ "${#own[@]}" -eq 0 ]]; then return 0; fi
+      elif [[ -n "${new}" && "${try}" -lt 50 ]]; then
+        kill -STOP "${own[@]}" 2> /dev/null
+      else
+        kill -TERM "${own[@]}" 2> /dev/null
+        kill -CONT "${own[@]}" 2> /dev/null
+        told=yes
+      fi
+    fi
+    sleep 0.1
+  done
+  sudo kill -KILL "${own[@]}" 2> /dev/null
+  return 1
+}
+
 # leave_machine: removes all of it, and starts the services again that ran before.
-# Fails if something is left or one of them does not start.
+# Fails if something is left or still ran, or one of them does not start.
 leave_machine() {
   local there unit rc=0
+  # After TERM, a setup could go on and make all of it again.
+  end_children || { echo "::error::tests/${0##*/}: its own processes did not end" >&2; rc=1; }
   sudo systemctl stop 'vfx-*.service' vfxtest-left.service vfxrun.slice 2> /dev/null
   if [[ "$(cat "${core_pattern}")" != "${vfxtest_core}" ]]; then printf '%s\n' "${vfxtest_core}" | sudo tee "${core_pattern}" > /dev/null; fi
   while mountpoint -q /srv/vfx/run; do sudo umount -R /srv/vfx/run || break; done

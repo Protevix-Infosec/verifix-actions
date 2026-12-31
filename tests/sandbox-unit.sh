@@ -4,7 +4,7 @@
 # prints, the limits file, the comparison of the address lists, the judgement of
 # the probe's output, the order of the steps, signals and the gate.
 # tests/sandbox.sh tests the sandbox itself. tests/verify-unit.sh runs this file.
-# Needs bash, jq, coreutils and /usr/bin/python3, and a user other than root.
+# Needs bash, jq, coreutils, ps and /usr/bin/python3, and a user other than root.
 #
 # Usage: bash tests/sandbox-unit.sh   (from the repository root)
 set -uo pipefail
@@ -782,26 +782,76 @@ gate "a command with the name probe" "" "probe 5 /usr/bin/true" started
 check "gate: is still only an argument of the probe" grep -q -- "-- /usr/bin/python3 -I -B ${T}/vfx/bin/probe.py /usr/bin/true$" "${T}/ran"
 
 echo "# tests/machine.sh"
-# machine <name> <commands> <exit code> <end of the output>: with stand-ins. The
-# service ssh.service runs while there is a file ssh.
+# machine <name> <commands> <exit code> <end of the last line>: with stand-ins. The
+# service ssh.service runs while there is a file ssh. Bash can print a line of its own
+# about a process that was ended, so only the last line counts. "comes" waits at most
+# 20 s for a file, and "ended" at most 5 s for the end of the process noted in born.
+# A case ends after 2 minutes, also if it has stopped itself. Then no other one runs.
 mkdir "${T}/machine"
+hung=""
 machine() {
-  local log rc
+  local log rc last
+  if [[ -n "${hung}" ]]; then flunk "machine: $1 (not run, as another case hung)"; return; fi
   rm -rf "${T}/machine/"*
   echo before > "${T}/machine/core"
   touch "${T}/machine/ssh"
   # shellcheck disable=SC2016 # the variables are for the inner shell.
-  log="$(bash -c 'source "$1"; cd "$2" || exit 9; vfxtest_paths=("$2/path"); core_pattern=core; units=""
+  log="$(timeout --kill-after=10 120 bash -c 'source "$1"; cd "$2" || exit 9; vfxtest_paths=("$2/path"); core_pattern=core; units=""
     sudo() { "$@"; }; getent() { return 1; }; mountpoint() { return 1; }
-    systemctl() { case "$*" in "is-active --quiet ssh.service") test -e ssh ;; "start ssh.service") touch ssh ;; is-*) return 1 ;; list-units*) printf "${units}" ;; esac; }
+    systemctl() { case "$*" in "is-active --quiet ssh.service") test -e ssh ;; "start ssh.service") touch ssh ;; is-*) return 1 ;; list-units*) printf "${units}" ;;
+      "reset-failed vfx-*.service vfxtest-left.service") units="" ;; esac; }
+    comes() { for _ in $(seq 400); do if [[ -e "$1" ]]; then return 0; fi; sleep 0.05; done; echo "the file $1 did not come" >&2; return 1; }
+    ended() {
+      for _ in $(seq 50); do
+        if ! kill -0 "$(cat born)" || [[ "$(command ps -o stat= -p "$(cat born)")" == Z* ]]; then echo ended; return; fi
+        sleep 0.1
+      done 2> /dev/null
+      echo "still runs"
+    }
     eval "$3"' _ "${here}/machine.sh" "${T}/machine" "$2" 2>&1)"
   rc=$?
-  check "machine: $1" test "${rc}" -eq "$3" -a "${log##*: }" == "$4"
+  if [[ "${rc}" -eq 124 || "${rc}" -eq 137 ]]; then hung=yes; fi
+  last="${log##*$'\n'}"
+  if [[ "${rc}" -eq "$3" && "${last##*: }" == "$4" ]]; then pass "machine: $1"; return; fi
+  flunk "machine: $1 (exit ${rc})"
+  tail -n 5 <<< "${log}" | sed 's/^/#   /'
 }
 machine "nothing is there" 'take_machine; echo x' 0 x
 machine "a path is there" 'touch path; take_machine; echo x' 1 "${T}/machine/path"
 machine "a dangling link is there" 'ln -s no path; take_machine; echo x' 1 "${T}/machine/path"
 machine "a unit is there" 'units="vfx-run1.service loaded active running x\n"; take_machine; echo x' 1 vfx-run1.service
+machine "the value cannot be read" 'rm core; take_machine; echo x' 1 "kernel.core_pattern cannot be read"
+machine "a failed unit of the test" 'take_machine; units="vfx-run1.service loaded failed failed x\n"; leave_machine; echo $?' 0 0
+# A child that gets TERM, needs time to end, and makes the path before it does.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+child='take_machine
+  (trap "sleep 0.5; touch path told; exit" TERM; touch set; for _ in $(seq 400); do sleep 0.1; done) > /dev/null 2>&1 &
+  comes set || exit 9'
+gone='leave_machine && test -e told -a ! -e path && echo gone'
+machine "a child that still runs, and needs time to end" "${child}; ${gone}" 0 gone
+machine "the first search fails" "ps() { if [[ -e tried ]]; then command ps \"\$@\"; else touch tried; return 1; fi; }; ${child}; ${gone}" 0 gone
+# The child starts another one after the first search. Without a trap it ends at once.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a process that starts after the first search" 'take_machine
+  ps() { command ps "$@"; if [[ ! -e go ]]; then touch go; comes born; fi; }
+  (comes go; (echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done)) > /dev/null 2>&1 &
+  leave_machine; comes born && ended' 0 ended
+# The same after the second search, and the child ends itself. It must be stopped by
+# then, so there is no other process. The wait of 1 s is only for one that is not.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a child is stopped before the second search" 'take_machine
+  ps() {
+    command ps "$@"
+    if [[ ! -e first ]]; then touch first; return; fi
+    if [[ ! -e go ]]; then touch go; for _ in $(seq 20); do if [[ -e born ]]; then break; fi; sleep 0.05; done; fi
+  }
+  (comes go; (echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done) &) > /dev/null 2>&1 &
+  leave_machine; if [[ -e born ]]; then ended; else echo "no other one"; fi' 0 "no other one"
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a child that ignores TERM" 'take_machine
+  (trap "" TERM; echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done) > /dev/null 2>&1 &
+  comes born || exit 9
+  vfxtest_tries=10; leave_machine; echo "$? $(ended)"' 0 "1 ended"
 machine "all is as before" 'take_machine; rm ssh; echo core > core; touch path; leave_machine && test -e ssh -a ! -e path && cat core' 0 before
 machine "a path is left" 'take_machine; rm() { :; }; touch path; leave_machine' 1 "${T}/machine/path"
 machine "the value is left" 'take_machine; echo core > core; tee() { cat; }; leave_machine' 1 kernel.core_pattern

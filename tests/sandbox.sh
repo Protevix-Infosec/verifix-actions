@@ -196,18 +196,18 @@ printf '[Unit]\nRefuseManualStop=yes\n[Service]\nExecStart=/usr/bin/python3 %s u
 sudo systemctl daemon-reload
 sudo systemctl start iscsid.service
 sleep 1
-# In a job, a stand-in for a handler of crashes, which leaves a mark. In a container
-# the value is that of the whole machine, so there it is only another plain name.
+# In a job, another value first, as a control. In a container the value is that of the
+# whole machine, so there it is only another plain name.
 # shellcheck disable=SC2016 # $$ is for the inner shell.
-crash=(/usr/bin/bash --noprofile --norc -c 'kill -SEGV "$$"')
+segv=(/usr/bin/bash --noprofile --norc -c 'kill -SEGV "$$"')
 if [[ -n "${in_job}" ]]; then
-  printf '#!/bin/bash\ncat > /dev/null\ntouch "%s"\n' "${T}/crashed" > "${T}/handler"
-  chmod 755 "${T}/handler"
-  echo "|${T}/handler" | sudo tee "${core_pattern}" > /dev/null
-  (cd "${T}" && "${crash[@]}") 2> /dev/null
-  for _ in $(seq 50); do if sudo test -e "${T}/crashed"; then break; fi; sleep 0.1; done
-  check "a crash before setup leaves the mark (control)" sudo test -e "${T}/crashed"
-  sudo rm -f "${T}/crashed"
+  printf '#!/bin/bash\ncat > /dev/null\ntouch "%s"\n' "${T}/mark" > "${T}/value-before"
+  chmod 755 "${T}/value-before"
+  echo "|${T}/value-before" | sudo tee "${core_pattern}" > /dev/null
+  (cd "${T}" && "${segv[@]}") 2> /dev/null
+  for _ in $(seq 50); do if sudo test -e "${T}/mark"; then break; fi; sleep 0.1; done
+  check "the value before setup: the control leaves its mark" sudo test -e "${T}/mark"
+  sudo rm -f "${T}/mark"
 else
   echo vfxtest-before | sudo tee "${core_pattern}" > /dev/null
 fi
@@ -275,14 +275,14 @@ check "after all of them, the install starts" marked
 check "and run says nothing of its own" test "${RC}" -eq 0 -a ! -s "${T}/log"
 call result install
 check "result" test "$(cat "${T}/log")" == "success 0"
-call run crash 20 "${crash[@]}"
-call result crash
-check "a crash in the sandbox: signal SEGV" test "$(cat "${T}/log")" == "signal SEGV"
+call run segv 20 "${segv[@]}"
+call result segv
+check "a command that ends with SEGV: signal SEGV" test "$(cat "${T}/log")" == "signal SEGV"
 if [[ -n "${in_job}" ]]; then
   sleep 5
-  check "a crash in the sandbox leaves no mark" bash -c '! sudo test -e "$1"' _ "${T}/crashed"
+  check "after setup: no mark" bash -c '! sudo test -e "$1"' _ "${T}/mark"
 else
-  not_shown "a stand-in for a handler of crashes"
+  not_shown "the control for the value before setup"
 fi
 # shellcheck disable=SC2016 # nothing may replace them.
 arguments=('$HOME' '${HOME}' '$$' '%n %%' 'a "b" \x41' '' ';')

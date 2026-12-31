@@ -106,7 +106,7 @@ The results file holds the paths of the covered files, rule and check ids, CWE n
 | `setup_error` | Everything else, such as a failed install, too much memory, or a result that is not clear |
 
 - The repository must have a `requirements.txt` in its root folder. It is installed with `requirements-dev.txt`, `requirements-test.txt` and `requirements-tests.txt`, if they exist, in one call of pip. pytest must be among them. A repository that uses Poetry or uv is a `setup_error`. Python comes from the tool cache of the machine, in the version of the language profile.
-- If the install put a copy of a patched file into the virtual environment, the tests could use that copy, so this is a `setup_error`. This holds for a copy of a patched file in any version that is recognised. A package installed with `-e .` has no such copy.
+- If the install put a copy of a patched file into the virtual environment, the tests could use that copy, so this is a `setup_error`. This holds for a copy of a patched file, and can also hold for an older version of it. A package installed with `-e .` has no such copy.
 - `verify/regression/junit.py` reads the JUnit files with the Python of the system, outside the sandbox and without rights. It refuses a file with a document type or an entity. It takes only the counts and, to compare runs, the names and results of the tests.
 - No output, name or text of the repository is in the log or in the result.
 
