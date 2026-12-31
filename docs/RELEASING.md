@@ -72,6 +72,8 @@ The runner bundle holds `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `veri
 
 **The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
 
+The three files in `verify/sandbox/` are not in the bundle yet, because nothing calls them. `tests/verify-unit.sh` names them as the only exception. The pull request that first uses them adds them to the bundle with the steps below and removes the exception.
+
 1. Review the diff of every bundled file and say in the pull request why each one changed. If you cannot explain a change, stop: do not update the hash.
 2. If a file is added, removed or renamed, change the lists in `runner-bundle/build.sh` and `tests/verify-unit.sh`, in the same order, and the file names in this section and the README. A new Bandit version renames the lock file; `tests/fixtures/bandit/stub-python.sh` must then report the new version too. Any change to `runner-bundle/build.sh` also needs its new SHA-256 as `build_sha256` in rule 10 of `.github/workflows/release-check.yml`, in the same pull request. For a file under `verify/`, also change in rule 10 the list of known files (in the order of `LC_ALL=C sort`), the error message and, if the file has expected blocks, those blocks and the `case` that selects them, and change `tests/release-check-selftest.sh`.
 3. On Linux, build the bundle outside the repository: `bash runner-bundle/build.sh /tmp/verifix-runner-bundle.tar`. The output must not exist yet.

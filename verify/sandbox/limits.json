@@ -1,0 +1,11 @@
+{
+  "memory_bytes": 4294967296,
+  "tasks": 256,
+  "disk_bytes": 2147483648,
+  "tmp_bytes": 134217728,
+  "var_tmp_bytes": 134217728,
+  "shm_bytes": 67108864,
+  "search_seconds": 240,
+  "checks_seconds": 60,
+  "stop_seconds": 5
+}

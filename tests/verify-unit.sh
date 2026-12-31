@@ -4,8 +4,9 @@
 # bandit.sh works from the extracted bundle, with a stub in place of Bandit.
 # tests/bandit-unit.sh tests bandit.sh itself. The other scripts in the bundle
 # have their own files, which this one runs at the end: verify-opengrep.sh,
-# verify-results.sh, verify-bundle.sh and verify-driver.sh. Needs bash, git, jq, perl, yq v4,
-# coreutils, GNU tar and /usr/bin/python3; no network.
+# verify-results.sh, verify-bundle.sh, verify-driver.sh, and sandbox-unit.sh for
+# verify/sandbox/, which is not in the bundle yet. Needs bash, git, jq, perl, yq v4,
+# coreutils, GNU tar and /usr/bin/python3, and a user other than root; no network.
 #
 # Usage: bash tests/verify-unit.sh   (from the repository root)
 set -uo pipefail
@@ -75,8 +76,11 @@ check "the tar extracts" tar -xf "${ref}" -C "${B}"
 for file in "${files[@]}"; do
   check "${file} is byte-identical to the repository's" cmp "${repo}/${file}" "${B}/${file}"
 done
-check "every file under verify/ is in the bundle" test "$(cd "${repo}" && find verify ! -type d | LC_ALL=C sort)" \
-  == "$(cd "${B}" && find verify ! -type d | LC_ALL=C sort)"
+# Nothing calls the sandbox yet, so its files are not in the bundle.
+not_bundled=(verify/sandbox/limits.json verify/sandbox/probe.py verify/sandbox/sandbox.sh)
+check "every file under verify/ is in the bundle, except the three of the sandbox" \
+  test "$(cd "${repo}" && find verify ! -type d | LC_ALL=C sort)" \
+  == "$({ cd "${B}" && find verify ! -type d; printf '%s\n' "${not_bundled[@]}"; } | LC_ALL=C sort)"
 
 echo "# The same bytes, whatever is around the build"
 # same <name>: the last build succeeded and gave the reference bytes.
@@ -277,7 +281,7 @@ check "and no document is written" test ! -e "${T}/out.json"
 
 # The tests of the other scripts, all at the same time. One that cannot start, or
 # that ends early, has no "failed 0" as its last line, so it fails here.
-suites=(verify-opengrep verify-results verify-bundle verify-driver)
+suites=(verify-opengrep verify-results verify-bundle verify-driver sandbox-unit)
 for suite in "${suites[@]}"; do
   bash "${here}/${suite}.sh" > "${T}/${suite}.log" 2>&1 &
   pids["$!"]="${suite}"

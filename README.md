@@ -87,6 +87,14 @@ These scripts are the stages of the verify job of Verifix ADR-0035. Only `verify
 
 The results file holds the paths of the covered files, rule and check ids, CWE numbers, line numbers and one count. It has no source text, engine message or name of any other file. The log has fixed codes and counts, and the names of skipped files as described above.
 
+### Sandbox for customer code
+
+`verify/sandbox/` prepares the regression run of a later release. **No workflow and no other script calls it, and its three files are not in the runner bundle.** Verify jobs run no customer code. The design is Verifix ADR-0036 section 5 and ADR-0044 (both accepted).
+
+- `verify/sandbox/sandbox.sh setup|probe|recheck|run|result` starts commands with `systemd-run`, as a user without rights, in a file system that starts empty. `run` refuses every command until root has recorded a finished `setup`, a pass of `probe` and then of `recheck`, and only while the disk image is mounted. All three start their process with the same function and the same settings.
+- `verify/sandbox/probe.py` makes the five checks of ADR-0036 section 5, inside the sandbox, and their controls outside. Before it gets its input, root reads the blocked and the allowed addresses back from the running sandbox. Both lists must be exact. Before the first command, every failed check, missing control or unexpected end gives `isolation_failed`, and nothing is installed. Once a command has run in the sandbox, a failure gives `setup_error`, because the command could have caused it. If the script itself is killed with `KILL`, it prints no code, but it does not exit with 0. The log has only fixed codes and counts.
+- `verify/sandbox/limits.json` holds the limits: memory, processes, the disk image, `/tmp`, `/var/tmp`, `/dev/shm`, and the seconds for the search, the other checks and a stop.
+
 ### Runner bundle
 
 A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the nine files a verify job needs into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. The bundle is published as the asset `verifix-runner-<version>.tar` of this repository's `runner-<version>` release. `verify.yml` downloads it and checks the SHA-256 pin baked into the workflow, which must equal `runner-bundle/SHA256`. `docs/RELEASING.md` says how to publish one.
@@ -186,7 +194,7 @@ To withdraw a release, remove its allow-list entry, update the Verifix checkout 
 - a real Opengrep scan of `tests/fixtures/repo`, also with `verify/opengrep/opengrep.sh`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
-It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the other scripts of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256.
+It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the other scripts of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256. `sandbox` tests `verify/sandbox/` with the `systemd` of the real machine and values made up by the test; `verify-unit` runs its tests that need no `systemd`.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -196,7 +204,7 @@ It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) 
 Required repository settings:
 
 - a ruleset on `main` that requires a pull request and blocks force pushes and deletion. Required approvals are 0, and review from code owners is not required. `.github/CODEOWNERS` names the code owners for every file (`*`), but no rule requires their approval;
-- `unit`, `release-check-selftest`, `policy`, `g4-no-id-token`, `e2e`, `bandit-unit`, `bandit-install`, `bandit-e2e`, `verify-unit` and `runner-bundle` as required checks, with branches up to date before merging. `bandit-install` and `bandit-e2e` need live PyPI, so a PyPI outage blocks merging. `verify-e2e` is not required: it needs four downloads, and a pull request that pins a new runner bundle can only pass it after the release is published;
+- `unit`, `release-check-selftest`, `policy`, `g4-no-id-token`, `e2e`, `bandit-unit`, `bandit-install`, `bandit-e2e`, `verify-unit` and `runner-bundle` as required checks, with branches up to date before merging. `bandit-install` and `bandit-e2e` need live PyPI, so a PyPI outage blocks merging. `verify-e2e` is not required: it needs four downloads, and a pull request that pins a new runner bundle can only pass it after the release is published. `sandbox` is not required yet: the owner adds it after five green runs in a row;
 - tag protection or a ruleset for `v*`;
 - private vulnerability reporting enabled.
 
@@ -216,6 +224,7 @@ Required repository settings:
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
 - `verify/verify.sh`, `verify/bundle/`, `verify/opengrep/opengrep.sh` and `verify/body/results.py`: the stages of a verify job, its fix bundle, its Opengrep scan and its results file. `tests/verify-driver.sh`, `tests/verify-bundle.sh`, `tests/verify-opengrep.sh` and `tests/verify-results.sh` test them; `tests/verify-unit.sh` runs all four.
+- `verify/sandbox/`: the sandbox for customer code, its probe and its limits. Not in use yet. `tests/sandbox-unit.sh`, which `tests/verify-unit.sh` runs, and `tests/sandbox.sh` test it.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
 - `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.
