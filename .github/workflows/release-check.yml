@@ -582,14 +582,15 @@ jobs:
           [[ "${found}" == "f ${caller}" ]] || fail "templates/: only caller-verifix.yml is expected, as a regular file"
 
           # 4b. fixtures.yml: the test workflow. Read-only jobs only. All its
-          #     jobs but verify-e2e are required checks. Each job must run its
-          #     own test scripts, in plain steps whose failure fails the job.
+          #     jobs but sandbox and verify-e2e are required checks. Each job
+          #     must run its own test scripts, in plain steps whose failure
+          #     fails the job.
           #     The unit job runs the tests of the verify.yml scripts, which
           #     rule 2b relies on. An unknown job id is text from the pull
           #     request, so a fixed label is printed in its place.
           # shellcheck disable=SC2016 # a jq program: $name is a jq variable.
           report_problems fixtures.yml "${fixtures_json}" '
-            ["bandit-e2e", "bandit-install", "bandit-unit", "e2e", "release-check-selftest", "runner-bundle", "unit",
+            ["bandit-e2e", "bandit-install", "bandit-unit", "e2e", "release-check-selftest", "runner-bundle", "sandbox", "unit",
              "verify-e2e", "verify-unit"] as $known
             | def job_label: . as $id | if any($known[]; . == $id) then "fixtures.yml \($id)" else "fixtures.yml, an unknown job" end;
             (if keys != ["jobs", "name", "on", "permissions"] then "fixtures.yml: unexpected top-level keys" else empty end),
@@ -601,7 +602,7 @@ jobs:
                (.jobs | to_entries[] | (.key | job_label) as $name | .value | job_problems($name;
                     ["name", "permissions", "runs-on", "steps", "timeout-minutes"]; {"contents": "read"})),
                (if (.jobs | keys) != $known
-                  then "fixtures.yml: the jobs must be exactly the eight required checks and verify-e2e" else empty end),
+                  then "fixtures.yml: the jobs must be exactly the eight required checks, sandbox and verify-e2e" else empty end),
                (if .jobs | to_entries | any(.value.name != .key) then "fixtures.yml: each job name must equal its job id" else empty end),
                (.jobs | to_entries[]
                 | (if .key == "unit" then ["unit", "verify-workflow"] else [.key] end | map([["name", "run"], "bash tests/\(.).sh"])) as $want
@@ -961,10 +962,11 @@ jobs:
 
           # Each file of verify/ is read alone, with its own blocks.
           verify_files=(verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/bundle/bundle.py
-            verify/bundle/limits.json verify/limits.json verify/opengrep/opengrep.sh verify/verify.sh)
+            verify/bundle/limits.json verify/limits.json verify/opengrep/opengrep.sh verify/sandbox/limits.json verify/sandbox/probe.py
+            verify/sandbox/sandbox.sh verify/verify.sh)
           found="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
           [[ "${found}" == "$(printf 'f %s\n' "${verify_files[@]}")" ]] \
-            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json and opengrep/opengrep.sh are expected, as regular files"
+            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected, as regular files"
           cat > "${work}/bandit.sh.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---
@@ -980,10 +982,20 @@ jobs:
           cat > "${work}/bundle.py.blocks" << 'BLOCKS'
           REFUSED_NAMES = ("conftest.py", "noxfile.py", "setup.py", "sitecustomize.py", "usercustomize.py")
           BLOCKS
+          # The probe connects to local services. Its other line is a pattern.
+          cat > "${work}/probe.py.blocks" << 'BLOCKS'
+          from socket import AF_UNIX, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, create_connection, create_server, socket as Endpoint
+          ---
+                  rb"gh[opsur]_[A-Za-z0-9]{36}|ghs_[0-9]+_eyJ|github_pat_[A-Za-z0-9]{20}|g\0h\0[opsur]\0_\0(?:[A-Za-z0-9]\0){36}")
+          BLOCKS
+          # Services that root stops.
+          cat > "${work}/sandbox.sh.blocks" << 'BLOCKS'
+            as_root systemctl stop multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service || true
+          BLOCKS
           : > "${work}/no.blocks"
           for f in "${verify_files[@]}"; do
             case "${f}" in
-              verify/bandit/bandit.sh | verify/bundle/bundle.py) blocks="${work}/${f##*/}.blocks" ;;
+              verify/bandit/bandit.sh | verify/bundle/bundle.py | verify/sandbox/probe.py | verify/sandbox/sandbox.sh) blocks="${work}/${f##*/}.blocks" ;;
               *) blocks="${work}/no.blocks" ;;
             esac
             only_expected "${f}" "${f}" "${blocks}"

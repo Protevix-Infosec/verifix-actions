@@ -33,6 +33,10 @@
 #                           engine. Also the other scripts of the verify job:
 #                           the stage driver, the Opengrep script with a stub
 #                           engine, and the results file.
+#   sandbox                 the sandbox for customer code (verify/sandbox/) on the
+#                           real machine, with values made up by the test: the
+#                           checks before an install, a failure for each fault,
+#                           and the limits. Not a required check yet.
 #   runner-bundle           builds the bundle twice and compares it with the
 #                           committed SHA-256 (runner-bundle/SHA256).
 #   verify-e2e              the steps of verify.yml in order, with the published
@@ -166,6 +170,21 @@ jobs:
 
       - name: Runner bundle contents, and the Bandit script run from it
         run: bash tests/verify-unit.sh
+
+  sandbox:
+    name: sandbox
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The sandbox, its checks and its limits
+        run: bash tests/sandbox.sh
 
   runner-bundle:
     name: runner-bundle
