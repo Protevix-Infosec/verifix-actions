@@ -121,7 +121,7 @@ fixtures=.github/workflows/fixtures.yml
 bandit=verify/bandit/bandit.sh
 extra="outside the expected commands"
 changed="an expected install or download command was changed"
-unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json and opengrep/opengrep.sh are expected"
+unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected"
 # add <file> <command>: adds a line to the first run script of a workflow
 # that has "set -euo pipefail". Used inside the mutation programs.
 export ADD='add() { L="$2" perl -0pi -e "s/( +)set -euo pipefail\n/\$1set -euo pipefail\n\$1\$ENV{L}\n/" "$1"; }'
@@ -389,7 +389,8 @@ mutate "no limits.json" "${unknown}" "rm verify/limits.json"
 mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.json; ln -s ../l.json verify/limits.json"
 mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
 # Every other file under verify/ is read too, must be there and is no link.
-for f in verify/verify.sh verify/opengrep/opengrep.sh verify/bandit/bandit.ini verify/body/results.py verify/bundle/bundle.py; do
+for f in verify/verify.sh verify/opengrep/opengrep.sh verify/bandit/bandit.ini verify/body/results.py verify/bundle/bundle.py \
+  verify/sandbox/limits.json verify/sandbox/probe.py verify/sandbox/sandbox.sh; do
   mutate "an installer appended to ${f}" "${f}: pip, another installer" "echo 'pip install x' >> ${f}"
   mutate "a pipe into a shell appended to ${f}" "${f}: ${piped}" "echo 'cat x | sh' >> ${f}"
   mutate "no ${f}" "${unknown}" "rm ${f}"
@@ -431,6 +432,26 @@ for block in "${pip_check}" "${clean}"; do
 done
 mutate "a comment without a line end before the next file" "verify/body/results.py: pip, another installer" \
   "printf '# note' >> ${bandit}; sed -i '1s/^/import urllib.request\n/' verify/body/results.py"
+# The sandbox: its two scripts have expected lines of their own.
+probe=verify/sandbox/probe.py
+sandbox=verify/sandbox/sandbox.sh
+mutate "another file of the sandbox" "${unknown}" "echo 'x = 1' > verify/sandbox/helper.py"
+stops='/^  as_root systemctl stop /'
+connects='/^from socket import /'
+token_form='/^ *rb"gh/'
+for block in "${probe} ${connects}" "${probe} ${token_form}" "${sandbox} ${stops}"; do
+  f="${block%% *}"
+  block="${block#* }"
+  other="${probe}"
+  if [[ "${f}" == "${probe}" ]]; then other="${sandbox}"; fi
+  mutate "${f}: an expected line removed: ${block}" "${f}: ${changed}" "sed -i '${block}d' ${f}"
+  mutate "${f}: an expected line changed: ${block}" "${f}: ${changed}" "sed -i '${block}s/\$/ /' ${f}"
+  mutate "${f}: an expected line repeated: ${block}" "${f}: ${changed}" \
+    "sed -n '${block}p' ${f} > l; cat l >> ${f}; rm l"
+  mutate "${f}: an expected line also in ${other}: ${block}" "${other}: pip, another installer" \
+    "sed -n '${block}p' ${f} >> ${other}"
+done
+mutate "another use of the module in the probe" "${probe}: pip, another installer" "echo 'import socket' >> ${probe}"
 # The runner bundle: two known files, one pinned and one with a hash.
 build=runner-bundle/build.sh
 two="runner-bundle/: only build.sh and SHA256 are expected"
@@ -1081,8 +1102,8 @@ vary "an action with another comment" "a uses version comment is not vX.Y.Z" "${
 eight="the jobs must be exactly the eight required checks"
 same_name="each job name must equal its job id"
 check_wf=.github/workflows/release-check.yml
-mutate "a tenth job in fixtures.yml" "${eight}" "yq -i '.jobs.more = .jobs.unit | .jobs.more.name = \"more\"' ${fixtures}"
-for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-e2e verify-unit; do
+mutate "an eleventh job in fixtures.yml" "${eight}" "yq -i '.jobs.more = .jobs.unit | .jobs.more.name = \"more\"' ${fixtures}"
+for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle sandbox unit verify-e2e verify-unit; do
   mutate "no ${key} job in fixtures.yml" "${eight}" "yq -i 'del(.jobs.\"${key}\")' ${fixtures}"
 done
 mutate "another job name in fixtures.yml" "fixtures.yml: ${same_name}" "yq -i '.jobs.unit.name = \"unit tests\"' ${fixtures}"
@@ -1099,7 +1120,7 @@ printed="$(mkdir -p "${T}/id" "${T}/id.rt"
 check "an unknown job id is reported" grep -qF "fixtures.yml, an unknown job: unexpected job keys" <<< "${printed}"
 check "an unknown job id is not printed" bash -c '! grep -qF "::warning::" <<< "$1"' _ "${printed}"
 own="the job must run exactly its own test scripts, each once in a plain step"
-for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle unit verify-e2e verify-unit; do
+for key in bandit-e2e bandit-install bandit-unit e2e release-check-selftest runner-bundle sandbox unit verify-e2e verify-unit; do
   this="(.jobs.\"${key}\".steps[] | select(.run == \"bash tests/${key}.sh\"))"
   mutate "${key} without its test script" "fixtures.yml ${key}: ${own}" "yq -i '${this}.run = \"true\"' ${fixtures}"
   mutate "${key} with a failure ignored" "fixtures.yml ${key}: ${own}" "yq -i '${this}.run += \" || true\"' ${fixtures}"
@@ -1319,7 +1340,7 @@ mutate "an action with a line end after its SHA" "uses must be actions/" \
 # Checkouts: every one, in every workflow, must drop its credentials.
 keeps="a checkout must have persist-credentials: false"
 for place in "${scan} scan" "${check_wf} policy" "${fixtures} bandit-e2e" "${fixtures} bandit-install" "${fixtures} bandit-unit" \
-  "${fixtures} e2e" "${fixtures} release-check-selftest" "${fixtures} runner-bundle" "${fixtures} unit" \
+  "${fixtures} e2e" "${fixtures} release-check-selftest" "${fixtures} runner-bundle" "${fixtures} sandbox" "${fixtures} unit" \
   "${fixtures} verify-e2e" "${fixtures} verify-unit"; do
   f="${place% *}"
   key="${place#* }"
