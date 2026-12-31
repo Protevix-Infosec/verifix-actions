@@ -15,8 +15,8 @@
 #         failures  at least one failure or error
 #         empty     no failure and no error, and no test passed
 #         invalid   no such file, not a JUnit file, a count is null (with failures,
-#                   passed can be null), a name has over 4,096 characters, or the
-#                   counts and the tests contradict each other
+#                   passed can be null), a class name has over 4,096 characters,
+#                   or the counts and the tests contradict each other
 #   python3 -I -B junit.py compare <run 1> <run 2> <run 3>
 #       Without rights, after a red, a green and a red run: prints one word.
 #         failed       the same test failed in runs 1 and 3 and passed in run 2
@@ -34,8 +34,9 @@ import sys
 from xml.parsers import expat
 
 MAX_COUNT = 1000000
-# Characters in the class name or the name of a test.
-MAX_NAME = 4096
+# Characters in the class name of a test. The name has no limit of its own, because
+# pytest puts the parameters of a test into it.
+MAX_CLASS_NAME = 4096
 COUNTS = ("tests", "failures", "errors", "skipped")
 TOO_LARGE = 3
 NOT_USABLE = 4
@@ -108,7 +109,7 @@ class Report:
         elif name == "testcase":
             need(above == "testsuite" and "classname" in attributes and "name" in attributes)
             self.test, self.result = (attributes["classname"], attributes["name"]), "passed"
-            need(max(map(len, self.test)) <= MAX_NAME)
+            need(len(attributes["classname"]) <= MAX_CLASS_NAME)
         elif above == "testcase":
             if name in ("failure", "error"):
                 self.result = "failed"

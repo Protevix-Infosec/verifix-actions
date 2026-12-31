@@ -95,11 +95,12 @@ printf '<?xml version="1.0" encoding="iso-8859-1"?>%s' "${part/t.a/t.\\351}" | s
 reads "bytes that are not UTF-8, in a file that names another encoding" "null null null invalid"
 long="$(head -c 4096 /dev/zero | tr '\0' .)"
 suite 1 0 0 0 "$(tc "${long}" "${long}")" > "${J}/x.xml"
-reads "names of 4096 characters" "1 0 0 green"
-suite 1 0 0 0 "$(tc "${long}" "${long//./é}")" > "${J}/x.xml"
-reads "names of 4096 characters with two bytes" "1 0 0 green"
+reads "a class name of 4096 characters" "1 0 0 green"
+suite 1 0 0 0 "$(tc "${long//./é}" one)" > "${J}/x.xml"
+reads "a class name of 4096 characters with two bytes" "1 0 0 green"
 invalid "a class name of 4097 characters" "$(suite 1 0 0 0 "$(tc "${long}." one)")"
-invalid "a name of 4097 characters" "$(suite 1 0 0 0 "$(tc t.a "${long}.")")"
+suite 1 0 0 0 "$(tc t.a "one[${long}${long}]")" > "${J}/x.xml"
+reads "a name with a long parameter" "1 0 0 green"
 rm "${J}/x.xml"
 reads "no file" "null null null invalid"
 
@@ -132,6 +133,12 @@ whole="3 0 0 0 $(tc tests.test_a one)$(tc tests.test_a.TestX three)$(tc tests.te
 compare "a file that cannot be imported" failed "${broken}" "${whole}" "${broken}"
 compare "a file that cannot be imported, with its tests in a class" failed "${broken}" \
   "2 0 0 0 $(tc tests.test_a.TestX three)$(tc tests.test_b two)" "${broken}"
+compare "a file that cannot be imported, with no test in a class" failed "${broken}" \
+  "2 0 0 0 $(tc tests.test_a one)$(tc tests.test_b two)" "${broken}"
+compare "a test with a long parameter" failed "1 1 0 0 $(tc t.a "one[${long}${long}]" failure)" \
+  "1 0 0 0 $(tc t.a "one[${long}${long}]")" "1 1 0 0 $(tc t.a "one[${long}${long}]" failure)"
+compare "a long parameter with another end" flaky "1 1 0 0 $(tc t.a "one[${long}${long}]" failure)" \
+  "1 0 0 0 $(tc t.a "one[${long}${long}]")" "1 1 0 0 $(tc t.a "one[${long}${long}.]" failure)"
 compare "a file with a longer name does not count" flaky "${broken}" "2 0 0 0 $(tc tests.test_ab one)$(tc tests.test_b two)" "${broken}"
 compare "no test of that file in run 2" flaky "${broken}" "1 0 0 0 $(tc tests.test_b two)" "${broken}"
 compare "its tests were skipped in run 2" flaky "${broken}" "2 0 0 1 $(tc tests.test_a one skipped)$(tc tests.test_b two)" "${broken}"
@@ -609,7 +616,7 @@ for file in app/db.pyc app/db.so app/db.cpython-312-x86_64-linux-gnu.so db.py; d
 done
 in_venv "a checkout of pip in the environment" setup_error venv/src/name/app/db.py
 in_venv "a checkout of pip in the environment, with a folder src" setup_error venv/src/name/src/app/db.py
-# lines <first> <last>: different lines that count.
+# lines <first> <last>: different lines of text.
 lines() { seq -f 'line_%g' "$1" "$2"; }
 # After the install nothing in the sandbox may write to the environment.
 for command in "chown -R -h root:root" "chmod -R u+rwX,go+rX,go-w,ug-s"; do
@@ -620,8 +627,7 @@ for command in "chown -R -h root:root" "chmod -R u+rwX,go+rX,go-w,ug-s"; do
   gives "the environment cannot be closed (${command%% *})" setup_error "" install
 done
 # copy_in <name> <status> <path in the environment> <content> [original text]: of a
-# patched file backend/lib/db.py, which has 20 lines in the original tree. The
-# patched one has one line more.
+# patched file backend/lib/db.py. The patched one has one line more.
 copy_in() {
   fresh
   plan run1 green
@@ -639,17 +645,65 @@ copy_in "a package from another folder" setup_error "${site}/lib/db.py" x
 copy_in "the original file, with another name" setup_error "${site}/new/other.py" "$(lines 1 20)"$'\n'
 copy_in "the patched file, with another name" setup_error "${site}/new/other.py" "$(lines 1 20)"$'\nnew = 1\n'
 copy_in "a small file with the same content" setup_error "${site}/new/other.py" $'from a import b\n' "from a import b"
-copy_in "an older version, 10 of 20 lines" setup_error "${site}/new/db.py" $'x\n\t'"$(lines 1 10)"$'  \ny\n'
-copy_in "an older version, 9 of 20 lines" passed "${site}/new/db.py" $'x\n'"$(lines 1 9)"$'\ny\n'
-copy_in "11 of 22 lines" setup_error "${site}/new/db.py" "$(lines 1 11)"$'\ny\n' "$(lines 1 22)"
-copy_in "10 of 22 lines" passed "${site}/new/db.py" "$(lines 1 10)"$'\ny\n' "$(lines 1 22)"
-copy_in "10 of 20 lines, with another name" passed "${site}/new/other.py" $'x\n'"$(lines 1 10)"$'\ny\n'
-copy_in "a line that is there often counts once" passed "${site}/new/db.py" "$(lines 1 9; lines 1 9)"$'\ny\n'
-copy_in "a small file, 9 of 9 lines" passed "${site}/new/db.py" "$(lines 1 9)"$'\ny\n' "$(lines 1 9)"
-copy_in "a small file, 10 of 10 lines" setup_error "${site}/new/db.py" "$(lines 1 10)"$'\ny\n' "$(lines 1 10)"
-common="$(lines 1 9)"$'\nimport a\nfrom b import c\n# d e f\nabc\n]'
-copy_in "imports, comments and very short lines do not count" passed "${site}/new/db.py" "${common}"$'\ny\n' "${common}"
-copy_in "a line of 4 characters counts" setup_error "${site}/new/db.py" "${common}"$'\nabcd\ny\n' "${common}"$'\nabcd'
+# similar <status> <content> [original text]: a file with the same name, in another
+# package.
+cases=0
+similar() { copy_in "similar file, case $((++cases))" "$1" "${site}/new/db.py" "${@:2}"; }
+similar setup_error $'x\n\t'"$(lines 1 10)"$'  \ny\n'
+similar passed $'x\n'"$(lines 1 9)"$'\ny\n'
+similar setup_error "$(lines 1 11)"$'\ny\n' "$(lines 1 22)"
+similar passed "$(lines 1 10)"$'\ny\n' "$(lines 1 22)"
+similar passed "$(lines 1 9; lines 1 9)"$'\ny\n'
+similar setup_error "$(lines 1 6)"$'\ny\n' "$(lines 1 10; lines 1 10; lines 1 10)"
+similar setup_error "$(lines 1 9)"$'\ny\n' "$(lines 1 9)"
+similar setup_error "$(lines 1 2)"$'\ny\n' "$(lines 1 2)"
+similar setup_error "$(lines 1 8)"$'\ny\n' "$(lines 1 9)"
+similar setup_error "$(lines 1 6)"$'\ny\n' "$(lines 1 12)"
+similar passed "$(lines 1 5)"$'\ny\n' "$(lines 1 12)"
+similar setup_error "$(lines 1 8)"$'\ny\n' "$(lines 1 16)"
+similar setup_error "$(lines 1 9)"$'\ny\n' "$(lines 1 18)"
+common=$'import a\nimport b'
+similar setup_error "$(lines 1 10)"$'\n'"${common}"$'\ny\n' "$(lines 1 22)"$'\n'"${common}"
+common+=$'\nimport c\nimport d\nimport e'
+similar passed "$(lines 1 9)"$'\n'"${common}"$'\ny\n' "$(lines 1 22)"$'\n'"${common}"
+for common in $'import a\nimport b' $'from a import b\nfrom b import c' $'# a b c\n#d e f' $'abc\n]'; do
+  similar passed "${common}"$'\ny\n' "${common}"$'\nline_1'
+done
+similar passed $'import a\ny\n' "import a"
+similar setup_error $'abcd\nimport a\ny\n' $'abcd\nimport a'
+similar setup_error $'from_a = 1\nimport_b = 2\ny\n' $'from_a = 1\nimport_b = 2'
+# Bytes that are not UTF-8, and no line break at the end.
+similar setup_error $'\xff\xfe\ny\n\xe9\xff = 1' $'\xe9\xff = 1'
+similar passed $'\xff\xfe\ny\n\xe9\xfe = 1' $'\xe9\xff = 1'
+copy_in "a similar file with another name" passed "${site}/new/other.py" $'x\n'"$(lines 1 10)"$'\ny\n'
+# copies_in <name> <status> <commands>: the environment after these commands, which
+# run in the folder of the packages.
+copies_in() {
+  fresh "${4:-}"
+  plan run1 green
+  lines 1 20 > "${D}/original/app/db.py"
+  { lines 1 20; echo "new = 1"; } > "${D}/patched/app/db.py"
+  printf 'cd %s\nmkdir a b\n%s\n' "${site}" "$3" > "${S}/install.do"
+  go
+  if [[ "$2" == passed ]]; then gives "$1" passed "2 0 0"; else gives "$1" setup_error "" install; fi
+}
+copies_in "two files that are not similar" passed 'seq -f line_%g 1 9 > a/db.py; seq -f line_%g 10 18 > b/db.py'
+copies_in "two files, the last one is similar" setup_error 'echo x > a/db.py; seq -f line_%g 1 12 > b/db.py'
+copies_in "a similar file with a NUL byte" setup_error '{ printf "x\0y\n"; seq -f line_%g 1 12; } > a/db.py'
+# A part of the search that fails, and the same without the failure.
+# shellcheck disable=SC2016 # the variables of the script.
+for part in 'cmp() { if [[ "$3" == */run/venv/* ]]; then return 2; fi; command cmp "$@"; }; export -f cmp' \
+  'printf() { if [[ "$1" == "%s\0" ]]; then return 1; fi; builtin printf "$@"; }; export -f printf' \
+  'stat() { if [[ "$*" == "-c %s -- "* ]]; then return 1; fi; command stat "$@"; }; export -f stat' \
+  'find() { local rc=0; command find "$@" || rc=$?; if [[ "$1" == */run/venv ]]; then rm "${list}"; fi; return "${rc}"; }; export -f find' \
+  'xargs() { rm "${venv}"/lib/python3.12/site-packages/a/db.py; command xargs "$@"; }; export -f xargs' \
+  'xargs() { return 1; }; export -f xargs' 'xargs() { return 125; }; export -f xargs' \
+  'xargs() { return 127; }; export -f xargs' 'xargs() { return 137; }; export -f xargs' :; do
+  status=setup_error
+  if [[ "${part}" == : ]]; then status=passed; fi
+  copies_in "a part of the search fails: ${part%%()*}" "${status}" \
+    'echo x > a/db.py; head -c "$(wc -c < ../../../../tree/app/db.py)" /dev/zero > b/same-size' "${part}"
+done
 copy_in "a very large file with the name" setup_error "${site}/new/db.py" "$(head -c 4194305 /dev/zero | tr '\0' x)"
 fresh
 plan run1 green
@@ -691,6 +745,10 @@ patched_in_venv() { local rc=0; now > "${D}/from"; real_search || rc=$?; now > "
 stopped() { check "$1: it was stopped" test "$(($(cat "${D}/to") - $(cat "${D}/from")))" -le 6; }
 searched "a search that takes 30 seconds of 1" setup_error "${timed}; find() { ${slow/sleep 3/sleep 30}"
 stopped "a search that takes 30 seconds of 1"
+searched "a search that ignores the first signal" setup_error "${timed}; find() { trap '' TERM; ${slow/sleep 3/sleep 30}"
+stopped "a search that ignores the first signal"
+searched "the search gets no input" passed 'find() { if [[ "$1" == */run/venv ]]; then cat > "${D}/search.in"; fi; command find "$@"; }; export -f find'
+check "the search gets no input: it was empty" test -e "${D}/search.in" -a ! -s "${D}/search.in"
 fresh "${timed}; xargs() { sleep 30; }; export -f xargs"
 plan run1 green
 echo "mkdir '${site}/new'; echo x > '${site}/new/db.py'" > "${S}/install.do"

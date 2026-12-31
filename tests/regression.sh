@@ -334,6 +334,72 @@ rm "${D}/out.json"
 go
 gives "without the check it would pass with the original code (control)" "passed 2 0 0"
 copy
+# The same with one small module, and an older version of it.
+small_project() {
+  project
+  mkdir -p "${D}/original/backend/lib"
+  touch "${D}/original/backend/lib/__init__.py"
+  cat > "${D}/original/backend/lib/store.py" << 'PY'
+import sqlite3
+from contextlib import closing
+
+
+def find(db, name):
+    with closing(db.cursor()) as cursor:
+        cursor.execute("SELECT * FROM users WHERE name = ?", (name,))
+        return cursor.fetchone()
+PY
+  cat > "${D}/original/backend/setup.py" << 'PY'
+from setuptools import setup
+
+setup(name="vfxtest-small", version="1", package_dir={"vfxtest_small": "lib"}, packages=["vfxtest_small"])
+PY
+  cat > "${D}/original/tests/test_store.py" << 'PY'
+import sqlite3
+
+from vfxtest_small.store import find
+
+
+def test_find():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE users(name)")
+    db.execute("INSERT INTO users VALUES (?)", ("a",))
+    assert find(db, "a") == ("a",)
+PY
+  echo "$1" >> "${D}/original/requirements.txt"
+  echo '["backend/lib/store.py"]' > "${D}/covered.json"
+  patch "$(sed 's/fetchone()/fetchall()/' "${D}/original/backend/lib/store.py")"$'\n' backend/lib/store.py
+}
+small_project "vfxtest-small==1"
+cp -R "${D}/original/backend" "${T}/older"
+echo '__version__ = "1"' >> "${T}/older/lib/store.py"
+"${T}/venv/bin/python" -m pip wheel --quiet --disable-pip-version-check --no-deps --no-index --find-links "${extra}/wheels" \
+  --wheel-dir "${extra}/wheels" "${T}/older"
+check "the wheel of the small module is there" test "$(find "${extra}/wheels" -name 'vfxtest_small-*.whl' | wc -l)" -eq 1
+go
+gives "an older version of a small module in the environment" "setup_error null null null"
+small_project "-e ./backend"
+go
+gives "the small module with -e (control)" "failed 2 1 0"
+# pytest puts the parameter into the name of the test.
+for text in "${good_patch}" "${bad_patch}"; do
+  project
+  cat > "${D}/original/tests/test_calc.py" << 'PY'
+import pytest
+
+from app.calc import double
+
+
+@pytest.mark.parametrize("text", ["x" * 5000])
+def test_length(text):
+    assert double(len(text)) == 10000
+PY
+  patch "${text}"
+  go
+  if [[ "${text}" == "${good_patch}" ]]; then gives "a long parameter, a good patch" "passed 1 0 0"; else
+    gives "a long parameter, a patch that breaks the test" "failed 0 1 0"
+  fi
+done
 project
 printf '%siniconfig==2.1.0\n' "${offline}" > "${D}/original/requirements.txt"
 patch "${good_patch}"

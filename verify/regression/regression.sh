@@ -271,12 +271,12 @@ find_changed() {
 }
 
 # none_similar <file of a tree>: whether no file on standard input, each name with a
-# NUL after it, is similar to this one. An error is a no. It compares the different
-# lines, without the space around them. Lines that many files have, such as an
-# import, count less. One awk reads many files, because a name can be there a
-# thousand times. All names start with a slash, so awk takes none for a setting.
+# NUL after it, is similar to this one. An error is a no. One awk reads many files,
+# because a name can be there a thousand times. All names start with a slash, so
+# awk takes none for a setting.
 none_similar() {
   xargs -0 awk '
+    function counts(line) { return length(line) >= 4 && line !~ /^(#|(import|from)[ \t])/ }
     function read_lines(file, set,   line, state, number) {
       while ((state = (getline line < file)) > 0) {
         sub(/^[ \t\r\f\v]+/, "", line)
@@ -289,27 +289,30 @@ none_similar() {
     }
     BEGIN {
       whole = read_lines(ARGV[1], want)
+      for (line in want) if (counts(line)) counted++
       for (i = 2; i < ARGC; i++) {
         split("", have)
         read_lines(ARGV[i], have)
         common = own = 0
         for (line in have) if (line in want) {
           common++
-          if (length(line) >= 4 && line !~ /^(#|(import|from)[ \t])/) own++
+          if (counts(line)) own++
         }
-        if (common * 2 >= whole && own >= 10) exit 1
+        if (common * 2 >= whole && (own >= 10 || (counted > 0 && own * 2 >= counted))) exit 1
       }
     }' "$1"
 }
 
 # search_copy <original> <patched> <environment> <its site-packages> <new list>
 # <changed files...>: looks for a file of the environment that matches a changed
-# file by its path, its content or its name and lines. Runs in a shell of its own,
-# see patched_in_venv. 3 means that the search came to its end and found none. Any
-# other end counts as a copy.
+# file by its path or its content, or is similar. Runs in a shell of its own, see
+# patched_in_venv. 3 means that the search came to its end and found none. Any
+# other end counts as a copy. No loop has a redirection, because bash skips a loop
+# if that fails. trees has the changed files, and of_size and of_name have their
+# places in it.
 search_copy() {
   local original="$1" patched="$2" venv="$3" site="$4" list="$5"
-  local path rest place tree file size name places
+  local path rest place tree file size name places trees=() i
   local -A of_size=() of_name=() same_name=()
   shift 5
   [[ -d "${site}" ]] || return 0
@@ -329,30 +332,30 @@ search_copy() {
       # Many packages have empty files.
       if [[ ! -s "${tree}/${path}" ]]; then continue; fi
       size="$(stat -c %s -- "${tree}/${path}")" || return 0
-      of_size["${size}"]+="${tree}/${path}"$'\n'
-      of_name["${path##*/}"]+="${tree}/${path}"$'\n'
+      of_size["${size}"]+=" ${#trees[@]}"
+      of_name["${path##*/}"]+=" ${#trees[@]}"
+      trees+=("${tree}/${path}")
     done
   done
   # One search, because an environment can have many thousands of files.
   find "${venv}" -type f -printf '%s\0%f\0%p\0' > "${list}" 2> /dev/null || return 0
-  while IFS= read -r -d '' size && IFS= read -r -d '' name && IFS= read -r -d '' file; do
-    if [[ -n "${of_size["${size}"]:-}" ]]; then
-      while IFS= read -r tree; do
-        # 1 means that they differ. Anything else is the same content or an error.
-        cmp -s -- "${file}" "${tree}"
-        if [[ $? -ne 1 ]]; then return 0; fi
-      done <<< "${of_size["${size}"]%$'\n'}"
-    fi
+  exec 3< "${list}" || return 0
+  while IFS= read -r -d '' -u 3 size && IFS= read -r -d '' -u 3 name && IFS= read -r -d '' -u 3 file; do
+    for i in ${of_size["${size}"]:-}; do
+      # 1 means that they differ. Anything else is the same content or an error.
+      cmp -s -- "${file}" "${trees[i]}"
+      if [[ $? -ne 1 ]]; then return 0; fi
+    done
     if [[ -n "${of_name["${name}"]:-}" ]]; then
       if (( size > COPY_MAX_BYTES )); then return 0; fi
       if [[ -z "${same_name["${name}"]:-}" ]]; then same_name["${name}"]="${list}.${#same_name[@]}"; fi
       printf '%s\0' "${file}" >> "${same_name["${name}"]}" || return 0
     fi
-  done < "${list}"
+  done
   for name in "${!same_name[@]}"; do
-    while IFS= read -r tree; do
-      none_similar "${tree}" < "${same_name["${name}"]}" || return 0
-    done <<< "${of_name["${name}"]%$'\n'}"
+    for i in ${of_name["${name}"]}; do
+      none_similar "${trees[i]}" < "${same_name["${name}"]}" || return 0
+    done
   done
   return 3
 }
@@ -374,9 +377,11 @@ patched_in_venv() {
   (
     ulimit -c 0
     ulimit -f "$((LIST_MAX_BYTES / 1024))"
-    TMPDIR="${work}/search" timeout --kill-after="${COPY_KILL_S}" "${seconds}" bash --noprofile --norc -c \
+    timeout --kill-after="${COPY_KILL_S}" "${seconds}" bash --noprofile --norc -c \
       "set -uo pipefail; $(declare -p COPY_MAX_BYTES); $(declare -f none_similar search_copy)"'; search_copy "$@"' _ "${original}" "${patched}" \
       "${W}/run/venv" "${W}/run/venv/lib/python${version}/site-packages" "${work}/search/list" "${changed[@]}"
+    # Not the last command: otherwise the log gets a line of bash if it is killed.
+    exit "$?"
   ) < /dev/null > /dev/null 2>&1 || rc=$?
   rm -rf -- "${work}/search"
   [[ "${rc}" -ne 3 ]]
