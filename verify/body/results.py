@@ -1,6 +1,6 @@
 # Builds the results file of a verify job: the callback body of Verifix ADR-0035
 # section 4 without `nonce` and `artifact_digest`, which only the report job can
-# add. Not in use yet: no workflow calls it. verify/verify.sh runs it.
+# add. verify/verify.sh runs it.
 #
 #   python3 -I -B results.py <job id> <commit> <dispatched sha256> <state dir> <bundle> <out> [regression]
 #       With the last word, the body has the result of the regression run. Without

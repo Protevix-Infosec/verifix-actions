@@ -24,11 +24,21 @@ W=/srv/vfx
 # Visible in the sandbox, because it is below /usr.
 extra=/usr/share/vfxtest
 locks="${here}/fixtures/verify/regression"
-T="$(mktemp -d "${RUNNER_TEMP}/regression-test.XXXXXX")" || exit 1
+# What verify.sh and the job have in the temporary folder.
+job_files=("${RUNNER_TEMP}"/verifix-{verify,bundle,out,job-start})
+for file in "${job_files[@]}"; do
+  if [[ -e "${file}" ]]; then no_setup "already there: ${file}"; fi
+done
+take_machine
+T="$(mktemp -d "${RUNNER_TEMP}/regression-test.XXXXXX")" || no_setup "no temporary folder"
+cache=""
 clean_up() {
-  sudo umount -R "${W}/run" 2> /dev/null
+  local rc=0
+  leave_machine || rc=1
   sudo umount "${T}/small" 2> /dev/null
-  sudo rm -rf "${W}" "${T}" "${extra}" "${RUNNER_TEMP}/verifix-verify" "${RUNNER_TEMP}/verifix-bundle" "${RUNNER_TEMP}/verifix-out"
+  sudo rm -rf "${T}" "${job_files[@]}"
+  if [[ -n "${cache}" ]]; then sudo rm -rf "${cache}"; fi
+  if [[ "${rc}" -ne 0 ]]; then exit 1; fi
 }
 trap clean_up EXIT
 export GITHUB_EVENT_PATH="${T}/event.json"
@@ -44,8 +54,8 @@ fi
 echo "# The wheels"
 sudo install -d -m 0755 -o "$(id -u)" "${extra}" "${extra}/wheels"
 cat "${locks}/pytest.lock.txt" "${locks}/flask.lock.txt" "${locks}/setuptools.lock.txt" > "${T}/all.lock.txt"
-/usr/bin/python3 -m venv "${T}/venv" && "${T}/venv/bin/python" -m pip download --quiet --disable-pip-version-check --require-hashes \
-  --only-binary=:all: --no-deps --dest "${extra}/wheels" -r "${T}/all.lock.txt"
+/usr/bin/python3 -m venv "${T}/venv" && "${T}/venv/bin/python" -m pip download --quiet --disable-pip-version-check --no-cache-dir --require-hashes \
+  --only-binary=:all: --no-deps --dest "${extra}/wheels" -r "${T}/all.lock.txt" || no_setup "the wheels cannot be fetched"
 check "the wheels are there" test "$(find "${extra}/wheels" -name '*.whl' | wc -l)" -eq 13
 offline=$'--no-index\n--find-links /usr/share/vfxtest/wheels\n'
 
@@ -174,11 +184,7 @@ done
 sed 's/^/#   /' "${D}/log"
 check "the results have the regression run: passed, 3 tests" jq -e '.regression == {status: "passed", passed: 3, failed: 0, skipped: 0}' \
   "${RUNNER_TEMP}/verifix-out/verifix-results-1.json"
-if ! sudo test -f "${W}/state/passed"; then
-  flunk "the sandbox is ready for the other cases"
-  finish
-  exit 1
-fi
+if ! sudo test -f "${W}/state/passed"; then no_setup "the sandbox is not ready, so no other case can run"; fi
 copy
 
 echo "# Ordinary projects"

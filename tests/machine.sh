@@ -2,13 +2,15 @@
 # For the two tests that need the real systemd, tests/sandbox.sh and
 # tests/regression.sh. Sourced, not run. They change the machine, so they run only
 # in a job on GitHub's machines, or as root in a container with systemd, where
-# this first adds what such a machine has. Needs ${repo} and ${here}.
+# this first adds what such a machine has. Needs ${repo} and ${here}. One job runs
+# both tests on the same machine, so each leaves it as it was.
 in_job=""
 if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then in_job=yes; fi
 
-# stand_in_machine: what the controls need, for a container.
+# stand_in_machine: what the controls need, for a container. Once in each container.
 stand_in_machine() {
   local base=/home/runner/work/_temp file
+  if [[ -e /run/vfxtest-stand-in ]]; then return; fi
   # As on Ubuntu, resolv.conf is a link into /run. The server is that of the container.
   mkdir -p /etc/systemd/resolved.conf.d
   sed -n 's/^nameserver /DNS=/p' /etc/resolv.conf | sed '1i [Resolve]' > /etc/systemd/resolved.conf.d/stand-in.conf
@@ -31,7 +33,8 @@ stand_in_machine() {
   cp -r "${repo}/verify" "${repo}/tests" /home/runner/work/repo/
   chown -R runner:runner /home/runner
   ip address add 169.254.169.254/32 dev lo
-  systemd-run --quiet --unit=stand-in-metadata /usr/bin/python3 -m http.server 80 --bind 169.254.169.254 --directory /opt/hca
+  systemd-run --quiet --unit=stand-in-metadata /usr/bin/python3 -m http.server 80 --bind 169.254.169.254 --directory /opt/hca \
+    && touch /run/vfxtest-stand-in
 }
 
 # on_machine <script> [arguments]: returns in a job, and in the call that this
@@ -43,10 +46,61 @@ on_machine() {
     echo "tests/${script} runs only in a job, or as root in a container with systemd" >&2
     exit 1
   fi
-  stand_in_machine || exit 1
+  stand_in_machine || no_setup "the container has no stand-in for the machine"
   exec runuser -u runner -- env -i HOME=/home/runner PATH=/usr/sbin:/usr/bin:/sbin:/bin RUNNER_TEMP="${base}/_temp" \
     GITHUB_WORKSPACE="${base}/repo" GITHUB_ENV="${base}/_temp/files/env" GITHUB_PATH="${base}/_temp/files/path" \
     GITHUB_OUTPUT="${base}/_temp/files/output" bash "${base}/repo/tests/${script}" in-container
+}
+
+# no_setup <reason>: ends the test, without a count of cases.
+no_setup() { echo "::error::tests/${0##*/}: the setup did not work: $1" >&2; exit 1; }
+
+# What a test makes outside its temporary folder, itself or with the setup of the
+# sandbox, and the user vfxtest. The setup also stops these services.
+vfxtest_paths=(/srv/vfx /usr/share/vfxtest /usr/lib/vfxtest-planted /run/systemd/system/iscsid.service)
+vfxtest_stops=(multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service)
+vfxtest_active=()
+vfxtest_failed=""
+
+# vfxtest_there: prints what is there of it.
+vfxtest_there() {
+  local path
+  for path in "${vfxtest_paths[@]}"; do
+    if sudo test -e "${path}" || sudo test -L "${path}"; then echo "${path}"; fi
+  done
+  if getent passwd vfxtest > /dev/null || getent group vfxtest > /dev/null; then echo "the user vfxtest"; fi
+  if systemctl is-active --quiet vfxrun.slice; then echo vfxrun.slice; fi
+}
+
+# take_machine: before the first change. Something that is there already is not of
+# this test, so the test changes nothing. After it, all of it may be removed.
+take_machine() {
+  local there unit
+  there="$(vfxtest_there | paste -sd ' ')"
+  if [[ -n "${there}" ]]; then no_setup "already there: ${there}"; fi
+  for unit in "${vfxtest_stops[@]}"; do
+    if systemctl is-active --quiet "${unit}"; then vfxtest_active+=("${unit}"); fi
+  done
+  if systemctl is-failed --quiet iscsid.service; then vfxtest_failed=yes; fi
+}
+
+# leave_machine: removes all of it, and starts the services again that ran before.
+# Fails if something is left.
+leave_machine() {
+  local there unit
+  sudo systemctl stop 'vfx-*.service' vfxtest-left.service vfxrun.slice 2> /dev/null
+  while mountpoint -q /srv/vfx/run; do sudo umount -R /srv/vfx/run || break; done
+  if [[ -e /run/systemd/system/iscsid.service ]]; then sudo systemctl kill --signal=KILL iscsid.service 2> /dev/null; fi
+  sudo rm -rf --one-file-system "${vfxtest_paths[@]}"
+  sudo systemctl daemon-reload
+  # tests/sandbox.sh ends its own service of this name with KILL.
+  if [[ -z "${vfxtest_failed}" ]]; then sudo systemctl reset-failed iscsid.service 2> /dev/null; fi
+  if getent passwd vfxtest > /dev/null; then sudo userdel vfxtest; fi
+  for unit in "${vfxtest_active[@]}"; do
+    systemctl is-active --quiet "${unit}" || sudo systemctl start "${unit}" || echo "not started again: ${unit}" >&2
+  done
+  there="$(vfxtest_there | paste -sd ' ')"
+  if [[ -n "${there}" ]]; then echo "::error::tests/${0##*/}: left on the machine: ${there}" >&2; return 1; fi
 }
 
 not_shown() {

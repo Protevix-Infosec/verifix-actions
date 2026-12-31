@@ -54,6 +54,7 @@ W=/srv/vfx
 TOOL_CACHE=/opt/hostedtoolcache/Python
 COUNTER=/sys/fs/cgroup/vfxrun.slice/pids.events
 SLICE_EVENTS=/sys/fs/cgroup/vfxrun.slice/cgroup.events
+MOUNTS=/proc/self/mounts
 LIMIT_NAMES="install_seconds run_seconds spare_seconds output_bytes junit_bytes"
 install_seconds="" run_seconds="" spare_seconds="" output_bytes="" junit_bytes=""
 # Kept free at the end of the limit of an install or a run, for the start and the
@@ -337,8 +338,9 @@ search_copy() {
       trees+=("${tree}/${path}")
     done
   done
-  # One search, because an environment can have many thousands of files.
-  find "${venv}" -type f -printf '%s\0%f\0%p\0' > "${list}" 2> /dev/null || return 0
+  # One search, because an environment can have many thousands of files. The mark at
+  # the end shows that the whole list was read. No size looks like it.
+  { find "${venv}" -type f -printf '%s\0%f\0%p\0' && printf 'end\0'; } > "${list}" 2> /dev/null || return 0
   exec 3< "${list}" || return 0
   while IFS= read -r -d '' -u 3 size && IFS= read -r -d '' -u 3 name && IFS= read -r -d '' -u 3 file; do
     for i in ${of_size["${size}"]:-}; do
@@ -352,6 +354,7 @@ search_copy() {
       printf '%s\0' "${file}" >> "${same_name["${name}"]}" || return 0
     fi
   done
+  if [[ "${size}" != "end" ]]; then return 0; fi
   for name in "${!same_name[@]}"; do
     for i in ${of_name["${name}"]}; do
       none_similar "${trees[i]}" < "${same_name["${name}"]}" || return 0
@@ -387,8 +390,16 @@ patched_in_venv() {
   [[ "${rc}" -ne 3 ]]
 }
 
-# process_limit: how often the process limit was reached so far.
-process_limit() { awk '$1 == "max" { print $2 }' "${COUNTER}" 2> /dev/null; }
+# process_limit: how often the process limit was reached so far. The counter is that
+# of the slice, and the limit that of a service in it. So there is an answer only if
+# the kernel also counts what happens in the groups inside: it does since Linux
+# 6.11, which has the file .local too, without the mount option pids_localevents.
+process_limit() {
+  [[ -e "${COUNTER}.local" ]] || return 1
+  awk '$3 == "cgroup2" { found = 1; if (("," $4 ",") ~ /,pids_localevents,/) inner = 1 }
+    END { exit !(found && !inner) }' "${MOUNTS}" 2> /dev/null || return 1
+  awk '$1 == "max" { print $2 }' "${COUNTER}" 2> /dev/null
+}
 
 # limits_clear <counter before the run>: neither the process limit nor the end of
 # the disk was reached. Without an answer it is not clear.

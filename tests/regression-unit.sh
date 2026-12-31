@@ -248,14 +248,15 @@ fresh() {
   cp -R -P "${D}/original" "${D}/patched"
   echo new > "${D}/patched/app/db.py"
   echo '["app/db.py","app/run.py"]' > "${D}/covered.json"
-  echo "max 7" > "${D}/pids"
+  echo "max 7" | tee "${D}/pids" > "${D}/pids.local"
+  printf 'proc /proc proc rw,nosuid 0 0\ncgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nsdelegate 0 0\n' > "${D}/mounts"
   printf 'populated 0\nfrozen 0\n' > "${D}/events"
   cp "${repo}/verify/regression/junit.py" "${D}/verify/regression/"
   cp "${repo}/verify/sandbox/limits.json" "${D}/verify/sandbox/"
   # shellcheck disable=SC2016 # the variables of the script.
   {
     cat "${T}/lib"
-    printf 'W=%q TOOL_CACHE=%q COUNTER=%q SLICE_EVENTS=%q\n' "${D}/vfx" "${D}/cache" "${D}/pids" "${D}/events"
+    printf 'W=%q TOOL_CACHE=%q COUNTER=%q SLICE_EVENTS=%q MOUNTS=%q\n' "${D}/vfx" "${D}/cache" "${D}/pids" "${D}/events" "${D}/mounts"
     printf 'export D=%q S=%q\n' "${D}" "${S}"
     echo 'as_root() {
       local args=("$@")
@@ -527,6 +528,32 @@ for text in "" "max x" "min 7"; do
   go
   gives "red, and the counter says '${text}'" setup_error "1 1 0" "install run1"
 done
+# counter <name> <status of a red run 1> <commands>: a machine whose counter is not
+# known to include the groups inside the slice. A green run 1 does not need it.
+counter() {
+  local color
+  for color in red green; do
+    fresh
+    (cd "${D}" && eval "$3")
+    plan run1 "${color}"
+    plan run2 green
+    plan run3 red
+    go
+    if [[ "${color}" == green ]]; then gives "green, $1" passed "2 0 0" "install run1"
+    elif [[ "$2" == failed ]]; then gives "red, $1" failed "1 1 0" "install run1 run2 run3"
+    else gives "red, $1" setup_error "1 1 0" "install run1"; fi
+  done
+}
+counter "the counter includes the groups inside" failed :
+counter "there is no local counter" setup_error 'rm pids.local'
+for options in pids_localevents rw,pids_localevents pids_localevents,rw rw,pids_localevents,nsdelegate; do
+  counter "the mount options ${options}" setup_error "echo 'x /sys/fs/cgroup cgroup2 ${options} 0 0' > mounts"
+done
+counter "a mount option with a longer name" failed "echo 'x /sys/fs/cgroup cgroup2 rw,pids_localevents2,no_pids_localevents 0 0' > mounts"
+counter "one of two mounts has the option" setup_error "echo 'x /mnt cgroup2 rw,pids_localevents 0 0' >> mounts"
+counter "the option on another file system" failed "echo 'x /mnt tmpfs rw,pids_localevents 0 0' >> mounts"
+counter "no mount of the kind" setup_error "echo 'x /sys/fs/cgroup/pids cgroup rw,pids 0 0' > mounts"
+counter "the mounts cannot be read" setup_error 'rm mounts'
 fresh 'DISK_FULL_BYTES=9000000000000000000'
 plan run1 red
 go
@@ -675,7 +702,9 @@ similar setup_error $'from_a = 1\nimport_b = 2\ny\n' $'from_a = 1\nimport_b = 2'
 # Bytes that are not UTF-8, and no line break at the end.
 similar setup_error $'\xff\xfe\ny\n\xe9\xff = 1' $'\xe9\xff = 1'
 similar passed $'\xff\xfe\ny\n\xe9\xfe = 1' $'\xe9\xff = 1'
-copy_in "a similar file with another name" passed "${site}/new/other.py" $'x\n'"$(lines 1 10)"$'\ny\n'
+common=$'line_1\nline_2\nimport a\nimport b'
+similar setup_error "${common}"$'\ny\n' "${common}"$'\nimport c\nimport d'
+copy_in "another file, case 1" passed "${site}/new/other.py" $'x\n'"$(lines 1 10)"$'\ny\n'
 # copies_in <name> <status> <commands>: the environment after these commands, which
 # run in the folder of the packages.
 copies_in() {
@@ -690,6 +719,31 @@ copies_in() {
 copies_in "two files that are not similar" passed 'seq -f line_%g 1 9 > a/db.py; seq -f line_%g 10 18 > b/db.py'
 copies_in "two files, the last one is similar" setup_error 'echo x > a/db.py; seq -f line_%g 1 12 > b/db.py'
 copies_in "a similar file with a NUL byte" setup_error '{ printf "x\0y\n"; seq -f line_%g 1 12; } > a/db.py'
+# several_in <name> <status> <commands>: the same with three patched files of one
+# size, app/db.py, lib/db.py and app/other.py. Their lines start with one, two and six.
+several_in() {
+  local tree
+  fresh
+  plan run1 green
+  for tree in "${D}/original" "${D}/patched"; do
+    mkdir "${tree}/lib"
+    seq -f 'one_%g' 1 20 > "${tree}/app/db.py"
+    seq -f 'two_%g' 1 20 > "${tree}/lib/db.py"
+    seq -f 'six_%g' 1 20 > "${tree}/app/other.py"
+  done
+  for tree in app/db.py lib/db.py app/other.py; do echo "new = 1" >> "${D}/patched/${tree}"; done
+  echo '["app/db.py","lib/db.py","app/other.py"]' > "${D}/covered.json"
+  printf 'cd %s\nmkdir a b\n%s\n' "${site}" "$3" > "${S}/install.do"
+  go
+  if [[ "$2" == passed ]]; then gives "$1" passed "2 0 0"; else gives "$1" setup_error "" install; fi
+}
+several_in "several patched files, no copy" passed 'echo x > a/db.py; echo x > b/other.py; seq -f no1_%g 1 20 > a/x.py'
+for text in one two six; do
+  several_in "several patched files, the same content as ${text}" setup_error "seq -f ${text}_%g 1 20 > a/x.py"
+done
+several_in "several patched files, similar to the first" setup_error 'seq -f one_%g 1 15 > a/db.py; echo x > b/other.py'
+several_in "several patched files, similar to the second" setup_error 'seq -f two_%g 1 15 > a/db.py; echo x > b/other.py'
+several_in "several patched files, similar to the third" setup_error 'echo x > a/db.py; seq -f six_%g 1 15 > b/other.py'
 # A part of the search that fails, and the same without the failure.
 # shellcheck disable=SC2016 # the variables of the script.
 for part in 'cmp() { if [[ "$3" == */run/venv/* ]]; then return 2; fi; command cmp "$@"; }; export -f cmp' \
@@ -723,12 +777,23 @@ searched() {
   go
   if [[ "$2" == passed ]]; then gives "$1" passed "2 0 0"; else gives "$1" setup_error "" install; fi
 }
-# The list of the files, with its exact size and one byte more.
+# The list of the files, with its exact size and one byte more. One file has a long
+# path, and the rest of the list has 9 bytes.
 for bytes in 8192 8193; do
   status=passed
   if [[ "${bytes}" -eq 8193 ]]; then status=setup_error; fi
   searched "a list of ${bytes} bytes, with a limit of 8192" "${status}" "LIST_MAX_BYTES=8192
-find() { if [[ \"\$1\" == */run/venv ]]; then head -c ${bytes} /dev/zero | tr '\\0' x; else command find \"\$@\"; fi; }; export -f find"
+find() { if [[ \"\$1\" == */run/venv ]]; then printf '1\\0x\\0'; head -c $((bytes - 9)) /dev/zero | tr '\\0' x; printf '\\0'; else command find \"\$@\"; fi; }; export -f find"
+done
+# A list that ends early. The first file has 18 bytes in it, the second one 20 and
+# the mark 4. So 18 is between two files, and 38 is before the mark.
+for bytes in 0 1 2 4 7 12 18 19 20 26 37 38 39 40 42; do
+  status=setup_error
+  if [[ "${bytes}" -eq 42 ]]; then status=passed; fi
+  searched "a list of 42 bytes, of which ${bytes} are there" "${status}" "find() { if [[ \"\$1\" == */run/venv ]]; then printf '7\\0name\\0/none/name\\0008\\0other\\0/none/other\\0'; else command find \"\$@\"; fi; }
+printf() { builtin printf \"\$@\"; if [[ \"\$1\" == 'end\\0' ]]; then stat -c %s \"\${list}\" > \"\${D}/list.size\"; truncate -s ${bytes} \"\${list}\"; fi; }
+export -f find printf"
+  check "a list of 42 bytes, of which ${bytes} are there: it had 42" test "$(cat "${D}/list.size")" == 42
 done
 # shellcheck disable=SC2016 # the variables of the script, here and below.
 searched "the files of the search are gone before the result is written" setup_error 'LIST_MAX_BYTES=1024

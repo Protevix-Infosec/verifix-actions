@@ -30,12 +30,15 @@ W=/srv/vfx
 extra=/usr/share/vfxtest
 planted=/usr/lib/vfxtest-planted
 marker="${W}/run/work/marker"
-T="$(mktemp -d "${RUNNER_TEMP}/sandbox-test.XXXXXX")" || exit 1
+take_machine
+T="$(mktemp -d "${RUNNER_TEMP}/sandbox-test.XXXXXX")" || no_setup "no temporary folder"
 server=""
 clean_up() {
+  local rc=0
   if [[ -n "${server}" ]]; then kill "${server}" 2> /dev/null; fi
-  sudo umount -R "${W}/run" 2> /dev/null
-  sudo rm -rf "${W}" "${T}" "${extra}" "${planted}"
+  leave_machine || rc=1
+  sudo rm -rf "${T}"
+  if [[ "${rc}" -ne 0 ]]; then exit 1; fi
 }
 trap clean_up EXIT
 nonce="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')"

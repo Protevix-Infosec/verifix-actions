@@ -99,7 +99,7 @@ The release must be published **before** the pull request that pins it is merged
 5. Check the draft: the tag name, the target commit, exactly one asset with that name, and that the asset digest GitHub shows is `sha256:` and the hash from step 3.
 6. Publish it: `gh release edit runner-<x.y.z> --repo Protevix-Infosec/verifix-actions --draft=false --latest=false`.
 7. Verify it from outside: download the asset by its public URL without signing in, and compare its SHA-256 again. Check that the tag points to the commit from step 1.
-8. In `verify.yml`, set the URL (the version is in it twice) and the pin in the step `Fetch and verify the runner bundle`. Change the old version and pin in `tests/verify-workflow.sh` and `tests/release-check-selftest.sh` too (see "Changing a pinned version"). `release-check` compares the pin with `runner-bundle/SHA256`, and `verify-e2e` downloads the published asset. Do not merge before `verify-e2e` has passed.
+8. In `verify.yml`, set the URL (the version is in it twice) and the pin in the step `Fetch and verify the runner bundle`. Change the old version in `tests/verify-workflow.sh` too (see "Changing a pinned version"). `release-check` compares the pin with `runner-bundle/SHA256`, and `verify-e2e` downloads the published asset. Do not merge before `verify-e2e` has passed.
 
 ## Publishing a rules bundle
 
