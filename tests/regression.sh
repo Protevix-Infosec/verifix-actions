@@ -27,8 +27,11 @@ locks="${here}/fixtures/verify/regression"
 # What verify.sh and the job have in the temporary folder.
 job_files=("${RUNNER_TEMP}"/verifix-{verify,bundle,out,job-start})
 for file in "${job_files[@]}"; do
-  if [[ -e "${file}" ]]; then no_setup "already there: ${file}"; fi
+  if [[ -e "${file}" || -L "${file}" ]]; then no_setup "already there: ${file}"; fi
 done
+# The tool cache of the machine, with one version, for a container.
+tools=/opt/hostedtoolcache/Python/3.12.3
+if [[ -z "${in_job}" && ( -e "${tools}" || -L "${tools}" ) ]]; then no_setup "already there: ${tools}"; fi
 take_machine
 T="$(mktemp -d "${RUNNER_TEMP}/regression-test.XXXXXX")" || no_setup "no temporary folder"
 cache=""
@@ -45,8 +48,7 @@ export GITHUB_EVENT_PATH="${T}/event.json"
 random() { head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '='; }
 printf '{"client_payload":{"nonce":"%s","bundle_capability":"%s"}}\n' "$(random)" "$(random)" > "${GITHUB_EVENT_PATH}"
 if [[ -z "${in_job}" ]]; then
-  # The tool cache of the machine, with one version.
-  cache=/opt/hostedtoolcache/Python/3.12.3
+  cache="${tools}"
   sudo mkdir -p "${cache}/x64/bin"
   sudo ln -s /usr/bin/python3.12 "${cache}/x64/bin/python3.12"
   sudo touch "${cache}/x64.complete"

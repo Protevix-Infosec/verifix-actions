@@ -475,8 +475,10 @@ split_step "${box}/sandbox.sh" "${T}/functions.sh" "${T}/main.sh" || exit 1
 # in_wrapper <commands>: runs them after the functions of the script.
 in_wrapper() {
   # shellcheck disable=SC2016 # the variables are for the inner shell.
-  bash -c 'source "$1"; W="$2"; sudo() { if [[ "$1" == "-n" ]]; then shift; fi; "$@"; }; eval "$3"' _ "${T}/functions.sh" "${T}/vfx" "$1" 2> /dev/null
+  bash -c 'source "$1"; W="$2"; CORE_PATTERN="$2.core"; sudo() { if [[ "$1" == "-n" ]]; then shift; fi; "$@"; }; eval "$3"' \
+    _ "${T}/functions.sh" "${T}/vfx" "$1" 2> /dev/null
 }
+echo core > "${T}/vfx.core"
 mkdir -p "${T}/vfx/state" "${T}/vfx/res" "${T}/vfx/bin"
 
 limits() { in_wrapper "read_limits '$1' && echo \"\${memory_bytes} \${tasks} \${disk_bytes} \${tmp_bytes} \${var_tmp_bytes} \${shm_bytes} \${search_seconds} \${checks_seconds} \${stop_seconds}\""; }
@@ -740,10 +742,70 @@ gate "only the search has passed" "ready searched" "install 5 /usr/bin/true" "no
 gate "only the recheck is recorded" "ready passed" "install 5 /usr/bin/true" "not started"
 gate "all are recorded" "ready searched passed" "install 5 /usr/bin/true" started
 check "gate: the command is started" grep -q -- "--unit=vfx-install .* -- /usr/bin/true$" "${T}/ran"
+# kernel.core_pattern: only the exact value of setup is good.
+ready() { check "core_pattern: $1: $2" test "$(in_wrapper "${disk} set_up && echo ready || echo refused")" == "$2"; }
+others=("" Core core.%p /core ./core "core " " core" "core x" "|core" "|/usr/bin/true %p" "@core" "@/run/x.socket" $'core\ncore')
+for value in "${others[@]}"; do
+  printf '%s\n' "${value}" > "${T}/vfx.core"
+  gate "core_pattern is '${value}'" "ready searched passed" "install 5 /usr/bin/true" "not started"
+  ready "'${value}'" refused
+done
+rm "${T}/vfx.core"
+gate "core_pattern cannot be read" "ready searched passed" "install 5 /usr/bin/true" "not started"
+echo core > "${T}/vfx.core"
+gate "core_pattern has the value again" "ready searched passed" "install 5 /usr/bin/true" started
+ready "the value of setup" ready
+
+# setup_core <name> <value before> <tee> <want>: the whole setup with stand-ins, and
+# the value after it. What it prints, and whether it was finished.
+setup_core() {
+  local got
+  printf '%s\n' "$2" > "${T}/vfx.core"
+  got="$(in_wrapper "W='${T}/new'; as_root() { if [[ \"\$1\" == tee ]]; then $3; fi; }; fresh_work() { :; }
+    record() { echo \"\$1 \$(cat \"\${CORE_PATTERN}\")\"; }; do_setup")"
+  check "setup: core_pattern: $1" test "${got}" == "$4"
+}
+bad="verifix: sandbox check failed: core_pattern"
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+write='command tee "$2"'
+setup_core "set, before setup is recorded as finished" "|/usr/bin/true" "${write}" "ready core"
+setup_core "it was plain, with another name" "other" "${write}" "ready core"
+setup_core "it cannot be written" "|/usr/bin/true" "return 1" "${bad}"
+setup_core "it has the value, but cannot be written" core "return 1" "${bad}"
+for value in "${others[@]}"; do
+  setup_core "it reads back '${value}'" "${value}" "cat > /dev/null" "${bad}"
+done
+echo core > "${T}/vfx.core"
 gate "the name probe needs no record" "" "probe 5 again" started
 check "gate: and starts only the probe" grep -q -- "--unit=vfx-probe .* -- /usr/bin/python3 -I -B ${T}/vfx/bin/probe.py again$" "${T}/ran"
 gate "a command with the name probe" "" "probe 5 /usr/bin/true" started
 check "gate: is still only an argument of the probe" grep -q -- "-- /usr/bin/python3 -I -B ${T}/vfx/bin/probe.py /usr/bin/true$" "${T}/ran"
+
+echo "# tests/machine.sh"
+# machine <name> <commands> <exit code> <end of the output>: with stand-ins. The
+# service ssh.service runs while there is a file ssh.
+mkdir "${T}/machine"
+machine() {
+  local log rc
+  rm -rf "${T}/machine/"*
+  echo before > "${T}/machine/core"
+  touch "${T}/machine/ssh"
+  # shellcheck disable=SC2016 # the variables are for the inner shell.
+  log="$(bash -c 'source "$1"; cd "$2" || exit 9; vfxtest_paths=("$2/path"); core_pattern=core; units=""
+    sudo() { "$@"; }; getent() { return 1; }; mountpoint() { return 1; }
+    systemctl() { case "$*" in "is-active --quiet ssh.service") test -e ssh ;; "start ssh.service") touch ssh ;; is-*) return 1 ;; list-units*) printf "${units}" ;; esac; }
+    eval "$3"' _ "${here}/machine.sh" "${T}/machine" "$2" 2>&1)"
+  rc=$?
+  check "machine: $1" test "${rc}" -eq "$3" -a "${log##*: }" == "$4"
+}
+machine "nothing is there" 'take_machine; echo x' 0 x
+machine "a path is there" 'touch path; take_machine; echo x' 1 "${T}/machine/path"
+machine "a dangling link is there" 'ln -s no path; take_machine; echo x' 1 "${T}/machine/path"
+machine "a unit is there" 'units="vfx-run1.service loaded active running x\n"; take_machine; echo x' 1 vfx-run1.service
+machine "all is as before" 'take_machine; rm ssh; echo core > core; touch path; leave_machine && test -e ssh -a ! -e path && cat core' 0 before
+machine "a path is left" 'take_machine; rm() { :; }; touch path; leave_machine' 1 "${T}/machine/path"
+machine "the value is left" 'take_machine; echo core > core; tee() { cat; }; leave_machine' 1 kernel.core_pattern
+machine "a service does not start again" 'take_machine; rm ssh; touch() { return 1; }; leave_machine' 1 ssh.service
 
 # usage <arguments...>: refused before anything else.
 usage() {

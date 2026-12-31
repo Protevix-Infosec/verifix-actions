@@ -196,7 +196,23 @@ printf '[Unit]\nRefuseManualStop=yes\n[Service]\nExecStart=/usr/bin/python3 %s u
 sudo systemctl daemon-reload
 sudo systemctl start iscsid.service
 sleep 1
+# In a job, a stand-in for a handler of crashes, which leaves a mark. In a container
+# the value is that of the whole machine, so there it is only another plain name.
+# shellcheck disable=SC2016 # $$ is for the inner shell.
+crash=(/usr/bin/bash --noprofile --norc -c 'kill -SEGV "$$"')
+if [[ -n "${in_job}" ]]; then
+  printf '#!/bin/bash\ncat > /dev/null\ntouch "%s"\n' "${T}/crashed" > "${T}/handler"
+  chmod 755 "${T}/handler"
+  echo "|${T}/handler" | sudo tee "${core_pattern}" > /dev/null
+  (cd "${T}" && "${crash[@]}") 2> /dev/null
+  for _ in $(seq 50); do if sudo test -e "${T}/crashed"; then break; fi; sleep 0.1; done
+  check "a crash before setup leaves the mark (control)" sudo test -e "${T}/crashed"
+  sudo rm -f "${T}/crashed"
+else
+  echo vfxtest-before | sudo tee "${core_pattern}" > /dev/null
+fi
 passes "setup" setup
+check "setup sets kernel.core_pattern" test "$(cat "${core_pattern}")" == core
 sudo find "${W}" -printf '%M %u:%g /%P %l\n' | sed 's/ $//' > "${T}/folders"
 same "setup: owner and mode of each folder" "${T}/folders" "drwxr-xr-x root:root /
 drwxr-xr-x root:root /bin
@@ -251,11 +267,23 @@ for place in "${W}/run" "${W}/run/work"; do
   no_install "another file system over ${place#"${W}/"}"
   sudo umount "${place}"
 done
+echo core.%p | sudo tee "${core_pattern}" > /dev/null
+no_install "another kernel.core_pattern"
+echo core | sudo tee "${core_pattern}" > /dev/null
 stand_in
-check "after both, the install starts" marked
+check "after all of them, the install starts" marked
 check "and run says nothing of its own" test "${RC}" -eq 0 -a ! -s "${T}/log"
 call result install
 check "result" test "$(cat "${T}/log")" == "success 0"
+call run crash 20 "${crash[@]}"
+call result crash
+check "a crash in the sandbox: signal SEGV" test "$(cat "${T}/log")" == "signal SEGV"
+if [[ -n "${in_job}" ]]; then
+  sleep 5
+  check "a crash in the sandbox leaves no mark" bash -c '! sudo test -e "$1"' _ "${T}/crashed"
+else
+  not_shown "a stand-in for a handler of crashes"
+fi
 # shellcheck disable=SC2016 # nothing may replace them.
 arguments=('$HOME' '${HOME}' '$$' '%n %%' 'a "b" \x41' '' ';')
 call run arguments 20 /usr/bin/printf '[%s]' "${arguments[@]}"
@@ -800,8 +828,7 @@ echo "#   $((SECONDS - begin)) s"
 again
 stand_in
 check "the install starts" marked
-# Recorded for the choice of the machine's settings.
-if [[ "$(cat /proc/sys/kernel/core_pattern)" == "|"* ]]; then echo "core_pattern starts a handler: yes"; else echo "core_pattern starts a handler: no"; fi
+check "kernel.core_pattern still has the value of setup" test "$(cat "${core_pattern}")" == core
 if [[ -z "${in_job}" ]]; then not_shown "the machine image, the time of the search on it, and its metadata addresses"; fi
 
 check "no log has a value, a path or an address" bash -c '! grep -qE -e "$1|$2|/|[0-9]+\.[0-9]+\.[0-9]+" "$3"' _ \

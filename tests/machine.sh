@@ -56,11 +56,14 @@ on_machine() {
 no_setup() { echo "::error::tests/${0##*/}: the setup did not work: $1" >&2; exit 1; }
 
 # What a test makes outside its temporary folder, itself or with the setup of the
-# sandbox, and the user vfxtest. The setup also stops these services.
+# sandbox, and the user vfxtest. The setup also stops these services and sets
+# kernel.core_pattern. In a container that is the value of the whole machine.
 vfxtest_paths=(/srv/vfx /usr/share/vfxtest /usr/lib/vfxtest-planted /run/systemd/system/iscsid.service)
 vfxtest_stops=(multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service)
 vfxtest_active=()
 vfxtest_failed=""
+core_pattern=/proc/sys/kernel/core_pattern
+vfxtest_core=""
 
 # vfxtest_there: prints what is there of it.
 vfxtest_there() {
@@ -70,6 +73,7 @@ vfxtest_there() {
   done
   if getent passwd vfxtest > /dev/null || getent group vfxtest > /dev/null; then echo "the user vfxtest"; fi
   if systemctl is-active --quiet vfxrun.slice; then echo vfxrun.slice; fi
+  systemctl list-units --all --plain --no-legend 'vfx-*.service' vfxtest-left.service | awk '{ print $1 }'
 }
 
 # take_machine: before the first change. Something that is there already is not of
@@ -82,25 +86,30 @@ take_machine() {
     if systemctl is-active --quiet "${unit}"; then vfxtest_active+=("${unit}"); fi
   done
   if systemctl is-failed --quiet iscsid.service; then vfxtest_failed=yes; fi
+  vfxtest_core="$(cat "${core_pattern}")" || no_setup "kernel.core_pattern cannot be read"
 }
 
 # leave_machine: removes all of it, and starts the services again that ran before.
-# Fails if something is left.
+# Fails if something is left or one of them does not start.
 leave_machine() {
-  local there unit
+  local there unit rc=0
   sudo systemctl stop 'vfx-*.service' vfxtest-left.service vfxrun.slice 2> /dev/null
+  if [[ "$(cat "${core_pattern}")" != "${vfxtest_core}" ]]; then printf '%s\n' "${vfxtest_core}" | sudo tee "${core_pattern}" > /dev/null; fi
   while mountpoint -q /srv/vfx/run; do sudo umount -R /srv/vfx/run || break; done
   if [[ -e /run/systemd/system/iscsid.service ]]; then sudo systemctl kill --signal=KILL iscsid.service 2> /dev/null; fi
   sudo rm -rf --one-file-system "${vfxtest_paths[@]}"
   sudo systemctl daemon-reload
+  sudo systemctl reset-failed 'vfx-*.service' vfxtest-left.service 2> /dev/null
   # tests/sandbox.sh ends its own service of this name with KILL.
   if [[ -z "${vfxtest_failed}" ]]; then sudo systemctl reset-failed iscsid.service 2> /dev/null; fi
   if getent passwd vfxtest > /dev/null; then sudo userdel vfxtest; fi
   for unit in "${vfxtest_active[@]}"; do
-    systemctl is-active --quiet "${unit}" || sudo systemctl start "${unit}" || echo "not started again: ${unit}" >&2
+    systemctl is-active --quiet "${unit}" || sudo systemctl start "${unit}" \
+      || { echo "::error::tests/${0##*/}: not started again: ${unit}" >&2; rc=1; }
   done
-  there="$(vfxtest_there | paste -sd ' ')"
-  if [[ -n "${there}" ]]; then echo "::error::tests/${0##*/}: left on the machine: ${there}" >&2; return 1; fi
+  there="$({ vfxtest_there; if [[ "$(cat "${core_pattern}")" != "${vfxtest_core}" ]]; then echo kernel.core_pattern; fi; } | paste -sd ' ')"
+  if [[ -n "${there}" ]]; then echo "::error::tests/${0##*/}: left on the machine: ${there}" >&2; rc=1; fi
+  return "${rc}"
 }
 
 not_shown() {

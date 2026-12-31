@@ -4,8 +4,9 @@
 # verify/verify.sh and verify/regression/regression.sh call it. No workflow calls
 # those stages yet.
 #
-#   sandbox.sh setup     once: the user, the disk image and the empty file system,
-#                        and stops the services that listen on abstract sockets
+#   sandbox.sh setup     once: the user, the disk image and the empty file system.
+#                        Stops the services that listen on abstract sockets, and
+#                        sets kernel.core_pattern to "core"
 #   sandbox.sh probe     all five checks. Can run beside the engines
 #   sandbox.sh recheck   all checks but the search, directly before the install
 #   sandbox.sh run <name> <seconds> <command...>
@@ -49,6 +50,7 @@ set -euo pipefail
 W=/srv/vfx
 LOG_ROOT=/home/runner/actions-runner
 TOOL_CACHE=/opt/hostedtoolcache/Python
+CORE_PATTERN=/proc/sys/kernel/core_pattern
 IP_DENY="127.0.0.0/8 169.254.0.0/16 168.63.129.16 fd00:ec2::254"
 IP_ALLOW="127.0.0.1 127.0.0.53 127.0.0.54"
 # The same two lists as systemd shows them, sorted. They are written out here, so
@@ -135,8 +137,13 @@ disk_mounted() {
     && "$(as_root stat -c %Hd:%Ld "${W}/run")" == "${image#* }" ]]
 }
 
-# set_up: root has recorded that setup came to its end, and the disk is still there.
-set_up() { as_root test -f "${W}/state/ready" && disk_mounted; }
+# core_set: kernel.core_pattern has exactly the value of setup. set_core sets it.
+core_set() { [[ "$(cat "${CORE_PATTERN}" 2> /dev/null)" == "core" ]]; }
+set_core() { echo core | as_root tee "${CORE_PATTERN}" > /dev/null && core_set; }
+
+# set_up: root has recorded that setup came to its end, and the disk and the value
+# are still there.
+set_up() { as_root test -f "${W}/state/ready" && disk_mounted && core_set; }
 
 # gate_open: root has also recorded that all checks have passed.
 gate_open() { set_up && as_root test -f "${W}/state/searched" && as_root test -f "${W}/state/passed"; }
@@ -416,6 +423,7 @@ do_setup() {
   fresh_work || fault work_folder
   # A machine may lack some of them. The probe notices one that still listens.
   as_root systemctl stop multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service || true
+  set_core || fault core_pattern
   # The last step. Without it, nothing starts in the sandbox.
   record ready
 }

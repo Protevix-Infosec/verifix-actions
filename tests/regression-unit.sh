@@ -551,6 +551,8 @@ for options in pids_localevents rw,pids_localevents pids_localevents,rw rw,pids_
 done
 counter "a mount option with a longer name" failed "echo 'x /sys/fs/cgroup cgroup2 rw,pids_localevents2,no_pids_localevents 0 0' > mounts"
 counter "one of two mounts has the option" setup_error "echo 'x /mnt cgroup2 rw,pids_localevents 0 0' >> mounts"
+counter "the first of two mounts has the option" setup_error \
+  "printf 'x /mnt cgroup2 rw,pids_localevents 0 0\nx /sys/fs/cgroup cgroup2 rw 0 0\n' > mounts"
 counter "the option on another file system" failed "echo 'x /mnt tmpfs rw,pids_localevents 0 0' >> mounts"
 counter "no mount of the kind" setup_error "echo 'x /sys/fs/cgroup/pids cgroup rw,pids 0 0' > mounts"
 counter "the mounts cannot be read" setup_error 'rm mounts'
