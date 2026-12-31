@@ -272,7 +272,11 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
         server.bind(f"\0vfxtest-{kind.name}-{os.getpid()}")
         if kind != socket.SOCK_DGRAM:
             server.listen()
-        case(f"a Unix socket of the kind {kind.name}", probe.reaches(f"\0vfxtest-{kind.name}-{os.getpid()}".encode()) and probe.unix_sockets() == {"unix_socket"})
+        # Only the socket of this case: any other one of the machine would also count.
+        name = f"\0vfxtest-{kind.name}-{os.getpid()}".encode()
+        listed = name in probe.socket_names()
+        with mock.patch.object(probe, "socket_names", lambda: {name}):
+            case(f"a Unix socket of the kind {kind.name}", listed and probe.reaches(name) and probe.unix_sockets() == {"unix_socket"})
 with mock.patch.object(probe, "socket_names", set):
     case("no Unix socket is listed", probe.unix_sockets() == {"socket_list"})
 
@@ -486,6 +490,9 @@ while IFS= read -r change; do
   check "limits.json refused: ${change}" test -z "$(limits "${T}/limits.${n}.json")"
 done << 'CASES'
 del(.tasks)
+del(.run_seconds)
+.junit_bytes = 0
+.output_bytes = "1"
 .more = 1
 .tasks = 0
 .tasks = -1
@@ -535,6 +542,14 @@ check "input: nothing is sent if a list differs" test \
 check "input: nothing is sent if the sandbox has ended" test \
   "$(in_wrapper "${values} systemctl() { echo inactive; }; echo x > \"\${W}/res/probe\"; rc=0; feed full || rc=\$?; echo \${rc}")" == 3
 rm "${T}/vfx/res/probe"
+begin="${SECONDS}"
+check "input: nothing is sent if the sandbox could not start" test \
+  "$(in_wrapper "${values} systemctl() { echo inactive; }; echo x > \"\${W}/res/probe.stopped\"; rc=0; feed full || rc=\$?; echo \${rc}")" == 3
+rm "${T}/vfx/res/probe.stopped"
+check "input: the end of a start is noted, also of one that fails" test "$(in_wrapper 'start() { echo "start $*"; return 1; }
+  start_probe 5 again; test -e "${W}/res/probe.stopped" && echo noted')" == $'start probe 5 again\nnoted'
+rm "${T}/vfx/res/probe.stopped"
+check "input: neither of the two waits" test "$((SECONDS - begin))" -le 5
 
 # events <name> <JSON> <want>: the values of the dispatch.
 events() {

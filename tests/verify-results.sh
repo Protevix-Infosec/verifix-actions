@@ -199,6 +199,92 @@ for file in "${golden}"/*.json; do
     and ($body | tostring | test("VFXCANARY") | not)' "${file}"
 done
 
+echo "# The regression run"
+null_counts='"passed":null,"failed":null,"skipped":null'
+# regression <document> [exit marker]: a state with this result, and the script with
+# its last argument. Without a second value the exit marker is 0.
+regression() {
+  state
+  mkdir "${S}/regression"
+  printf '%s\n' "$1" > "${S}/regression/result.json"
+  echo "${2-0}" > "${S}/regression/exit"
+  with_regression
+}
+with_regression() { results "${job}" "${commit}" "${sha}" "${S}" "${BUNDLE}" "${D}/out.json" regression; }
+# reports <name> <status> <counts>: the clean body with exactly this object.
+reports() {
+  local want
+  want="$(sed "s/\"regression\":null/\"regression\":{\"status\":\"$2\",$3}/" "${golden}/ok-clean.json")"
+  check "regression: $1" test "${RC}:$(cat "${D}/out.json"):$(cat "${D}/log" "${D}/stderr")" == \
+    "0:${want}:verifix: verify ok, opengrep ok, bandit ok, regression $2"
+}
+for status in passed failed baseline_failed flaky isolation_failed setup_error timeout output_capped no_tests; do
+  case "${status}" in
+    passed) counts='"passed":1,"failed":0,"skipped":0' ;;
+    failed) counts='"passed":0,"failed":1,"skipped":1000000' ;;
+    isolation_failed) counts="${null_counts}" ;;
+    *) counts='"passed":3,"failed":null,"skipped":1000000' ;;
+  esac
+  regression "{\"status\":\"${status}\",${counts}}"
+  reports "${status}" "${status}" "${counts}"
+  regression "{\"status\":\"${status}\",${counts}}"
+  rm "${D}/out.json"
+  results
+  is "regression ${status}, but not asked for" ok-clean "verify ok, opengrep ok, bandit ok"
+done
+# What Verifix would refuse, and what is no valid result: never a pass or a failure.
+while IFS= read -r document; do
+  regression "${document}"
+  reports "not used: ${document}" setup_error "${null_counts}"
+done << 'DOCUMENTS'
+{"status":"passed","passed":0,"failed":0,"skipped":1}
+{"status":"passed","passed":null,"failed":0,"skipped":0}
+{"status":"passed","passed":1,"failed":null,"skipped":0}
+{"status":"passed","passed":1,"failed":1,"skipped":0}
+{"status":"failed","passed":1,"failed":0,"skipped":0}
+{"status":"failed","passed":1,"failed":null,"skipped":0}
+{"status":"isolation_failed","passed":0,"failed":null,"skipped":null}
+{"status":"timeout","passed":-1,"failed":null,"skipped":null}
+{"status":"timeout","passed":1000001,"failed":null,"skipped":null}
+{"status":"timeout","passed":true,"failed":null,"skipped":null}
+{"status":"timeout","passed":1.0,"failed":null,"skipped":null}
+{"status":"timeout","passed":"1","failed":null,"skipped":null}
+{"status":"ok","passed":1,"failed":0,"skipped":0}
+{"status":null,"passed":1,"failed":0,"skipped":0}
+{"status":["passed"],"passed":1,"failed":0,"skipped":0}
+{"status":"passed","passed":1,"failed":0}
+{"status":"passed","passed":1,"failed":0,"skipped":0,"more":0}
+{"status":"failed","status":"passed","passed":1,"failed":0,"skipped":0}
+[]
+null
+
+DOCUMENTS
+good='{"status":"passed","passed":1,"failed":0,"skipped":0}'
+for marker in "" 1 143 "0 " $'0\n0'; do
+  regression "${good}" "${marker}"
+  reports "exit marker '${marker//$'\n'/\\n}'" setup_error "${null_counts}"
+done
+for file in exit result.json; do
+  regression "${good}"
+  rm "${D}/out.json" "${S}/regression/${file}"
+  with_regression
+  reports "no file ${file}" setup_error "${null_counts}"
+  regression "${good}"
+  rm "${D}/out.json"
+  mv "${S}/regression/${file}" "${D}/moved"
+  ln -s "${D}/moved" "${S}/regression/${file}"
+  with_regression
+  reports "${file} is a link" setup_error "${null_counts}"
+done
+state
+with_regression
+reports "the stage never ran" setup_error "${null_counts}"
+regression "${good}"
+echo apply_failed > "${S}/failure"
+rm "${D}/out.json"
+with_regression
+is "regression: null after a failure" apply-failed "verify failed, apply_failed"
+
 echo "# An Opengrep document that is not exactly right is an error"
 # bad_doc <engine> <golden file> <log line>: reads "<name>|<jq program>" lines;
 # each program breaks the clean document.

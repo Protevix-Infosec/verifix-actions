@@ -28,6 +28,11 @@ FILES=(
   verify/bundle/limits.json
   verify/limits.json
   verify/opengrep/opengrep.sh
+  verify/regression/junit.py
+  verify/regression/regression.sh
+  verify/sandbox/limits.json
+  verify/sandbox/probe.py
+  verify/sandbox/sandbox.sh
   verify/verify.sh
 )
 

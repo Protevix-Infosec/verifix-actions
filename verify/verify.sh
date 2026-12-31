@@ -2,16 +2,23 @@
 # Runs the stages of a verify job that need the bundle or an engine (Verifix
 # ADR-0030 section 6 and ADR-0035 sections 3 and 4), in this order:
 #
-#   verify.sh check     checks the fix bundle's hash and content
-#   verify.sh apply     makes the patched tree from the original one
-#   verify.sh engines   Opengrep and then Bandit, both on the patched tree
-#   verify.sh results   writes the results file
+#   verify.sh check       checks the fix bundle's hash and content
+#   verify.sh apply       makes the patched tree from the original one
+#   verify.sh sandbox     sets up the sandbox and runs its probe (ADR-0036 section
+#                         5). It can run at the same time as engines
+#   verify.sh engines     Opengrep and then Bandit, both on the patched tree
+#   verify.sh regression  installs the dependencies and runs the tests of the
+#                         repository in the sandbox. Only after both have ended
+#   verify.sh results     writes the results file, with "regression": null
+#   verify.sh results regression
+#                         the same, with the result of the regression stage
 #
-# Not in use yet: no workflow calls it. Only bundle/bundle.py knows the format of
-# a bundle (Verifix ADR-0036 section 6).
+# verify.yml does not call sandbox, regression and "results regression" yet. Only
+# bundle/bundle.py knows the format of a bundle (Verifix ADR-0036 section 6).
 #
 # Input: SCAN_JOB_ID, COMMIT_SHA, BUNDLE_SHA256 (all three from the dispatch) and
-# GITHUB_RUN_ATTEMPT from the environment, and
+# GITHUB_RUN_ATTEMPT from the environment, for regression also LANGUAGE_PROFILE,
+# for sandbox and regression the variables that sandbox/sandbox.sh names, and
 #   $RUNNER_TEMP/verifix-bundle/bundle.json   the fetched fix bundle
 #   $RUNNER_TEMP/verifix-job-start            the whole seconds of /proc/uptime
 #                                             when the job started
@@ -20,12 +27,13 @@
 # Output: $GITHUB_WORKSPACE/patched and
 #   $RUNNER_TEMP/verifix-out/verifix-results-<run attempt>.json, see body/results.py
 #
-# No stage runs code of the repository.
+# Only the stage regression runs code of the repository, and only in the sandbox.
 #
-# A refused bundle, a failed apply and a failed engine are results, not failures
-# of this script: the stage exits 0, the later stages do nothing, and results
-# writes a body that says so. A failed job could not report it. Exit 1 is only
-# for a fault of the driver itself: verify_usage, verify_state_invalid or
+# A refused bundle, a failed apply, a failed engine and any end of the regression
+# run are results, not failures of this script: the stage exits 0 and results
+# writes a body that says so. After a refused bundle or a failed apply the later
+# stages do nothing. A failed job could not report it. Exit 1 is only for a fault
+# of the driver itself: verify_usage, verify_state_invalid or
 # verify_results_failed. Only results writes the results file. It first removes
 # one from an earlier call, so if it then fails there is none. After verify_usage
 # nothing was changed.
@@ -45,6 +53,16 @@
 #   engines/opengrep.exit, engines/bandit.exit   the exit codes of the scripts
 #   engines/install.log     what "bandit.sh install" printed
 #   engines/bandit.code     why "bandit.sh run" was not called, if it was not
+#   sandbox                 how the stage sandbox ended: "ok", isolation_failed,
+#                           timeout or setup_error. "started" until then
+#   sandbox.log             what the last call of sandbox.sh printed
+#   regression/result.json  the status and the counts, from regression.sh, or from
+#                           this script if that was not started
+#   regression/exit         the exit code of regression.sh, or 0
+#
+# The regression run may use the 22 minutes of the job up to the time that is kept
+# free after it. If the probe has not ended when there is no longer enough time for
+# an install, the result is timeout, unless a check had failed before.
 #
 # There is one deadline for all engines, counted from the start of the job. Each
 # gets the smaller of its own limit and the time that is left. A missing or
@@ -53,11 +71,14 @@
 # install of Bandit that takes too long is an error, bandit_install_failed. A
 # script that reaches its outer limit has no result, which is an error.
 #
-# Each engine script runs in a session of its own. When it ends, takes too long,
-# or this script gets SIGTERM, SIGINT or SIGHUP, everything still running in that
-# session is ended. Ending the session is best effort and is not a sandbox. It
-# needs setsid, pkill and ps. Without a working one of each no engine starts: the
-# log has verify_tools_missing, and results reports an error for each engine.
+# Each engine script, sandbox.sh and regression.sh run in a session of its own.
+# When it ends, takes too long, or this script gets SIGTERM, SIGINT or SIGHUP,
+# everything still running in that session is ended. Ending the session is best
+# effort and is not a sandbox. It needs setsid, pkill and ps. Without a working one
+# of each no engine starts: the log has verify_tools_missing, and results reports
+# an error for each engine. The regression run is a setup_error then. The sandbox
+# belongs to systemd and not to a session: sandbox.sh stops it when it gets
+# SIGTERM, and it has a time limit of its own.
 #
 # Logs carry fixed codes and counts, and the names of skipped files that
 # bandit.sh prints (see there). Everything the tools write to standard error is
@@ -68,6 +89,10 @@ set -euo pipefail
 fail() { echo "::error::verifix: $1"; exit 1; }
 # The job may take 22 minutes. This leaves 2 of them for the results.
 JOB_SECONDS=1200
+# The whole 22 minutes. regression.sh itself keeps the time free that sandbox/
+# limits.json names. If it hangs, it is stopped when only this much is left.
+JOB_LIMIT_S=1320
+REGRESSION_END_S=60
 # What bandit.sh may need besides the limit it is given: the version check (60 s)
 # and stopping pip for install; that check, three walks of the target (35 s
 # each) and stopping the engine for run. The rest is for its own work.
@@ -114,13 +139,14 @@ is_marked() {
   [[ -f "${state}/$1" && ! -L "${state}/$1" ]] && printf '%s\n' "$2" | cmp -s - "${state}/$1"
 }
 
-# seconds_left: until the deadline, 0 or more.
+# seconds_left [seconds]: until the deadline, which is this long after the start of
+# the job, or JOB_SECONDS. 0 or more.
 seconds_left() {
-  local file="${temp}/verifix-job-start" start="" now left=0
+  local whole="${1:-${JOB_SECONDS}}" file="${temp}/verifix-job-start" start="" now left=0
   if [[ -f "${file}" && ! -L "${file}" ]]; then start="$(head -c 20 -- "${file}" 2> /dev/null | tr '\0' x)" || start=""; fi
   read -r now _ < /proc/uptime
   now="${now%%.*}"
-  if [[ "${start}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( start <= now )); then left=$((start + JOB_SECONDS - now)); fi
+  if [[ "${start}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( start <= now )); then left=$((start + whole - now)); fi
   echo "$((left > 0 ? left : 0))"
 }
 
@@ -148,6 +174,11 @@ settle() {
 # id of the session. session_rc is its exit code, once it has ended.
 session=""
 session_rc=0
+# session_late is set if it was ended because its time was over.
+session_late=""
+# The names of the private files that its scripts make. Two stages can run at the
+# same time, so each one removes only its own.
+private=()
 # busy is set while a session is being started or ended, and stopped if a signal
 # came in that time. See on_signal.
 busy=""
@@ -179,7 +210,7 @@ wait_session() {
 # keeps its group. Last, the private files that a script could not remove go: it
 # was killed, or a child of it still wrote there after its clean-up.
 clear_session() {
-  local now stop_at groups group found none=0
+  local now stop_at groups group found name none=0 files=()
   session_rc=0
   wait "${session}" || session_rc=$?
   # Hundredths of a second.
@@ -195,7 +226,8 @@ clear_session() {
     sleep 0.02
     read -r now _ < /proc/uptime
   done
-  timeout -s KILL "${CALL_TIMEOUT_S}" rm -rf -- "${temp}"/verifix-opengrep.* "${temp}"/verifix-bandit-work.* 2> /dev/null || true
+  for name in "${private[@]}"; do files+=("${temp}/${name}".*); done
+  timeout -s KILL "${CALL_TIMEOUT_S}" rm -rf -- "${files[@]}" 2> /dev/null || true
 }
 
 # end_session: SIGTERM first, so that the scripts remove their private files. The
@@ -223,12 +255,13 @@ on_signal() {
 run_session() {
   local seconds="$1" end=clear_session
   shift
+  session_late=""
   busy=yes
   setsid "$@" < /dev/null &
   session=$!
   busy=""
   if [[ -n "${stopped}" ]]; then on_signal; fi
-  wait_session "${seconds}" || end=end_session
+  wait_session "${seconds}" || { end=end_session; session_late=yes; }
   busy=yes
   "${end}"
   session=""
@@ -349,6 +382,7 @@ session_tools_work() {
 stage_engines() {
   if has failure; then echo "verifix: engines skipped"; return; fi
   is_marked applied ok || fail "verify_state_invalid"
+  private=(verifix-opengrep verifix-bandit-work)
   # A new directory, so a file of an earlier run can never be read as this one's.
   mkdir -- "${state}/engines" 2> /dev/null || fail "verify_state_invalid"
   # Without these an engine could not be stopped. Not an exit 1: that would fail
@@ -367,12 +401,93 @@ stage_engines() {
   fi
 }
 
+# time_before_install: what is left until an install could no longer start. 0 if the
+# limits cannot be read.
+time_before_install() {
+  local needed left
+  needed="$(jq -r '.install_seconds + .spare_seconds' "${here}/sandbox/limits.json" 2> /dev/null)" || needed=""
+  if [[ ! "${needed}" =~ ^[1-9][0-9]{0,5}$ ]]; then echo 0; return; fi
+  left=$(($(seconds_left "${JOB_LIMIT_S}") - needed))
+  echo "$((left > 0 ? left : 0))"
+}
+
+# end_sandbox <result>: the last word of the stage sandbox.
+end_sandbox() {
+  mark sandbox "$1"
+  if [[ "$1" == "ok" ]]; then echo "verifix: sandbox ready"; else echo "::warning::verifix: sandbox not ready, $1"; fi
+}
+
+# A failure of the isolation is reported only if sandbox.sh says so itself, or has
+# named a failed check. When it is stopped, it says so too, so that does not count
+# after its time was over.
+stage_sandbox() {
+  local step seconds rc log="${state}/sandbox.log"
+  if has failure; then echo "verifix: sandbox skipped"; return; fi
+  if ! is_marked applied ok || has sandbox; then fail "verify_state_invalid"; fi
+  mark sandbox started
+  if ! session_tools_work; then
+    echo "::warning::verifix: verify_tools_missing"
+    end_sandbox setup_error
+    return
+  fi
+  for step in setup probe; do
+    seconds="$(time_before_install)"
+    if (( seconds < 1 )); then end_sandbox timeout; return; fi
+    rc=0
+    { run_session "${seconds}" bash "${here}/sandbox/sandbox.sh" "${step}" > "${log}"; } 2> /dev/null || rc=$?
+    # Fixed codes and counts, nothing else.
+    grep -a -x -E 'verifix: sandbox (check failed: [a-z_]{1,40}|search: [0-9]{1,9} [a-z]{1,10})' "${log}" || true
+    if [[ "${rc}" -eq 0 && -z "${session_late}" ]]; then continue; fi
+    if grep -a -q -x -E 'verifix: sandbox check failed: [a-z_]{1,40}' "${log}"; then
+      end_sandbox isolation_failed
+    elif [[ -n "${session_late}" ]]; then
+      end_sandbox timeout
+    elif [[ "${rc}" -eq 1 && "$(tail -n 1 "${log}" | tr '\0' x)" == "::error::verifix: isolation_failed" ]]; then
+      end_sandbox isolation_failed
+    else
+      end_sandbox setup_error
+    fi
+    return
+  done
+  end_sandbox ok
+}
+
+# no_regression <status>: regression.sh is not started, for this reason.
+no_regression() {
+  mark regression/result.json "{\"status\":\"$1\",\"passed\":null,\"failed\":null,\"skipped\":null}"
+  mark regression/exit 0
+  echo "::warning::verifix: regression did not run, $1"
+}
+
+stage_regression() {
+  local rc=0 left up
+  if has failure; then echo "verifix: regression skipped"; return; fi
+  is_marked applied ok || fail "verify_state_invalid"
+  private=(verifix-regression)
+  mkdir -- "${state}/regression" 2> /dev/null || fail "verify_state_invalid"
+  if is_marked sandbox isolation_failed; then no_regression isolation_failed; return; fi
+  if is_marked sandbox timeout || [[ "$(time_before_install)" -eq 0 ]]; then no_regression timeout; return; fi
+  if ! is_marked sandbox ok; then no_regression setup_error; return; fi
+  if ! session_tools_work; then
+    echo "::warning::verifix: verify_tools_missing"
+    no_regression setup_error
+    return
+  fi
+  left="$(seconds_left "${JOB_LIMIT_S}")"
+  if (( left <= REGRESSION_END_S )); then no_regression timeout; return; fi
+  read -r up _ < /proc/uptime
+  { run_session "$((left - REGRESSION_END_S))" bash "${here}/regression/regression.sh" "${GITHUB_WORKSPACE}/original" "${patched}" \
+    "${state}/covered.json" "${LANGUAGE_PROFILE}" "${state}/regression/result.json" "$((${up%%.*} + left))"; } 2> /dev/null || rc=$?
+  mark regression/exit "${rc}"
+  if [[ "${rc}" -ne 0 ]]; then echo "::warning::verifix: regression has no result"; fi
+}
+
 stage_results() {
   local out="${temp}/verifix-out/verifix-results-${GITHUB_RUN_ATTEMPT}.json" log
   mkdir -p -- "${temp}/verifix-out" 2> /dev/null || fail "verify_results_failed"
   rm -f -- "${out}" "${out}.part" 2> /dev/null || fail "verify_results_failed"
   if { log="$(run_python "${RESULTS_TIMEOUT_S}" "${here}/body/results.py" "${SCAN_JOB_ID}" "${COMMIT_SHA}" \
-    "${BUNDLE_SHA256}" "${state}" "${bundle}" "${out}")"; } 2> /dev/null; then
+    "${BUNDLE_SHA256}" "${state}" "${bundle}" "${out}" "$@")"; } 2> /dev/null; then
     # A log that cannot be written fails the step, so no file may be left. If the
     # log is a closed pipe, SIGPIPE would end this script before the rm. It is not
     # ignored any earlier, because every command started later inherits that.
@@ -393,8 +508,12 @@ unset CDPATH
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 case "${1:-} $#" in
   "check 1" | "apply 1" | "results 1") ;;
+  "results 2") [[ "$2" == "regression" ]] || fail "verify_usage" ;;
   # From the start: without a trap, bash can lose a SIGINT while a command runs.
-  "engines 1") trap on_signal TERM INT HUP ;;
+  "engines 1" | "sandbox 1") trap on_signal TERM INT HUP ;;
+  "regression 1")
+    trap on_signal TERM INT HUP
+    [[ "${LANGUAGE_PROFILE:-}" =~ ^python-3\.(11|12)$ ]] || fail "verify_usage" ;;
   *) fail "verify_usage" ;;
 esac
 [[ "${SCAN_JOB_ID:-}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ && "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ \
@@ -410,4 +529,4 @@ empty="$(mktemp -d "${temp}/verifix-empty.XXXXXXXX" 2> /dev/null)" || fail "veri
 # The braces: bash itself would report on standard error that timeout was killed.
 trap '{ timeout -s KILL "${CALL_TIMEOUT_S}" rm -rf -- "${empty}" || true; } 2> /dev/null' EXIT
 if [[ "$1" != "check" ]]; then settle "$1"; fi
-"stage_$1"
+"stage_$1" "${@:2}"

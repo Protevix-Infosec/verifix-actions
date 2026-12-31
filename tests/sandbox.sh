@@ -7,7 +7,7 @@
 # It changes the machine: it adds a user and /srv/vfx, stops services and listens
 # on addresses. So it runs only in a job on GitHub's machines, or as root in a
 # container with systemd, where it first adds what such a machine has
-# (stand_in_machine). A few things need the real machine. In a container each of
+# (tests/machine.sh). A few things need the real machine. In a container each of
 # them prints "not shown here"; in a job that line is a failure.
 #
 # The values are made up here, in an event file of the test. Most tests use a copy
@@ -22,51 +22,9 @@ repo="$(dirname "${here}")"
 # shellcheck source=tests/lib.sh
 source "${here}/lib.sh"
 export LC_ALL=C
-in_job=""
-if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then in_job=yes; fi
-
-# stand_in_machine: what the controls need, for a container.
-stand_in_machine() {
-  local base=/home/runner/work/_temp file
-  # As on Ubuntu, resolv.conf is a link into /run. The server is that of the container.
-  mkdir -p /etc/systemd/resolved.conf.d
-  sed -n 's/^nameserver /DNS=/p' /etc/resolv.conf | sed '1i [Resolve]' > /etc/systemd/resolved.conf.d/stand-in.conf
-  umount /etc/resolv.conf
-  ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-  systemctl restart systemd-resolved
-  for file in multipathd ssh; do
-    printf '[Service]\nExecStart=/usr/bin/sleep infinity\n' > "/run/systemd/system/${file}.service"
-    printf '[Socket]\nListenStream=@stand-in-%s\n' "${file}" > "/run/systemd/system/${file}.socket"
-  done
-  systemctl daemon-reload
-  systemctl start multipathd.socket ssh.socket
-  systemctl start multipathd.service ssh.service
-  useradd --create-home runner
-  echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
-  mkdir -p "${base}/files" /home/runner/work/repo /home/runner/actions-runner/cached/1/_diag /opt/hca /opt/hostedtoolcache/Python
-  echo x > /home/runner/actions-runner/cached/1/_diag/Worker_1.log
-  for file in env path output; do : > "${base}/files/${file}"; done
-  cp -r "${repo}/verify" "${repo}/tests" /home/runner/work/repo/
-  chown -R runner:runner /home/runner
-  ip address add 169.254.169.254/32 dev lo
-  systemd-run --quiet --unit=stand-in-metadata /usr/bin/python3 -m http.server 80 --bind 169.254.169.254 --directory /opt/hca
-}
-if [[ -z "${in_job}" && "${1:-}" != "in-container" ]]; then
-  if [[ "$(id -u)" -ne 0 || ! -e /.dockerenv || ! -d /run/systemd/system ]]; then
-    echo "tests/sandbox.sh runs only in a job, or as root in a container with systemd" >&2
-    exit 1
-  fi
-  stand_in_machine || exit 1
-  base=/home/runner/work
-  exec runuser -u runner -- env -i HOME=/home/runner PATH=/usr/sbin:/usr/bin:/sbin:/bin RUNNER_TEMP="${base}/_temp" \
-    GITHUB_WORKSPACE="${base}/repo" GITHUB_ENV="${base}/_temp/files/env" GITHUB_PATH="${base}/_temp/files/path" \
-    GITHUB_OUTPUT="${base}/_temp/files/output" bash "${base}/repo/tests/sandbox.sh" in-container
-fi
-
-not_shown() {
-  echo "not shown here: $1"
-  if [[ -n "${in_job}" ]]; then flunk "$1 must be shown in a job"; fi
-}
+# shellcheck source=tests/machine.sh
+source "${here}/machine.sh"
+on_machine sandbox.sh "$@"
 
 W=/srv/vfx
 extra=/usr/share/vfxtest
@@ -359,7 +317,8 @@ same "the visible files and mounts" "${T}/visible" "/etc
 /tmp rw nosuid nodev
 /usr ro nosuid
 /var/tmp rw nosuid nodev"
-# /dev/mqueue belongs to this sandbox alone, and LimitMSGQUEUE limits it.
+# /dev/mqueue belongs to this sandbox alone, and the system's default LimitMSGQUEUE
+# limits it.
 call run writable 60 /usr/bin/bash -c 'find / \( -path /proc -o -path /sys -o -path /usr \) -prune -o -type d -writable -print 2> /dev/null'
 same "the folders that can be written" "${T}/log" "/dev/mqueue
 /dev/shm
@@ -613,7 +572,9 @@ sudo chmod 0700 "${W}/res"
 
 echo "# The start"
 copy sandbox.sh 's|^    "RootDirectory=${W}/root"$|    "RootDirectory=${W}/no-such-folder"|'
+begin="${SECONDS}"
 refused "the sandbox does not start" sandbox_start
+check "the sandbox does not start: this is known soon" test "$((SECONDS - begin))" -le 15
 copy probe.py 's/^def items():$/&\n    time.sleep(30)/'
 (
   when_active vfx-probe.service
@@ -792,8 +753,9 @@ def test_asyncio():
         return await process.wait()
     assert asyncio.run(run()) == 3
 PY
-call run suite 120 /usr/bin/bash -c '/usr/bin/python3 -m venv v && v/bin/python -m pip install --quiet --disable-pip-version-check pytest==8.4.2 \
-  && v/bin/python -m pytest -q -p no:cacheprovider test_uses.py'
+sudo tee "${W}/run/work/pytest.lock.txt" < "${here}/fixtures/verify/regression/pytest.lock.txt" > /dev/null
+call run suite 120 /usr/bin/bash -c '/usr/bin/python3 -m venv v && v/bin/python -m pip install --quiet --disable-pip-version-check \
+  --require-hashes --only-binary=:all: -r pytest.lock.txt && v/bin/python -m pytest -q -p no:cacheprovider test_uses.py'
 cp "${T}/log" "${T}/suite"
 call result suite
 check "an install with pip and a suite work: success 0" test "$(cat "${T}/log")" == "success 0"
