@@ -37,6 +37,10 @@
 # not scan, and skipped files over a limit write a document with run_status
 # "error".
 #
+# A link named like Python must lead to a file of the repository or to a
+# directory. If one does not, and its path is not excluded, the engine does not
+# run and the code is bandit_file_skipped (see check_links).
+#
 # ../limits.json limits the number of skipped files, the bytes of one name and
 # of all printed lines, and the time to list them (see check_listed). Nothing
 # else sets these limits. Over any of them the run is an error,
@@ -80,9 +84,9 @@ BANDIT_INSTALL_TIMEOUT_S=300
 BANDIT_MAX_OUTPUT_BYTES=268435456
 # The engine's address space. A runner has 16 GiB of memory.
 BANDIT_MAX_MEMORY_KIB=8388608
-# Each of the two walks of the target before the engine starts. The same value
-# as skipped_seconds, which limits the third walk. A tree of 1,000,000 files
-# takes about a second.
+# Each of the two walks of the target before the engine starts. The first one
+# shares its time with check_links. The same value as skipped_seconds, which
+# limits the third walk. A tree of 1,000,000 files takes about a second.
 BANDIT_WALK_TIMEOUT_S=30
 # Starts the log line of a skipped file. A name follows it.
 SKIPPED_PREFIX="verifix: bandit skipped: "
@@ -405,9 +409,41 @@ check_walk() {
   esac
 }
 
+# check_links <links> <root> <home> <seconds>: fails unless every link in <links>
+# leads to a file of the repository. <links> has the names of the links named like
+# Python, relative to <root> and NUL-terminated. Two kinds of link are not files
+# to scan, so they always pass: one whose path Bandit excludes, and one to a
+# directory. The end of a chain counts, and a link that leads to no file is
+# refused too. No link is opened here.
+#
+# Exit codes: 0 if they all do; 3 if one leads out of <root>, into a directory
+# named .git, or nowhere; 137 over the time limit, or if something else killed it;
+# anything else for a failure of its own. Prints nothing.
+check_links() {
+  (cd "$3" && clean_env "$3" timeout -s KILL "$4" "${SYSTEM_PYTHON}" -I -c '
+import os, sys
+links, root, *excluded = map(os.fsencode, sys.argv[1:])
+with open(links, "rb") as file:
+    *names, rest = file.read().split(b"\0")
+if rest:
+    sys.exit(1)
+for name in names:
+    path = root + b"/" + name
+    if any(s in name for s in excluded) or os.path.isdir(path):
+        continue
+    try:
+        end = os.path.realpath(path, strict=True)
+    except OSError:
+        sys.exit(3)
+    if not end.startswith(root + b"/") or b".git" in end[len(root):].split(b"/"):
+        sys.exit(3)
+' "$1" "$2" "${EXCLUDED[@]}") > /dev/null 2>&1
+}
+
 # verify_target <venv> <ini> <target> <covered.json> <out.json> <work> <limits.json>
 verify_target() {
   local venv="$1" ini="$2" target="$3" covered="$4" out="$5" work="$6" real special code rc limits summary
+  local start left links=ok
   limits="$(read_limits "$7" "${work}/home")" || fail "bandit_limits_invalid"
   read -r -a limits <<< "${limits}"
   [[ ! -e "${out}" && ! -L "${out}" && ! -e "${out}.part" && ! -L "${out}.part" ]] || fail "bandit_output_exists"
@@ -415,15 +451,30 @@ verify_target() {
   [[ -d "${real}" && "${work}/" != "${real%/}/"* ]] || fail "bandit_target_invalid"
   check_covered "${covered}" "${real}" "${work}/covered.json"
   check_bandit "${venv}" "${work}/home"
-  # Bandit skips a directory it cannot list without an error.
+  # Bandit skips a directory it cannot list without an error. This walk enters
+  # every directory, and lists the links named like Python for check_links, which
+  # gets what is left of the time of the walk, and at least a second.
+  start=${SECONDS}
   rc=0
-  { walk_target "${real}" -print0 > /dev/null; } 2> /dev/null || rc=$?
+  { LC_ALL=C walk_target "${real}" -type l \( -name '*.py' -o -name '*.pyw' \) -printf '%P\0' > "${work}/links"; } \
+    2> /dev/null || rc=$?
   check_walk "${rc}"
+  left=$((BANDIT_WALK_TIMEOUT_S - (SECONDS - start)))
+  if (( left < 1 )); then left=1; fi
+  rc=0
+  { check_links "${work}/links" "${real}" "${work}/home" "${left}"; } 2> /dev/null || rc=$?
+  case "${rc}" in
+    3) links=refused ;;
+    137) fail "bandit_target_timeout" ;;
+    *) check_walk "${rc}" ;;
+  esac
   # A device, FIFO or socket, or a link to one, may never end when read.
   rc=0
   { special="$(walk_target "${real}" \( -name '*.py' -o -name '*.pyw' \) -xtype b,c,p,s -printf x -quit)"; } \
     2> /dev/null || rc=$?
-  check_walk "${rc}"
+  # find fails on a link that leads to itself. If check_links refused a link, the
+  # run is an error with a code already, so this walk need not succeed.
+  [[ "${links}" != "ok" ]] || check_walk "${rc}"
   # Bandit applies its excluded strings to the part of the path above the
   # target too: all of /work/user.github.io, for example. This link gives it a
   # path without them. A covered file whose own path has one is not scanned,
@@ -432,6 +483,8 @@ verify_target() {
 
   if [[ -n "${special}" ]]; then
     code=bandit_special_file
+  elif [[ "${links}" != "ok" ]]; then
+    code=bandit_file_skipped
   else
     rc="$(run_bandit "${venv}" "${ini}" "${work}")"
     if [[ "${rc}" != "0" && "${rc}" != "1" ]]; then

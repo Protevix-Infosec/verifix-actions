@@ -828,6 +828,123 @@ ln -s /dev/null "${D}/src/null.txt"
 run_stub clean
 check "a FIFO or device that is not named like Python does not matter" test "${RC}" -eq 0
 
+echo "# Links named like Python"
+# linked: a target, with a directory next to it that has a file and links.
+linked() {
+  fresh
+  mkdir -p "${D}/VFXCANARY" "${D}/src-2" "${D}/src/.git" "${D}/src/pkg/.git" "${D}/src/.github" "${D}/src/x.git"
+  echo 'x = 1' | tee "${D}/VFXCANARY/o.py" "${D}/src-2/o.py" "${D}/src/.git/g.py" "${D}/src/pkg/.git/g.py" > "${D}/src/x.git/i.py"
+  echo 'x = 1' > "${D}/src/tool"
+  ln -s ../src/a.py "${D}/VFXCANARY/back"
+}
+# Each line: the path of the link in the target, and where it leads. @ stands for
+# the directory that holds the target.
+while IFS=$'\t' read -r link to; do
+  linked
+  ln -s "${to//@/"${D}"}" "${D}/src/${link}"
+  run_stub clean
+  failed_with "${link} -> ${to}" bandit_file_skipped
+  check "${link} -> ${to}: the engine did not run" test ! -e "${RT}/verifix-bandit/bin/argv"
+done << 'LINKS'
+l.py	../VFXCANARY/o.py
+l.pyw	../VFXCANARY/o.py
+.py	../VFXCANARY/o.py
+pkg/l.py	../../VFXCANARY/o.py
+l.py	@/VFXCANARY/o.py
+l.py	../src-2/o.py
+l.py	/etc/passwd
+l.py	/proc/self/environ
+l.py	/proc/self/fd/3
+l.py	/proc/self/cwd/a.py
+l.py	.git/g.py
+l.py	pkg/.git/g.py
+l.py	nowhere
+l.py	l.py
+l.py	a.py/x
+LINKS
+linked
+ln -s ../VFXCANARY/o.py "${D}/src/one"
+ln -s one "${D}/src/two"
+ln -s two "${D}/src/l.py"
+run_stub clean
+failed_with "a chain of links that ends outside" bandit_file_skipped
+linked
+ln -s ../VFXCANARY "${D}/src/out"
+ln -s out/o.py "${D}/src/l.py"
+run_stub clean
+failed_with "a link through a linked directory outside" bandit_file_skipped
+for name in $'\xff.py' $'a\nb.py' ' -x.py'; do
+  linked
+  ln -s ../VFXCANARY/o.py "${D}/src/${name}"
+  run_stub clean
+  failed_with "a link outside named $(printf '%q' "${name}")" bandit_file_skipped
+done
+linked
+ln -s ../VFXCANARY/o.py "${D}/src/l.py"
+ln -s /dev/zero "${D}/src/z.py"
+run_stub clean
+failed_with "a link outside, next to a special file" bandit_special_file
+
+# links_are <exit code> <name>: what check_links says of the links in D/src.
+links_are() {
+  (cd "${D}/src" && find . -type l \( -name '*.py' -o -name '*.pyw' \) -printf '%P\0') > "${D}/links"
+  fn check_links "${D}/links" "${D}/src" "${D}" 30 > "${D}/log" 2>&1
+  check "$2" test "$?:$(cat "${D}/log")" == "$1:"
+}
+linked
+ln -s a.py "${D}/src/same.py"
+ln -s ../a.py "${D}/src/pkg/up.py"
+ln -s "${D}/src/a.py" "${D}/src/absolute.py"
+ln -s pkg "${D}/src/dir"
+ln -s dir/b.py "${D}/src/through.py"
+ln -s same.py "${D}/src/chain.py"
+ln -s ../VFXCANARY/back "${D}/src/there-and-back.py"
+ln -s tool "${D}/src/other-name.py"
+ln -s x.git/i.py "${D}/src/i.py"
+ln -s .github "${D}/src/dir.py"
+links_are 0 "links to files and directories of the repository pass"
+ln -s ../VFXCANARY "${D}/src/outside.py"
+ln -s ../VFXCANARY/o.py "${D}/src/notes.txt"
+ln -s ../VFXCANARY/o.py "${D}/src/.github/l.py"
+ln -s nowhere "${D}/src/.github/none.py"
+ln -s ../../VFXCANARY/o.py "${D}/src/x.git/l.py"
+ln -s ../../VFXCANARY/o.py "${D}/src/.git/l.py"
+links_are 0 "and so do links that Bandit does not open"
+ln -s ../VFXCANARY/o.py "${D}/src/l.py"
+links_are 3 "one more link, that it opens, is refused"
+fresh
+links_are 0 "a target without links passes"
+printf 'a.py' > "${D}/links"
+fn check_links "${D}/links" "${D}/src" "${D}" 30 > /dev/null 2>&1
+check "a list that is cut short is a failure" test $? -eq 1
+# The whole script, with links that the engine opens and lists, or does not open.
+linked
+rm "${D}/src/VFXCANARY.py"
+ln -s a.py "${D}/src/VFXCANARY.py"
+ln -s ../VFXCANARY "${D}/src/outside.py"
+ln -s ../../VFXCANARY/o.py "${D}/src/.github/l.py"
+rm -r "${D}/src/x.git"
+run_stub clean
+passed_with "links that are fine" 0 .github/l.py
+# broken_check <name> <code> <script>: <script> runs in place of check_links' Python.
+broken_check() {
+  fresh
+  echo clean > "${RT}/verifix-bandit/bin/mode"
+  mkdir -p "${D}/w/home"
+  limits 1000 1024 262144 30 > "${D}/limits.json"
+  printf '#!/bin/bash\n[[ "$*" == *realpath* ]] || exec /usr/bin/python3 "$@"\n%s\n' "$3" > "${D}/stub"
+  chmod 755 "${D}/stub"
+  LIMIT="SYSTEM_PYTHON='${D}/stub'; BANDIT_WALK_TIMEOUT_S=2" fn verify_target "${RT}/verifix-bandit" /dev/null "${D}/src" \
+    "${D}/covered.json" "${D}/out.json" "${D}/w" "${D}/limits.json" > "${D}/log" 2>&1
+  RC=$?
+  check "the check of the links $1: $2, and nothing else in the log" test "${RC}:$(cat "${D}/log")" == "1:::error::verifix: $2"
+  check "the check of the links $1: the engine did not run and there is no document" test \
+    ! -e "${RT}/verifix-bandit/bin/argv" -a ! -e "${D}/out.json"
+}
+broken_check "is slow" bandit_target_timeout 'exec sleep 30'
+broken_check "fails" bandit_target_unreadable 'echo VFXCANARY >&2; exit 1'
+broken_check "crashes" bandit_target_unreadable 'kill -SEGV $$'
+
 echo "# AC-3: versions"
 for mode in old-bandit longer-version old-python next-python version-fails; do
   fresh
