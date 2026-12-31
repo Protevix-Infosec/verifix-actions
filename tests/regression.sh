@@ -27,6 +27,7 @@ locks="${here}/fixtures/verify/regression"
 T="$(mktemp -d "${RUNNER_TEMP}/regression-test.XXXXXX")" || exit 1
 clean_up() {
   sudo umount -R "${W}/run" 2> /dev/null
+  sudo umount "${T}/small" 2> /dev/null
   sudo rm -rf "${W}" "${T}" "${extra}" "${RUNNER_TEMP}/verifix-verify" "${RUNNER_TEMP}/verifix-bundle" "${RUNNER_TEMP}/verifix-out"
 }
 trap clean_up EXIT
@@ -93,16 +94,19 @@ copy() {
 }
 copies=0
 # go: the regression run of the project, as if no command had run in
-# the sandbox yet and its search had passed. RC, and OUT with the result.
+# the sandbox yet and its search had passed. RC, and OUT with the result. With
+# SMALL, the temporary folder and the result are there.
+SMALL=""
 go() {
   local up begin="${SECONDS}"
   sudo rm -rf "${W}/res/.ran" "${W}/run/venv"
   sudo touch "${W}/state/searched"
   read -r up _ < /proc/uptime
   RC=0
-  (cd "${T}" && timeout 900 bash "${C}/verify/regression/regression.sh" "${D}/original" "${D}/patched" "${D}/covered.json" \
-    "${PROFILE:-python-3.12}" "${D}/out.json" "$((${up%%.*} + 1200))") > "${D}/log" 2> "${D}/stderr" || RC=$?
-  OUT="$(jq -r '[.status, .passed, .failed, .skipped] | map(tostring) | join(" ")' "${D}/out.json" 2> /dev/null)"
+  (cd "${T}" && RUNNER_TEMP="${SMALL:-${RUNNER_TEMP}}" timeout 900 bash "${C}/verify/regression/regression.sh" "${D}/original" \
+    "${D}/patched" "${D}/covered.json" "${PROFILE:-python-3.12}" "${SMALL:-${D}}/out.json" "$((${up%%.*} + 1200))") \
+    > "${D}/log" 2> "${D}/stderr" || RC=$?
+  OUT="$(jq -r '[.status, .passed, .failed, .skipped] | map(tostring) | join(" ")' "${SMALL:-${D}}/out.json" 2> /dev/null)"
   TOOK=$((SECONDS - begin))
 }
 # gives <name> <status and counts>: and nothing of the project is in the log or
@@ -190,6 +194,26 @@ forget_runs
 go
 gives "a patch that breaks a test" "failed 1 1 0"
 check "a patch that breaks a test: three runs" test "$(runs)" == "run1 run2 run3"
+project
+# pytest counts one test and two failures.
+cat > "${D}/original/tests/test_calc.py" << 'PY'
+import pytest
+
+from app.calc import double
+
+
+@pytest.fixture
+def two():
+    yield 2
+    assert double(2) == 4
+
+
+def test_two(two):
+    assert double(two) == 4
+PY
+patch "${bad_patch}"
+go
+gives "a test fails in the call and in the teardown" "failed null 2 0"
 project
 patch "${no_import}"
 go
@@ -374,6 +398,78 @@ printf 'import time\ntime.sleep(100)\n' > "${D}/original/setup.py"
 patch "${good_patch}" src/app/calc.py
 go
 gives "an install that does not end" "timeout null null null"
+copy
+# An environment whose list of files would have some 500 MB. The test follows the
+# size of the list that the script writes.
+deep_project() {
+  source_project "-e ."
+  cat > "${D}/original/setup.py" << 'PY'
+import os
+
+from setuptools import setup
+
+DEEP = "/srv/vfx/run/work/venv/deep"
+if not os.path.exists(DEEP):
+    here = os.getcwd()
+    os.mkdir(DEEP)
+    os.chdir(DEEP)
+    for _ in range(2000):
+        open("f", "w").close()
+        os.mkdir("d" * 255)
+        os.chdir("d" * 255)
+    os.chdir(here)
+setup()
+PY
+  patch "${good_patch}" src/app/calc.py
+}
+deep_project
+echo 0 > "${D}/top"
+(
+  top=0
+  while [[ ! -e "${D}/stop" ]]; do
+    size="$(stat -c %s "${RUNNER_TEMP}"/verifix-regression.*/search/list 2> /dev/null)" || size=0
+    if (( size > top )); then top="${size}"; echo "${top}" > "${D}/top"; fi
+    sleep 0.02
+  done
+) &
+go
+touch "${D}/stop"
+wait
+gives "a very deep environment" "setup_error null null null"
+check "a very deep environment: the list has at most 64 MiB (seen: $(cat "${D}/top"))" test "$(cat "${D}/top")" -le 67108864
+check "a very deep environment: nothing is left of it" test -z "$(find "${RUNNER_TEMP}" -maxdepth 1 -name 'verifix-regression.*')"
+# The same with a temporary folder that the list fills.
+deep_project
+SMALL="${T}/small"
+mkdir "${SMALL}"
+sudo mount -t tmpfs -o "size=1m,uid=$(id -u),mode=0700" tmpfs "${SMALL}"
+go
+gives "a very deep environment and a full temporary folder" "setup_error null null null"
+sudo umount "${SMALL}"
+SMALL=""
+# A process that the install leaves is ended with it.
+source_project "-e ."
+cat > "${D}/original/setup.py" << 'PY'
+import subprocess
+
+from setuptools import setup
+
+subprocess.Popen(["/usr/bin/setsid", "/usr/bin/bash", "-c", "trap '' TERM HUP; while true; do echo x >> /srv/vfx/run/work/late; done"],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+setup()
+PY
+patch "${good_patch}" src/app/calc.py
+go
+gives "the install leaves a process" "passed 2 0 0"
+# Something that is still in the slice after the install.
+project
+patch "${good_patch}"
+forget_runs
+sudo systemd-run --quiet --unit=vfxtest-left --slice=vfxrun.slice /usr/bin/sleep 300
+go
+sudo systemctl stop vfxtest-left.service
+gives "a process is still in the slice" "setup_error null null null"
+check "a process is still in the slice: no run" test -z "$(runs)"
 copy sandbox/limits.json 's/"memory_bytes": 4294967296/"memory_bytes": 419430400/'
 project
 add tests/test_memory.py << 'PY'

@@ -14,8 +14,9 @@
 #         green     no failure and no error, and at least one test passed
 #         failures  at least one failure or error
 #         empty     no failure and no error, and no test passed
-#         invalid   no such file, not a JUnit file, a count is null, or the counts
-#                   and the tests contradict each other
+#         invalid   no such file, not a JUnit file, a count is null (with failures,
+#                   passed can be null), a name has over 4,096 characters, or the
+#                   counts and the tests contradict each other
 #   python3 -I -B junit.py compare <run 1> <run 2> <run 3>
 #       Without rights, after a red, a green and a red run: prints one word.
 #         failed       the same test failed in runs 1 and 3 and passed in run 2
@@ -33,6 +34,8 @@ import sys
 from xml.parsers import expat
 
 MAX_COUNT = 1000000
+# Characters in the class name or the name of a test.
+MAX_NAME = 4096
 COUNTS = ("tests", "failures", "errors", "skipped")
 TOO_LARGE = 3
 NOT_USABLE = 4
@@ -105,6 +108,7 @@ class Report:
         elif name == "testcase":
             need(above == "testsuite" and "classname" in attributes and "name" in attributes)
             self.test, self.result = (attributes["classname"], attributes["name"]), "passed"
+            need(max(map(len, self.test)) <= MAX_NAME)
         elif above == "testcase":
             if name in ("failure", "error"):
                 self.result = "failed"
@@ -135,11 +139,13 @@ class Report:
     def verdict(self):
         passed, failed, skipped = self.counts()
         results = set().union(*self.tests.values())
-        if None in (passed, failed, skipped) or (failed > 0) != ("failed" in results):
+        if None in (failed, skipped) or (failed > 0) != ("failed" in results):
             return "invalid"
+        # A test that fails and then fails again in its teardown counts once in tests
+        # and twice in the failures. So passed can be null here.
         if failed:
             return "failures"
-        if (passed > 0) != ("passed" in results):
+        if passed is None or (passed > 0) != ("passed" in results):
             return "invalid"
         return "green" if passed else "empty"
 
@@ -171,9 +177,10 @@ def same_test_failed(first, second, third):
     # the start of it if they are in a class. None of these tests is in runs 1 and
     # 3. One that is there belongs to another file.
     files = {name for class_name, name in failed if class_name == "" and name != ""}
-    for test in passed - first.tests.keys() - third.tests.keys():
-        parts = test[0].split(".")
-        if any(".".join(parts[:end]) in files for end in range(1, len(parts) + 1)):
+    lengths = set(map(len, files))
+    for class_name, _ in passed - first.tests.keys() - third.tests.keys():
+        ends = [end for end, sign in enumerate(class_name + ".") if sign == "." and end in lengths]
+        if any(class_name[:end] in files for end in ends):
             return True
     return False
 

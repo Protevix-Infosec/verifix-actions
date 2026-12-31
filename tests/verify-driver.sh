@@ -866,6 +866,9 @@ stopped='trap "echo ::error::verifix: isolation_failed; exit 1" TERM; sleep 30 &
 LEFT=396 sandbox_ends "the probe takes too long" timeout probe "${stopped}"
 LEFT=396 sandbox_ends "the probe takes too long, after a failed check" isolation_failed probe \
   "echo 'verifix: sandbox check failed: item_visible'; ${stopped}"
+LEFT=396 sandbox_ends "the probe takes too long, and then ends with 0" timeout probe 'trap "exit 0" TERM; sleep 30 & wait'
+check "sandbox: the probe takes too long, and then ends with 0: it is not ready" grep -qxF \
+  "::warning::verifix: sandbox not ready, timeout" "${D}/log"
 LEFT=390 sandbox_ends "no time for an install" timeout probe ":"
 check "sandbox: no time for an install: sandbox.sh is not called" test ! -e "${D}/sandbox.calls"
 with_sandbox
@@ -917,12 +920,20 @@ body "regression.sh takes longer than the job has" "$(status_is setup_error)"
 with_sandbox
 CODES=""
 for name in check apply sandbox engines; do stage "${name}"; done
-limit_left 390
+limit_left 389
 stage regression
 stage results regression
 CODES="000${RC}"
 body "too little time for an install after the engines" "$(status_is timeout)"
 check "too little time for an install after the engines: regression.sh does not start" test ! -e "${D}/regression.argv"
+# Exactly the time for it, with a clock that stands still.
+with_sandbox
+for name in check apply sandbox engines; do stage "${name}"; done
+sed -i 's/^time_before_install() {/seconds_left() { echo 390; }\n&/' "${V}/verify.sh"
+stage regression
+stage results regression
+CODES="000${RC}"
+body "exactly enough time for an install after the engines" "$(statuses ok ok) and .regression.status == \"passed\""
 # The stage sandbox can run at the same time as engines: neither ends the other or
 # removes its files.
 with_sandbox

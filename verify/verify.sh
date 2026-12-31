@@ -401,14 +401,14 @@ stage_engines() {
   fi
 }
 
-# time_before_install: what is left until an install could no longer start. 0 if the
-# limits cannot be read.
+# time_before_install: what is left until an install could no longer start. With 0
+# it still can. -1 if it is too late or the limits cannot be read.
 time_before_install() {
   local needed left
   needed="$(jq -r '.install_seconds + .spare_seconds' "${here}/sandbox/limits.json" 2> /dev/null)" || needed=""
-  if [[ ! "${needed}" =~ ^[1-9][0-9]{0,5}$ ]]; then echo 0; return; fi
+  if [[ ! "${needed}" =~ ^[1-9][0-9]{0,5}$ ]]; then echo -1; return; fi
   left=$(($(seconds_left "${JOB_LIMIT_S}") - needed))
-  echo "$((left > 0 ? left : 0))"
+  echo "$((left >= 0 ? left : -1))"
 }
 
 # end_sandbox <result>: the last word of the stage sandbox.
@@ -466,7 +466,7 @@ stage_regression() {
   private=(verifix-regression)
   mkdir -- "${state}/regression" 2> /dev/null || fail "verify_state_invalid"
   if is_marked sandbox isolation_failed; then no_regression isolation_failed; return; fi
-  if is_marked sandbox timeout || [[ "$(time_before_install)" -eq 0 ]]; then no_regression timeout; return; fi
+  if is_marked sandbox timeout || [[ "$(time_before_install)" -lt 0 ]]; then no_regression timeout; return; fi
   if ! is_marked sandbox ok; then no_regression setup_error; return; fi
   if ! session_tools_work; then
     echo "::warning::verifix: verify_tools_missing"

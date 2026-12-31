@@ -714,8 +714,8 @@ rb="${job}.steps[$(at ${job} runner)].run"
 one_url="verify.yml runner: exactly one URL, the runner bundle of one release"
 vary "the runner bundle from another host" "${one_url}" "${rb} |= sub(\"https://github.com/\", \"https://example.com/\")"
 vary "the runner bundle of another repository" "${one_url}" "${rb} |= sub(\"Protevix-Infosec/\", \"someone/\")"
-vary "the runner bundle of two releases" "${one_url}" "${rb} |= sub(\"runner-0.1.0/\", \"runner-0.1.1/\")"
-vary "the runner bundle from a branch" "${one_url}" "${rb} |= sub(\"releases/download/runner-0.1.0\", \"raw/main\")"
+vary "the runner bundle of two releases" "${one_url}" "${rb} |= sub(\"runner-[0-9.]+/\", \"runner-99.0.0/\")"
+vary "the runner bundle from a branch" "${one_url}" "${rb} |= sub(\"releases/download/runner-[0-9.]+\", \"raw/main\")"
 vary "a second URL in the runner step" "${one_url}" "${rb} += \"x=https://github.com/x/y\\n\""
 vary "a second fetch in the runner step" "exactly one fetch_verified call" "${rb} += \"fetch_verified x y z w v\\n\""
 vary "a runner pin that is not a literal" "each fetch_verified call needs a literal URL and a literal SHA-256" \
@@ -809,7 +809,7 @@ mutate "a new rules version passes" "" \
 mutate "a new Opengrep version passes" "" \
   "sed -i 's|download/v1\.33\.1/|download/v1.34.0/|; s|OPENGREP_VERSION=\"1\.33\.1\"|OPENGREP_VERSION=\"1.34.0\"|' ${both}"
 mutate "a new runner version passes" "" \
-  "sed -i 's|runner-0\.1\.0|runner-0.2.0|g; s|$(head -c 64 "${repo}/runner-bundle/SHA256")|$(printf '%064d' 0)|' ${verify} runner-bundle/SHA256"
+  "sed -i 's|runner-[0-9.]*[0-9]|runner-99.0.0|g; s|$(head -c 64 "${repo}/runner-bundle/SHA256")|$(printf '%064d' 0)|' ${verify} runner-bundle/SHA256"
 mutate "a version constant that is no literal" "scan.yml fetch: ${head}" \
   "sed -i 's|^\\( *RULES_VERIFIX_VERSION=\\).*|\\1\"\$(true)\"|' ${both}"
 # hash_first says what is missing.

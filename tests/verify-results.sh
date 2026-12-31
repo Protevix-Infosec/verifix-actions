@@ -232,6 +232,9 @@ for status in passed failed baseline_failed flaky isolation_failed setup_error t
   results
   is "regression ${status}, but not asked for" ok-clean "verify ok, opengrep ok, bandit ok"
 done
+counts='"passed":null,"failed":2,"skipped":0'
+regression "{\"status\":\"failed\",${counts}}"
+reports "failed, and passed is null" failed "${counts}"
 # What Verifix would refuse, and what is no valid result: never a pass or a failure.
 while IFS= read -r document; do
   regression "${document}"

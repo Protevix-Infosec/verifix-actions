@@ -53,6 +53,7 @@ set -euo pipefail
 W=/srv/vfx
 TOOL_CACHE=/opt/hostedtoolcache/Python
 COUNTER=/sys/fs/cgroup/vfxrun.slice/pids.events
+SLICE_EVENTS=/sys/fs/cgroup/vfxrun.slice/cgroup.events
 LIMIT_NAMES="install_seconds run_seconds spare_seconds output_bytes junit_bytes"
 install_seconds="" run_seconds="" spare_seconds="" output_bytes="" junit_bytes=""
 # Kept free at the end of the limit of an install or a run, for the start and the
@@ -61,9 +62,12 @@ END_RESERVE_S=10
 # With less than this left, the disk of the sandbox counts as full.
 DISK_FULL_BYTES=1048576
 JUNIT_TIMEOUT_S=30
-# A larger file in the environment is not compared, and counts as a copy of the
-# patched file with its name. A patched file has at most 1,000,000 bytes.
+# The search for a copy of a patched file: the largest file that is compared, the
+# largest file that the search writes (whole KiB), its time, and the time to kill it.
 COPY_MAX_BYTES=4194304
+LIST_MAX_BYTES=67108864
+COPY_CHECK_S=30
+COPY_KILL_S=2
 # What runs in the sandbox. Its HOME is work/, where it starts. -I keeps the files
 # of the repository out of the module search of venv and pip.
 # shellcheck disable=SC2016 # the variables are for the shell in the sandbox.
@@ -80,8 +84,10 @@ exec "${HOME}/venv/bin/python" -m pytest -q --tb=no --color=no --junit-xml="${HO
 
 fail() { echo "::error::verifix: $1"; exit 1; }
 
-# finish <status>: writes the result, and ends the script.
+# finish <status>: writes the result, and ends the script. The other files go
+# first, so that they do not take the space for it.
 finish() {
+  rm -rf -- "${work}" 2> /dev/null || true
   { printf '{"status":"%s","passed":%s,"failed":%s,"skipped":%s}\n' "$1" "${passed}" "${failed}" "${skipped}" > "${out}.part"; } \
     2> /dev/null || fail "regression_result_failed"
   # The rename is the last step, so that nothing can fail after it.
@@ -152,10 +158,14 @@ copy_tree() {
     && step chown -R -h vfxtest:vfxtest "${W}/run/work/tree"
 }
 
-# keep_venv: after the install, when no process of the sandbox is left. chmod comes
-# last: it also takes the right to write from additional access rules.
+# all_ended: the kernel says that no process of the sandbox is left. Without an
+# answer it is not so.
+all_ended() { [[ "$(awk '$1 == "populated" { print $2 }' "${SLICE_EVENTS}" 2> /dev/null)" == "0" ]]; }
+
+# keep_venv: after the install. chmod comes last: it also takes the right to write
+# from additional access rules.
 keep_venv() {
-  as_root test -d "${W}/run/work/venv" && ! as_root test -L "${W}/run/work/venv" \
+  all_ended && as_root test -d "${W}/run/work/venv" && ! as_root test -L "${W}/run/work/venv" \
     && step mv -T -- "${W}/run/work/venv" "${W}/run/venv" \
     && step chown -R -h root:root "${W}/run/venv" \
     && step chmod -R u+rwX,go+rX,go-w,ug-s "${W}/run/venv"
@@ -163,6 +173,7 @@ keep_venv() {
 
 # prepare <tree>: a new work/ with a copy of this tree and the environment.
 prepare() {
+  all_ended || return
   if [[ -n "${venv_used}" ]]; then step mv -T -- "${W}/run/work/venv" "${W}/run/venv" || return; fi
   venv_used=""
   fresh_work && copy_tree "$1" && step mv -T -- "${W}/run/venv" "${W}/run/work/venv" || return
@@ -259,35 +270,51 @@ find_changed() {
   done
 }
 
-# lines_of <file>: its different lines, without the space around them.
-lines_of() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -- "$1" | sort -u; }
-
-# is_copy <file> <file of a tree>: at least half of the lines of the second one are
-# in the first one, or the first one is too large to compare.
-is_copy() {
-  local whole common
-  if [[ "$(stat -c %s -- "$1")" -gt "${COPY_MAX_BYTES}" ]]; then return 0; fi
-  whole="$(lines_of "$2" | wc -l)" || return 0
-  common="$(comm -12 <(lines_of "$1") <(lines_of "$2") | wc -l)" || return 0
-  (( whole > 0 && common * 2 >= whole ))
+# none_similar <file of a tree>: whether no file on standard input, each name with a
+# NUL after it, is similar to this one. An error is a no. It compares the different
+# lines, without the space around them. Lines that many files have, such as an
+# import, count less. One awk reads many files, because a name can be there a
+# thousand times. All names start with a slash, so awk takes none for a setting.
+none_similar() {
+  xargs -0 awk '
+    function read_lines(file, set,   line, state, number) {
+      while ((state = (getline line < file)) > 0) {
+        sub(/^[ \t\r\f\v]+/, "", line)
+        sub(/[ \t\r\f\v]+$/, "", line)
+        if (line != "" && !(line in set)) { set[line] = 1; number++ }
+      }
+      if (state < 0) exit 1
+      close(file)
+      return number + 0
+    }
+    BEGIN {
+      whole = read_lines(ARGV[1], want)
+      for (i = 2; i < ARGC; i++) {
+        split("", have)
+        read_lines(ARGV[i], have)
+        common = own = 0
+        for (line in have) if (line in want) {
+          common++
+          if (length(line) >= 4 && line !~ /^(#|(import|from)[ \t])/) own++
+        }
+        if (common * 2 >= whole && own >= 10) exit 1
+      }
+    }' "$1"
 }
 
-# patched_in_venv: the environment has a copy of a file that the fix changed, in
-# any version, so that the tests could use that copy and not the tree. The copy
-# can come from the repository itself or from a published version of it. Three
-# signs, for each changed file:
-#   - a module with its path, or with the end of its path, in a folder from which
-#     Python imports. The end is enough, because a package can be in any folder
-#   - a file with the same content as in one of the two trees, anywhere
-#   - a file with the same name and at least half of the lines, anywhere
-# An environment that cannot be searched counts as one with a copy.
-patched_in_venv() {
-  local path rest place tree file size name list="${work}/found" venv="${W}/run/venv" site places
-  local -A of_size=() of_name=()
-  site="${venv}/lib/python${version}/site-packages"
+# search_copy <original> <patched> <environment> <its site-packages> <new list>
+# <changed files...>: looks for a file of the environment that matches a changed
+# file by its path, its content or its name and lines. Runs in a shell of its own,
+# see patched_in_venv. 3 means that the search came to its end and found none. Any
+# other end counts as a copy.
+search_copy() {
+  local original="$1" patched="$2" venv="$3" site="$4" list="$5"
+  local path rest place tree file size name places
+  local -A of_size=() of_name=() same_name=()
+  shift 5
   [[ -d "${site}" ]] || return 0
   places=("${site}" "${venv}" "${venv}"/src/* "${venv}"/src/*/src)
-  for path in "${changed[@]}"; do
+  for path in "$@"; do
     rest="${path}"
     while true; do
       for place in "${places[@]}"; do
@@ -309,14 +336,50 @@ patched_in_venv() {
   # One search, because an environment can have many thousands of files.
   find "${venv}" -type f -printf '%s\0%f\0%p\0' > "${list}" 2> /dev/null || return 0
   while IFS= read -r -d '' size && IFS= read -r -d '' name && IFS= read -r -d '' file; do
-    while IFS= read -r tree; do
-      if [[ -n "${tree}" ]] && cmp -s -- "${file}" "${tree}"; then return 0; fi
-    done <<< "${of_size["${size}"]:-}"
-    while IFS= read -r tree; do
-      if [[ -n "${tree}" ]] && is_copy "${file}" "${tree}"; then return 0; fi
-    done <<< "${of_name["${name}"]:-}"
+    if [[ -n "${of_size["${size}"]:-}" ]]; then
+      while IFS= read -r tree; do
+        # 1 means that they differ. Anything else is the same content or an error.
+        cmp -s -- "${file}" "${tree}"
+        if [[ $? -ne 1 ]]; then return 0; fi
+      done <<< "${of_size["${size}"]%$'\n'}"
+    fi
+    if [[ -n "${of_name["${name}"]:-}" ]]; then
+      if (( size > COPY_MAX_BYTES )); then return 0; fi
+      if [[ -z "${same_name["${name}"]:-}" ]]; then same_name["${name}"]="${list}.${#same_name[@]}"; fi
+      printf '%s\0' "${file}" >> "${same_name["${name}"]}" || return 0
+    fi
   done < "${list}"
-  return 1
+  for name in "${!same_name[@]}"; do
+    while IFS= read -r tree; do
+      none_similar "${tree}" < "${same_name["${name}"]}" || return 0
+    done <<< "${of_name["${name}"]%$'\n'}"
+  done
+  return 3
+}
+
+# patched_in_venv: the environment has a copy of a file that the fix changed, so
+# the tests could use that copy and not the tree. Also yes if the search does not
+# come to its end. The whole search has one time limit, COPY_CHECK_S or what is
+# left of the phase of the install if that is less, with the time to kill it. So it
+# is a part of install_seconds. No file that it writes can be larger than
+# LIST_MAX_BYTES, and all of them are gone before the result is written.
+patched_in_venv() {
+  local rc=0 seconds
+  seconds=$((phase_end - $(now) - COPY_KILL_S))
+  if (( seconds > COPY_CHECK_S )); then seconds="${COPY_CHECK_S}"; fi
+  if (( seconds < 1 )); then return 0; fi
+  mkdir -- "${work}/search" 2> /dev/null || return 0
+  # timeout ends the whole group of processes.
+  # shellcheck disable=SC2016 # the arguments are those of the inner shell.
+  (
+    ulimit -c 0
+    ulimit -f "$((LIST_MAX_BYTES / 1024))"
+    TMPDIR="${work}/search" timeout --kill-after="${COPY_KILL_S}" "${seconds}" bash --noprofile --norc -c \
+      "set -uo pipefail; $(declare -p COPY_MAX_BYTES); $(declare -f none_similar search_copy)"'; search_copy "$@"' _ "${original}" "${patched}" \
+      "${W}/run/venv" "${W}/run/venv/lib/python${version}/site-packages" "${work}/search/list" "${changed[@]}"
+  ) < /dev/null > /dev/null 2>&1 || rc=$?
+  rm -rf -- "${work}/search"
+  [[ "${rc}" -ne 3 ]]
 }
 
 # process_limit: how often the process limit was reached so far.

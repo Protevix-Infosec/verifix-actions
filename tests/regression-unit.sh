@@ -47,6 +47,16 @@ suite 1000000 0 0 0 "$(tc t.a one)" > "${J}/x.xml"
 reads "the highest count" "1000000 0 0 green"
 suite 1000001 0 0 0 "$(tc t.a one)" > "${J}/x.xml"
 reads "a count over the limit" "null 0 0 invalid"
+suite 1 1 1 0 "$(tc t.a one failure)$(tc t.a one error)" > "${J}/x.xml"
+reads "a test that fails in the call and in the teardown" "null 2 0 failures"
+suite x 1 0 0 "$(tc t.a one failure)" > "${J}/x.xml"
+reads "a failure, and no number of tests" "null 1 0 failures"
+suite 1 1 1 0 "$(tc t.a one)" > "${J}/x.xml"
+reads "failures without a failed test, and no number of passed ones" "null 2 0 invalid"
+suite 2 1 0 x "$(tc t.a one failure)" > "${J}/x.xml"
+reads "a failure, and no number of skipped tests" "null 1 null invalid"
+suite 2 1 0 1 '<testcase classname="t.a" name="one"><failure/><skipped/></testcase>' > "${J}/x.xml"
+reads "a failed test stays failed if it is also skipped" "0 1 1 failures"
 suite 1 0 0 2 "$(tc t.a one)" > "${J}/x.xml"
 reads "fewer than no test passed" "null 0 2 invalid"
 for bad in "" x -1 1.5 +1 " 1" 0x1 9999999999 '&#1633;'; do
@@ -83,6 +93,13 @@ invalid "an entity" "<!DOCTYPE t [<!ENTITY a \"b\">]>${part}"
 invalid "an external entity" "<!DOCTYPE t [<!ENTITY a SYSTEM \"file:///etc/passwd\">]><testsuites>&a;</testsuites>"
 printf '<?xml version="1.0" encoding="iso-8859-1"?>%s' "${part/t.a/t.\\351}" | sed 's/\\351/\xe9/' > "${J}/x.xml"
 reads "bytes that are not UTF-8, in a file that names another encoding" "null null null invalid"
+long="$(head -c 4096 /dev/zero | tr '\0' .)"
+suite 1 0 0 0 "$(tc "${long}" "${long}")" > "${J}/x.xml"
+reads "names of 4096 characters" "1 0 0 green"
+suite 1 0 0 0 "$(tc "${long}" "${long//./é}")" > "${J}/x.xml"
+reads "names of 4096 characters with two bytes" "1 0 0 green"
+invalid "a class name of 4097 characters" "$(suite 1 0 0 0 "$(tc "${long}." one)")"
+invalid "a name of 4097 characters" "$(suite 1 0 0 0 "$(tc t.a "${long}.")")"
 rm "${J}/x.xml"
 reads "no file" "null null null invalid"
 
@@ -119,6 +136,18 @@ compare "a file with a longer name does not count" flaky "${broken}" "2 0 0 0 $(
 compare "no test of that file in run 2" flaky "${broken}" "1 0 0 0 $(tc tests.test_b two)" "${broken}"
 compare "its tests were skipped in run 2" flaky "${broken}" "2 0 0 1 $(tc tests.test_a one skipped)$(tc tests.test_b two)" "${broken}"
 compare "the file could be imported in run 3" flaky "${broken}" "${whole}" "3 1 0 0 $(tc tests.test_a one)$(tc tests.test_a.TestX three)$(tc tests.test_b two failure)"
+both="2 2 0 0 $(tc t.a one failure)$(tc t.a two failure)"
+compare "two tests" failed "${both}" "${green}" "${both}"
+twice="1 1 1 0 $(tc t.a one failure)$(tc t.a one error)"
+compare "a test that fails in the call and in the teardown" failed "${twice}" "1 0 0 0 $(tc t.a one)" "${twice}"
+# The class of a test can have the name of the broken file. If the test was there in
+# run 1 or run 3, it is of another file.
+other="2 0 1 0 $(tc "" tests.test_a error)$(tc tests.test_a one)"
+fixed="2 0 0 0 $(tc tests.test_a one)$(tc tests.test_b two)"
+compare "a file that cannot be imported, its only test was in both red runs" flaky "${other}" "${fixed}" "${other}"
+compare "a file that cannot be imported, its only test was in run 1" flaky "${other}" "${fixed}" "${broken}"
+compare "a file that cannot be imported, its only test was in run 3" flaky "${broken}" "${fixed}" "${other}"
+compare "an error without any name" flaky "1 0 1 0 $(tc "" "" error)" "1 0 0 0 $(tc "" one)" "1 0 1 0 $(tc "" "" error)"
 compare "run 1 is green" setup_error "${green}" "${green}" "${red}"
 compare "run 3 is green" setup_error "${red}" "${green}" "${green}"
 compare "run 2 is red" setup_error "${red}" "${red}" "${red}"
@@ -213,22 +242,23 @@ fresh() {
   echo new > "${D}/patched/app/db.py"
   echo '["app/db.py","app/run.py"]' > "${D}/covered.json"
   echo "max 7" > "${D}/pids"
+  printf 'populated 0\nfrozen 0\n' > "${D}/events"
   cp "${repo}/verify/regression/junit.py" "${D}/verify/regression/"
   cp "${repo}/verify/sandbox/limits.json" "${D}/verify/sandbox/"
   # shellcheck disable=SC2016 # the variables of the script.
   {
     cat "${T}/lib"
-    printf 'W=%q TOOL_CACHE=%q COUNTER=%q\n' "${D}/vfx" "${D}/cache" "${D}/pids"
+    printf 'W=%q TOOL_CACHE=%q COUNTER=%q SLICE_EVENTS=%q\n' "${D}/vfx" "${D}/cache" "${D}/pids" "${D}/events"
     printf 'export D=%q S=%q\n' "${D}" "${S}"
     echo 'as_root() {
       local args=("$@")
       if [[ "$1" == timeout ]]; then echo "$3" >> "${D}/times"; args=("${@:4}"); fi
+      if [[ -e "${S}/fail" && "${args[*]}" == *"$(cat "${S}/fail")"* ]]; then return "$(cat "${S}/fail.code" 2> /dev/null || echo 1)"; fi
       case "${args[0]}" in
         systemctl) echo "${args[*]}" >> "${D}/calls"; return 0 ;;
         chown) echo "${args[*]:1:3}" >> "${D}/owners"; return 0 ;;
         install) args=(install "${args[@]:1:1}" "${args[@]:6}") ;;
       esac
-      if [[ -e "${S}/fail" && "${args[*]}" == *"$(cat "${S}/fail")"* ]]; then return "$(cat "${S}/fail.code" 2> /dev/null || echo 1)"; fi
       "${args[@]}" 2> /dev/null
     }'
     if [[ -n "${1:-}" ]]; then echo "$1"; fi
@@ -254,6 +284,7 @@ case "$1" in
       exit "${code}"
     fi
     touch "${D}/vfx/res/.ran"
+    cat >> "${D}/stdin"
     ls -A "${work}" | paste -sd ' ' > "${D}/$2.work"
     ls -A "${work}/tree" | paste -sd ' ' > "${D}/$2.tree"
     cp "${work}/tree/app/db.py" "${D}/$2.db"
@@ -278,13 +309,16 @@ plan() {
     suite $(cut -d ' ' -f 1-4 <<< "${line}") "$(cut -d ' ' -f 5- <<< "${line}")" > "${S}/$1.xml"
   fi
 }
-# go [seconds left] [profile]: runs the script. RC, and OUT with the result.
+# go [seconds left] [profile]: runs the script, with a narrow umask and something on
+# standard input. RC, and OUT with the result. END is another end of the job.
+END=""
 go() {
   local up
   read -r up _ < /proc/uptime
   RC=0
-  RUNNER_TEMP="${D}/rt" timeout 100 bash "${D}/verify/regression/regression.sh" "${D}/original" "${D}/patched" "${D}/covered.json" \
-    "${2:-python-3.12}" "${D}/out.json" "$((${up%%.*} + ${1:-1000}))" > "${D}/log" 2> "${D}/stderr" || RC=$?
+  (umask 077 && RUNNER_TEMP="${D}/rt" timeout 100 bash "${D}/verify/regression/regression.sh" "${D}/original" "${D}/patched" \
+    "${D}/covered.json" "${2:-python-3.12}" "${D}/out.json" "${END:-$((${up%%.*} + ${1:-1000}))}" <<< VFXCANARY) \
+    > "${D}/log" 2> "${D}/stderr" || RC=$?
   OUT="$(cat "${D}/out.json" 2> /dev/null)"
 }
 # gives <name> <status> [passed failed skipped] [calls of run]: exit 0, exactly
@@ -310,8 +344,13 @@ go
 gives "run 1 leaves no JUnit file" setup_error "" "install run1"
 fresh
 plan run1 green
+# shellcheck disable=SC2016 # the variable of the stand-in.
+echo 'ls -A "${D}"/rt/* > "${D}/seen"' > "${S}/run1.do"
 go
 gives "run 1 green" passed "2 0 0" "install run1"
+check "the files of the search are gone before run 1" test -e "${D}/seen" -a ! -s "${D}/seen"
+check "the commands get no input" test -e "${D}/stdin" -a ! -s "${D}/stdin"
+check "the mode of the result does not depend on the umask" test "$(stat -c %a "${D}/out.json")" == 644
 check "the calls, in this order" test "$(cut -d ' ' -f 1,2 "${D}/calls" | paste -sd ,)" == \
   "systemctl start,recheck,run install,result install,run run1,result run1"
 check "the install gets the newest complete Python and the file" test "$(tail -n 3 "${D}/install.argv" | paste -sd ' ')" == \
@@ -343,6 +382,12 @@ plan run2 green
 plan run3 red
 go
 gives "red, green, red, the same test" failed "1 1 0" "install run1 run2 run3"
+fresh
+plan run1 red "${twice}"
+plan run2 green
+plan run3 red "${twice}"
+go
+gives "red, green, red, and passed is null" failed "null 2 0" "install run1 run2 run3"
 fresh
 plan run1 red
 plan run2 green
@@ -479,6 +524,11 @@ fresh 'DISK_FULL_BYTES=9000000000000000000'
 plan run1 red
 go
 gives "red, and the disk is full" setup_error "1 1 0" "install run1"
+# shellcheck disable=SC2016 # the variables of the script.
+fresh 'stat() { if [[ "$1" == -f ]]; then echo "1000000 4096 0"; else command stat "$@"; fi; }'
+plan run1 red
+go
+gives "red, and the disk has no place for another file" setup_error "1 1 0" "install run1"
 
 echo "# The gate"
 fresh
@@ -559,15 +609,25 @@ for file in app/db.pyc app/db.so app/db.cpython-312-x86_64-linux-gnu.so db.py; d
 done
 in_venv "a checkout of pip in the environment" setup_error venv/src/name/app/db.py
 in_venv "a checkout of pip in the environment, with a folder src" setup_error venv/src/name/src/app/db.py
-# copy_in <name> <status> <path in the environment> <content>: of a patched file
-# backend/lib/db.py, which has four lines in the original tree and five in the
-# patched one.
+# lines <first> <last>: different lines that count.
+lines() { seq -f 'line_%g' "$1" "$2"; }
+# After the install nothing in the sandbox may write to the environment.
+for command in "chown -R -h root:root" "chmod -R u+rwX,go+rX,go-w,ug-s"; do
+  fresh
+  plan run1 green
+  echo "${command}" > "${S}/fail"
+  go
+  gives "the environment cannot be closed (${command%% *})" setup_error "" install
+done
+# copy_in <name> <status> <path in the environment> <content> [original text]: of a
+# patched file backend/lib/db.py, which has 20 lines in the original tree. The
+# patched one has one line more.
 copy_in() {
   fresh
   plan run1 green
   mkdir -p "${D}/original/backend/lib" "${D}/patched/backend/lib"
-  printf 'one\n  two\n\nthree\nfour\n' > "${D}/original/backend/lib/db.py"
-  printf 'one\n  two\n\nthree\n5\n6\n' > "${D}/patched/backend/lib/db.py"
+  printf '%s\n' "${5:-$(lines 1 20)}" > "${D}/original/backend/lib/db.py"
+  printf '%s\nnew = 1\n' "${5:-$(lines 1 20)}" > "${D}/patched/backend/lib/db.py"
   echo '["backend/lib/db.py"]' > "${D}/covered.json"
   printf '%s' "$4" > "${D}/content"
   echo "mkdir -p '$(dirname "$3")'; cp '${D}/content' '$3'" > "${S}/install.do"
@@ -576,11 +636,20 @@ copy_in() {
 }
 site=venv/lib/python3.12/site-packages
 copy_in "a package from another folder" setup_error "${site}/lib/db.py" x
-copy_in "the original file, in a package with another name" setup_error "${site}/new/db.py" $'one\n  two\n\nthree\nfour\n'
-copy_in "the patched file, with another name" setup_error "${site}/new/other.py" $'one\n  two\n\nthree\n5\n6\n'
-copy_in "an older version, half of the lines" setup_error "${site}/new/db.py" $'x\ntwo\ny\nfour\nz\n'
-copy_in "fewer than half of the lines" passed "${site}/new/db.py" $'x\ntwo\ny\nz\n'
-copy_in "half of the lines, with another name" passed "${site}/new/other.py" $'x\ntwo\ny\nfour\nz\n'
+copy_in "the original file, with another name" setup_error "${site}/new/other.py" "$(lines 1 20)"$'\n'
+copy_in "the patched file, with another name" setup_error "${site}/new/other.py" "$(lines 1 20)"$'\nnew = 1\n'
+copy_in "a small file with the same content" setup_error "${site}/new/other.py" $'from a import b\n' "from a import b"
+copy_in "an older version, 10 of 20 lines" setup_error "${site}/new/db.py" $'x\n\t'"$(lines 1 10)"$'  \ny\n'
+copy_in "an older version, 9 of 20 lines" passed "${site}/new/db.py" $'x\n'"$(lines 1 9)"$'\ny\n'
+copy_in "11 of 22 lines" setup_error "${site}/new/db.py" "$(lines 1 11)"$'\ny\n' "$(lines 1 22)"
+copy_in "10 of 22 lines" passed "${site}/new/db.py" "$(lines 1 10)"$'\ny\n' "$(lines 1 22)"
+copy_in "10 of 20 lines, with another name" passed "${site}/new/other.py" $'x\n'"$(lines 1 10)"$'\ny\n'
+copy_in "a line that is there often counts once" passed "${site}/new/db.py" "$(lines 1 9; lines 1 9)"$'\ny\n'
+copy_in "a small file, 9 of 9 lines" passed "${site}/new/db.py" "$(lines 1 9)"$'\ny\n' "$(lines 1 9)"
+copy_in "a small file, 10 of 10 lines" setup_error "${site}/new/db.py" "$(lines 1 10)"$'\ny\n' "$(lines 1 10)"
+common="$(lines 1 9)"$'\nimport a\nfrom b import c\n# d e f\nabc\n]'
+copy_in "imports, comments and very short lines do not count" passed "${site}/new/db.py" "${common}"$'\ny\n' "${common}"
+copy_in "a line of 4 characters counts" setup_error "${site}/new/db.py" "${common}"$'\nabcd\ny\n' "${common}"$'\nabcd'
 copy_in "a very large file with the name" setup_error "${site}/new/db.py" "$(head -c 4194305 /dev/zero | tr '\0' x)"
 fresh
 plan run1 green
@@ -588,10 +657,104 @@ echo 'mkdir venv/closed; touch venv/closed/x; mkfifo venv/pipe' > "${S}/install.
 go
 gives "a folder and a FIFO in the environment do no harm" passed "2 0 0"
 # shellcheck disable=SC2016 # the variables of the script.
-fresh 'find() { if [[ "$1" == */run/venv ]]; then return 1; fi; command find "$@"; }'
+fresh 'find() { if [[ "$1" == */run/venv ]]; then return 1; fi; command find "$@"; }; export -f find'
 plan run1 green
 go
 gives "the environment cannot be searched" setup_error "" install
+# searched <name> <status> <changes to the script>: the search has its own shell, so
+# the stand-ins are exported.
+searched() {
+  fresh "$3"
+  plan run1 green
+  go
+  if [[ "$2" == passed ]]; then gives "$1" passed "2 0 0"; else gives "$1" setup_error "" install; fi
+}
+# The list of the files, with its exact size and one byte more.
+for bytes in 8192 8193; do
+  status=passed
+  if [[ "${bytes}" -eq 8193 ]]; then status=setup_error; fi
+  searched "a list of ${bytes} bytes, with a limit of 8192" "${status}" "LIST_MAX_BYTES=8192
+find() { if [[ \"\$1\" == */run/venv ]]; then head -c ${bytes} /dev/zero | tr '\\0' x; else command find \"\$@\"; fi; }; export -f find"
+done
+# shellcheck disable=SC2016 # the variables of the script, here and below.
+searched "the files of the search are gone before the result is written" setup_error 'LIST_MAX_BYTES=1024
+find() { if [[ "$1" == */run/venv ]]; then yes; else command find "$@"; fi; }; export -f find
+mv() { ls -A "${RUNNER_TEMP}" > "${D}/at-end"; command mv "$@"; }'
+check "the files of the search are gone: nothing was there" test -e "${D}/at-end" -a ! -s "${D}/at-end"
+# The time of the search. Each part of it is stopped.
+slow='if [[ "$1" == */run/venv ]]; then sleep 3; fi; command find "$@"; }; export -f find'
+searched "a search that takes 3 seconds of 20" passed "COPY_CHECK_S=20; find() { ${slow}"
+# Only the search is timed. The rest of a case can be slow on a busy machine.
+timed='COPY_CHECK_S=1
+eval "$(declare -f patched_in_venv | sed "1s/patched_in_venv/real_search/")"
+patched_in_venv() { local rc=0; now > "${D}/from"; real_search || rc=$?; now > "${D}/to"; return "${rc}"; }'
+stopped() { check "$1: it was stopped" test "$(($(cat "${D}/to") - $(cat "${D}/from")))" -le 6; }
+searched "a search that takes 30 seconds of 1" setup_error "${timed}; find() { ${slow/sleep 3/sleep 30}"
+stopped "a search that takes 30 seconds of 1"
+fresh "${timed}; xargs() { sleep 30; }; export -f xargs"
+plan run1 green
+echo "mkdir '${site}/new'; echo x > '${site}/new/db.py'" > "${S}/install.do"
+go
+gives "the comparison of two files takes too long" setup_error "" install
+stopped "the comparison of two files takes too long"
+# Many files with the name of a patched one are no reason to stop.
+fresh 'COPY_CHECK_S=10'
+plan run1 green
+lines 1 50 > "${D}/content"
+echo "for i in {1..1500}; do mkdir ${site}/p\$i; cp ../../../content ${site}/p\$i/db.py; done" > "${S}/install.do"
+go
+gives "1500 files with the name of a patched one" passed "2 0 0"
+fresh "${timed}"
+plan run1 green
+echo "mkdir -p venv/src; cd venv/src; seq 60000 | xargs mkdir" > "${S}/install.do"
+go
+gives "a very large number of folders takes too long" setup_error "" install
+stopped "a very large number of folders takes too long"
+# What is left of the phase of the install is the limit, if that is less.
+for left in 2 8; do
+  status=passed
+  if [[ "${left}" -eq 2 ]]; then status=setup_error; fi
+  searched "${left} seconds are left of the phase of the install" "${status}" \
+    'eval "$(declare -f keep_venv | sed "1s/keep_venv/real_keep_venv/")"
+keep_venv() { real_keep_venv; phase_end=$(($(now) + '"${left}"')); }'
+done
+
+echo "# Processes that are left"
+for text in "populated 1" "" "frozen 0" "populated" "populated 0 0x"; do
+  want=setup_error
+  # Only the second word counts.
+  if [[ "${text}" == "populated 0 0x" ]]; then want=passed; fi
+  fresh
+  plan run1 green
+  # shellcheck disable=SC2016 # the variable of the stand-in.
+  printf 'echo "%s" > "${D}/events"\n' "${text}" > "${S}/install.do"
+  go
+  if [[ "${want}" == passed ]]; then gives "after the install: '${text}'" passed "2 0 0"; else
+    gives "after the install: '${text}'" setup_error "" install
+    check "after the install: '${text}': the environment was not moved" test -d "${D}/vfx/run/work/venv"
+  fi
+done
+for run in install run1 run2; do
+  # After the install, only once the environment is kept: the check before run 1.
+  fresh 'eval "$(declare -f keep_venv | sed "1s/keep_venv/real_keep_venv/")"
+keep_venv() { real_keep_venv; if [[ -e "${S}/later" ]]; then rm "${SLICE_EVENTS}"; fi; }'
+  plan run1 red
+  plan run2 green
+  plan run3 red
+  # shellcheck disable=SC2016 # the variable of the stand-in.
+  if [[ "${run}" == install ]]; then touch "${S}/later"; else echo 'rm "${D}/events"' > "${S}/${run}.do"; fi
+  go
+  counts="1 1 0"
+  [[ "${run}" != install ]] || counts=""
+  ran="install run1 run2 run3"
+  gives "it cannot be said before the copy after ${run}" setup_error "${counts}" "${ran%"${run}"*}${run}"
+done
+fresh
+plan run1 green
+: > "${D}/original/app/db.py"
+echo ": > ${site}/empty.py" > "${S}/install.do"
+go
+gives "the original file is empty, and so is one in the environment" passed "2 0 0"
 fresh
 mkdir "${D}/original/src" "${D}/patched/src"
 echo old > "${D}/original/src/x.py"
@@ -645,6 +808,46 @@ fresh
 plan run1 green
 go 393
 gives "enough for the install" passed "2 0 0"
+# The exact limits, with a clock that stands still at the time in ${D}/now.
+clock='now() { cat "${D}/now"; }'
+# at <end> [time after the install]: it starts at 1000.
+at() {
+  fresh "${clock}"
+  echo 1000 > "${D}/now"
+  plan run1 green
+  # shellcheck disable=SC2016 # the variable of the stand-in.
+  echo "echo ${2:-1000} > \"\${D}/now\"" > "${S}/install.do"
+  END="$1"
+  go
+  END=""
+}
+at 1390
+gives "exactly 390 seconds are enough for the install" passed "2 0 0"
+at 1389
+gives "389 seconds are not" timeout "" none
+at 1390 1100
+gives "exactly 290 seconds are enough for a run" passed "2 0 0"
+at 1390 1101
+gives "289 seconds are not" timeout "" install
+# The checks before the install take the last second.
+fresh "${clock}"'
+eval "$(declare -f gate | sed "1s/gate/real_gate/")"
+gate() { real_gate; echo 1001 > "${D}/now"; }'
+echo 1000 > "${D}/now"
+plan run1 green
+END=1390
+go
+END=""
+gives "too little for the install after the checks" timeout "" none
+# The copy of the tree takes what the command would need.
+for part in "copy_tree none" "prepare install"; do
+  read -r part ran <<< "${part}"
+  fresh "eval \"\$(declare -f ${part} | sed '1s/${part}/real_part/')\"
+${part}() { real_part \"\$@\"; phase_end=\$((\$(now) + 10)); }"
+  plan run1 green
+  go
+  gives "no time is left for the command after ${part}" timeout "" "${ran}"
+done
 # shortened <run> <seconds>: the install, or a run, takes so long that the time for
 # the next one is over. The end of the job is moved, not the clock.
 for run in install run1 run2; do
