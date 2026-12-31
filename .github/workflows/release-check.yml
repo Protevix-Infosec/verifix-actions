@@ -605,7 +605,8 @@ jobs:
                   then "fixtures.yml: the jobs must be exactly the eight required checks, sandbox and verify-e2e" else empty end),
                (if .jobs | to_entries | any(.value.name != .key) then "fixtures.yml: each job name must equal its job id" else empty end),
                (.jobs | to_entries[]
-                | (if .key == "unit" then ["unit", "verify-workflow"] else [.key] end | map([["name", "run"], "bash tests/\(.).sh"])) as $want
+                | (if .key == "unit" then ["unit", "verify-workflow"] elif .key == "sandbox" then ["sandbox", "regression"] else [.key] end
+                   | map([["name", "run"], "bash tests/\(.).sh"])) as $want
                 | if [.value.steps[]? | select(.run? // "" | test("bash tests/")) | [keys, .run]] != $want
                     then "\(.key | job_label): the job must run exactly its own test scripts, each once in a plain step" else empty end)
              end),
@@ -823,8 +824,8 @@ jobs:
           #     that file, each exactly once, and in plain comment lines (no
           #     quote, backquote, dollar or backslash, which could end a string
           #     or run something). Anything else that has one of these words
-          #     fails, whatever it does. All blocks but one are commands; the
-          #     REFUSED_NAMES line of bundle.py is data. verify/ holds only
+          #     fails, whatever it does. Most blocks are commands; the
+          #     others are data, and a comment there says so. verify/ holds only
           #     known files. A new command means changing this list in the same
           #     review. A pipe into a shell or an interpreter fails too.
           #     runner-bundle/ holds two known files: build.sh is pinned by its
@@ -962,11 +963,11 @@ jobs:
 
           # Each file of verify/ is read alone, with its own blocks.
           verify_files=(verify/bandit/bandit.ini verify/bandit/bandit.sh verify/body/results.py verify/bundle/bundle.py
-            verify/bundle/limits.json verify/limits.json verify/opengrep/opengrep.sh verify/sandbox/limits.json verify/sandbox/probe.py
-            verify/sandbox/sandbox.sh verify/verify.sh)
+            verify/bundle/limits.json verify/limits.json verify/opengrep/opengrep.sh verify/regression/junit.py
+            verify/regression/regression.sh verify/sandbox/limits.json verify/sandbox/probe.py verify/sandbox/sandbox.sh verify/verify.sh)
           found="$(find verify ! -type d -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" || fail "verify/: cannot be listed"
           [[ "${found}" == "$(printf 'f %s\n' "${verify_files[@]}")" ]] \
-            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected, as regular files"
+            || fail "verify/: only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, regression/junit.py, regression/regression.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected, as regular files"
           cat > "${work}/bandit.sh.blocks" << 'BLOCKS'
             env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="${home}" PIP_CONFIG_FILE=/dev/null "$@"
           ---
@@ -992,10 +993,20 @@ jobs:
           cat > "${work}/sandbox.sh.blocks" << 'BLOCKS'
             as_root systemctl stop multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service || true
           BLOCKS
+          # The install of the repository's own dependencies, which runs in the sandbox.
+          # The two others are data: names of other package managers.
+          cat > "${work}/regression.sh.blocks" << 'BLOCKS'
+          exec "${HOME}/venv/bin/python" -I -m pip install --no-input --disable-pip-version-check --no-cache-dir --quiet "$@"'
+          ---
+            for name in poetry.lock uv.lock; do
+          ---
+            grep -q -a -E '^[[:space:]]*\[+[[:space:]]*tool[[:space:]]*\.[[:space:]]*(poetry|uv)[[:space:]]*[].]' "${patched}/pyproject.toml"
+          BLOCKS
           : > "${work}/no.blocks"
           for f in "${verify_files[@]}"; do
             case "${f}" in
-              verify/bandit/bandit.sh | verify/bundle/bundle.py | verify/sandbox/probe.py | verify/sandbox/sandbox.sh) blocks="${work}/${f##*/}.blocks" ;;
+              verify/bandit/bandit.sh | verify/bundle/bundle.py | verify/regression/regression.sh | verify/sandbox/probe.py \
+                | verify/sandbox/sandbox.sh) blocks="${work}/${f##*/}.blocks" ;;
               *) blocks="${work}/no.blocks" ;;
             esac
             only_expected "${f}" "${f}" "${blocks}"
@@ -1005,7 +1016,7 @@ jobs:
           # job gets, so its whole text is pinned: a change to it also changes
           # this value, in the same review. SHA256 is 64 lower-case hex digits
           # and a line feed; tests/runner-bundle.sh compares it with the bundle.
-          build_sha256="42c87ad0f472422bebaf06905c5d501a5f228ebbf135bc19da084bf48b547395"
+          build_sha256="a95bfda10048e98dc96a875c8bc088e7b4ecdd6d982769ecbfac50eeefdeac45"
           bundle_files="$(find runner-bundle -mindepth 1 -printf '%y %p\n' 2> /dev/null | LC_ALL=C sort)" \
             || fail "runner-bundle/: cannot be listed"
           [[ "${bundle_files}" == $'f runner-bundle/SHA256\nf runner-bundle/build.sh' ]] \
