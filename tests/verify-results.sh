@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests of verify/body/results.py, which builds the results file of a verify job
 # (Verifix ADR-0035 section 4). tests/fixtures/verify/results/ has the exact
-# bytes for every state and every Bandit code. Needs bash, jq, coreutils and
-# /usr/bin/python3; no network. tests/verify-unit.sh runs this file.
+# bytes for every state, every Bandit code and every status of the regression run.
+# Needs bash, jq, coreutils and /usr/bin/python3; no network. tests/verify-unit.sh
+# runs this file.
 #
 # Usage: bash tests/verify-results.sh   (from the repository root)
 set -uo pipefail
@@ -174,10 +175,12 @@ for code in bandit_crashed bandit_no_result bandit_other "" "bandit_timeout VFXC
   results
   is "'${code}' is not a code for no run" bandit-no-result "${no_result}"
 done
-check "there is a file for each state and code, and no other" test "$(ls "${golden}")" == "$({
+regression_status="passed failed baseline_failed flaky isolation_failed setup_error timeout output_capped no_tests"
+check "there is a file for each state, code and status of the regression run, and no other" test "$(ls "${golden}")" == "$({
   tr ' ' '\n' <<< "${install_codes}"
   printf '%s\n' "${run_codes}" bandit_no_result bundle_fetch_failed bundle_rejected apply_failed \
     ok_clean ok_results cross_engine_none opengrep_error opengrep_timeout opengrep_incomplete engines_missing
+  printf 'regression_%s\n' ${regression_status}
 } | tr _ - | sort | sed 's/$/.json/')"
 
 echo "# The fixtures follow ADR-0035 section 4"
@@ -186,7 +189,8 @@ for file in "${golden}"/*.json; do
     . as $body | .engines[0].status as $o | .engines[1].status as $b
     | keys == ["bundle_sha256", "commit_sha", "cross_engine", "differential", "engines", "failure_code", "kind", "regression",
         "rescan", "scan_job_id", "verify_status", "version"]
-    and .version == 2 and .kind == "verify" and .differential == null and .regression == null
+    and .version == 2 and .kind == "verify" and .differential == null
+    and (.regression == null or (.verify_status == "ok" and (.regression | keys == ["failed", "passed", "skipped", "status"])))
     and .bundle_sha256 == (if .failure_code == "bundle_fetch_failed" then null else $sha end)
     and [.engines[] | [.engine, .version]] == [["opengrep", "1.33.1"], ["bandit", "1.9.4"]]
     and (.verify_status == "failed") == (.failure_code != null)
@@ -218,7 +222,7 @@ reports() {
   check "regression: $1" test "${RC}:$(cat "${D}/out.json"):$(cat "${D}/log" "${D}/stderr")" == \
     "0:${want}:verifix: verify ok, opengrep ok, bandit ok, regression $2"
 }
-for status in passed failed baseline_failed flaky isolation_failed setup_error timeout output_capped no_tests; do
+for status in ${regression_status}; do
   case "${status}" in
     passed) counts='"passed":1,"failed":0,"skipped":0' ;;
     failed) counts='"passed":0,"failed":1,"skipped":1000000' ;;
@@ -226,7 +230,7 @@ for status in passed failed baseline_failed flaky isolation_failed setup_error t
     *) counts='"passed":3,"failed":null,"skipped":1000000' ;;
   esac
   regression "{\"status\":\"${status}\",${counts}}"
-  reports "${status}" "${status}" "${counts}"
+  is "regression: ${status}" "regression-${status//_/-}" "verify ok, opengrep ok, bandit ok, regression ${status}"
   regression "{\"status\":\"${status}\",${counts}}"
   rm "${D}/out.json"
   results

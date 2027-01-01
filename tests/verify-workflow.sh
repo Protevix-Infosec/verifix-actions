@@ -7,7 +7,9 @@
 # The tests of single steps come first. "The whole job" then runs both jobs
 # step by step (see job.sh), to show what follows from each failure: which one
 # is reported, and which one fails the job. tests/verify-e2e.sh does the same
-# with the real engines.
+# with the real engines. In this file the scripts that set up the sandbox and run
+# the tests of the repository are stand-ins, so no case changes the machine. That
+# is checked too.
 #
 # In the tests of single steps the scripts run with a PATH that holds only the
 # tools listed below, so a tool that this file does not know about fails the
@@ -38,7 +40,7 @@ unset GITHUB_ENV GITHUB_OUTPUT GITHUB_EVENT_PATH ACTIONS_ID_TOKEN_REQUEST_URL AC
 unset http_proxy https_proxy HTTPS_PROXY all_proxy ALL_PROXY
 export LC_ALL=C
 
-for id in platform validate fetch runner check commit apply engines results; do
+for id in platform validate fetch runner check commit apply engines regression results; do
   extract_step "${wf}" verify "${id}" "${T}/${id}.sh" || exit 1
 done
 for id in validate body send; do
@@ -232,7 +234,7 @@ capability="$(payload_field bundle_capability '[A-Za-z0-9_-]{42}[AEIMQUYcgkosw04
 [[ -n "${capability}" ]] || fail "bundle_capability_invalid"
 unset capability
 LINES
-for id in platform runner check commit apply engines results; do
+for id in platform runner check commit apply engines regression results; do
   same_lines "${id} names no secret and does not read the event" "${T}/${id}.sh" < /dev/null
 done
 same_lines "report's validate uses the event only in the expected lines" "${T}/report-validate.sh" << 'LINES'
@@ -271,9 +273,10 @@ done << 'HASHES'
 check d8772bed7bd07f2bdfd543e6faa19d448c024d7227029cb800474564edd17314
 commit 3f2333c5bf7a36994a2e2024cf71038e03bd72ef00f4b7165e7f93b5f84c90de
 apply fcf7f2b7cdfd2f1a490b43d275a1e565626c101c135b8594b5890f2aa6e3e255
-engines 4f94b911979e5cd853c9056c70cb4794c13845871abb27eddd0470ddb28f8883
-results dffb24b60daab00c66040cfe18b82c765a7022bea2404641841869985ac301fe
-report-body 6c71c656b8dfac48d0558be5e4ada95de39641761ea415396b54ceec87098c3f
+engines 8507b7aa5a184966bb1aae10252349c00d8ae58bfc0ed19d8c9b030d69ccfa1f
+regression 80410c448fe8a3018414950a1e6a31fd4a4476062bdbedf9c42ec78910eb7d76
+results 7f6c1fda4c0c169de553890c10d5291c7af0b8c755dbf0dd84291673d4048643
+report-body cbf6d505b4419b961159baafdb97e2649d8af4ef908f02c6828d1479e29d2cb0
 HASHES
 
 echo "# Platform"
@@ -866,10 +869,23 @@ for pair in check:checked apply:applied; do
   check "${id}: a fault of the script fails the step, without a status" test "${RC}:$(cat "${D}/output")" == "1:"
 done
 stage engines true
-check "engines: no output" test "${RC}:$(cat "${D}/output"):$(cat "${D}/log")" == "0::stage engines"
-stage engines 'exit 1'
-check "engines: a fault of the script fails the step" test "${RC}" -eq 1
+check "engines: it runs the stages engines and sandbox, and has no output" \
+  test "${RC}:$(cat "${D}/output"):$(sort "${D}/log")" == $'0::stage engines\nstage sandbox'
+# sandbox ends only when engines has started, and says so half a second later.
+stage engines 'if [[ "$1" == engines ]]; then : > "${state}/started"; exit; fi
+for _ in $(seq 100); do if [[ -e "${state}/started" ]]; then /usr/bin/sleep 0.5; : > "${state}/both"; exit; fi; /usr/bin/sleep 0.1; done'
+check "engines: the two run at the same time, and the step waits for sandbox" test "${RC}" -eq 0 -a -e "${D}/rt/verifix-verify/both"
+for name in engines sandbox; do
+  stage engines "if [[ \"\$1\" == ${name} ]]; then exit 1; fi"
+  check "engines: a fault of the stage ${name} fails the step" test "${RC}:$(cat "${D}/output")" == "1:"
+done
+stage regression true
+check "regression: no output" test "${RC}:$(cat "${D}/output"):$(cat "${D}/log")" == "0::stage regression"
+stage regression 'exit 1'
+check "regression: a fault of the script fails the step" test "${RC}" -eq 1
 name=verifix-results-3.json
+stage results "echo x > \"\${out}/${name}\""
+check "results: it asks for the result of the regression run" test "${RC}:$(cat "${D}/log")" == "0:stage results regression"
 # results_of <size>: a results file of this size.
 results_of() { stage results "truncate -s $1 \"\${out}/${name}\""; }
 for size in 1 2097152; do
@@ -950,6 +966,13 @@ echo '{"rules":[{"id":"verifix-python-sql-format"},{"id":"python_exec_rule-subpr
   > "${RUNNER_TEMP}/verifix-rules/meta/rule-index.json"
 STUB
 sed -i "s|VFXHERE|${here}|" "${T}/tools.sh"
+# machine: what the setup of the real sandbox would leave.
+machine() {
+  ls -d /srv/vfx 2> /dev/null
+  getent passwd vfxtest
+  cat /proc/sys/kernel/core_pattern
+}
+machine > "${T}/machine.before"
 n_job=0
 # job <engine mode> <bundle> [jq program for the event]: a new job.
 job() {
@@ -962,7 +985,7 @@ job() {
 }
 early="platform validate fetch runner"
 checked="${early} check tools checkout commit apply"
-whole="${checked} engines results upload"
+whole="${checked} engines regression results upload"
 # reports <name> <steps that run> <jq condition on the body>: the verify job
 # succeeds after exactly these steps, and report sends a body like this.
 reports() {
@@ -985,8 +1008,20 @@ not_run='.verify_status == "failed" and [.engines[].status] == ["not_run", "not_
 job clean "${T}/fix.none"
 reports "a fix that applies, and an engine that finds nothing" "${whole}" \
   '.verify_status == "ok" and [.engines[].status] == ["ok", "not_run"]
-   and .rescan.files == [{path: "a.py", status: "scanned", results: []}]'
+   and .rescan.files == [{path: "a.py", status: "scanned", results: []}]
+   and .regression == {status: "passed", passed: 3, failed: 0, skipped: 1}'
 check "the engine read the patched tree" cmp "${JOB}/verify/ws/patched/a.py" "${T}/fixed.py"
+check "the sandbox is set up and probed once" test "$(paste -sd ' ' "${JOB}/net/sandbox.calls")" == "setup probe"
+# regression_arguments <profile>: the first four of regression.sh are the right ones.
+regression_arguments() {
+  [[ "$(head -n 4 "${JOB}/net/regression.argv" | paste -sd ' ')" == \
+    "${JOB}/verify/ws/original ${JOB}/verify/ws/patched ${JOB}/verify/rt/verifix-verify/covered.json $1" ]]
+}
+check "the regression run gets both trees, the covered files and the language profile" regression_arguments python-3.12
+check "the log line of the tag gate" test "$(cat "${JOB}/verify/log/results")" == "verifix: verify ok, opengrep ok, bandit not_run, regression passed"
+job clean "${T}/fix.none" '.client_payload.language_profile = "python-3.11"'
+reports "the language profile python-3.11" "${whole}" '.regression.status == "passed"'
+check "the regression run gets the dispatched language profile" regression_arguments python-3.11
 job findings "${T}/fix.none"
 reports "a fix that leaves findings" "${whole}" '.engines[0].status == "ok" and (.rescan.files[0].results | length) == 2'
 echo 'y = 2' > "${T}/fixed-b.py"
@@ -1014,6 +1049,51 @@ reports "a bundle for another version of a file" "${checked} results upload" "${
 jq -c '.source_files[0].path = "gone.py" | .covered_files = ["gone.py"]' "${T}/fix.none" > "${T}/fix.gone"
 job clean "${T}/fix.gone"
 reports "a bundle for a file that is not there" "${checked} results upload" "${not_run} and .failure_code == \"apply_failed\""
+check "after a failed apply neither the sandbox nor the regression run starts" test ! -e "${JOB}/net/sandbox.calls" -a ! -e "${JOB}/net/regression.argv"
+# Each end of the regression run is reported next to the findings of an engine.
+found='.engines[0].status == "ok" and (.rescan.files[0].results | length) == 2'
+while IFS= read -r result; do
+  job findings "${T}/fix.none"
+  echo "${result}" > "${JOB}/net/regression.result"
+  reports "findings, and the regression run: ${result}" "${whole}" "${found} and .regression == ${result}"
+done << 'RESULTS'
+{"status":"passed","passed":1,"failed":0,"skipped":0}
+{"status":"failed","passed":1,"failed":1,"skipped":0}
+{"status":"baseline_failed","passed":2,"failed":1,"skipped":0}
+{"status":"flaky","passed":2,"failed":1,"skipped":0}
+{"status":"no_tests","passed":0,"failed":0,"skipped":2}
+{"status":"timeout","passed":null,"failed":null,"skipped":null}
+{"status":"output_capped","passed":null,"failed":null,"skipped":null}
+{"status":"isolation_failed","passed":null,"failed":null,"skipped":null}
+{"status":"setup_error","passed":null,"failed":null,"skipped":null}
+RESULTS
+no_counts='passed: null, failed: null, skipped: null'
+job findings "${T}/fix.none"
+echo '{"status":"passed","passed":0,"failed":1,"skipped":0}' > "${JOB}/net/regression.result"
+reports "a result of the regression run that contradicts itself is no pass" "${whole}" \
+  "${found} and .regression == {status: \"setup_error\", ${no_counts}}"
+# not_started <name> <status>: the engines are reported, and regression.sh never ran.
+not_started() {
+  reports "$1" "${whole}" "${found} and .regression == {status: \"$2\", ${no_counts}}"
+  check "$1: the regression run does not start" test ! -e "${JOB}/net/regression.argv"
+}
+job findings "${T}/fix.none"
+printf 'echo "verifix: sandbox check failed: unix_socket"\necho "::error::verifix: isolation_failed"\nexit 1\n' > "${JOB}/net/sandbox.probe"
+not_started "a failed check of the sandbox" isolation_failed
+job findings "${T}/fix.none"
+echo 'exit 7' > "${JOB}/net/sandbox.setup"
+not_started "a setup of the sandbox that ends without a word" setup_error
+# As if the engines had ended too late. A limit of the bundle is raised, because a
+# new machine has not run long enough for a start time that is long ago.
+job findings "${T}/fix.none"
+before_regression() {
+  local limits="${JOB}/verify/rt/verifix-runner/verify/sandbox/limits.json"
+  # The folder is read-only, so the file is written in place.
+  jq '.install_seconds = 1300' "${limits}" > "${T}/limits.json" && chmod u+w "${limits}" && cp "${T}/limits.json" "${limits}"
+}
+not_started "engines that end too late for an install" timeout
+check "engines that end too late for an install: the sandbox was ready (control)" grep -qxF "verifix: sandbox ready" "${JOB}/verify/log/engines"
+unset -f before_regression
 # No time left: both engines are a timeout, and Bandit is not even installed.
 job clean "${T}/fix.bandit"
 before_engines() { echo 0 > "${JOB}/verify/rt/verifix-job-start"; }
@@ -1024,7 +1104,9 @@ else
   late="without a start time"
 fi
 reports "no time left, ${late}" "${whole}" '[.engines[].status] == ["timeout", "timeout"]
-  and .cross_engine.error_code == "bandit_timeout" and all(.rescan.files[], .cross_engine.files[]; .status != "scanned")'
+  and .cross_engine.error_code == "bandit_timeout" and all(.rescan.files[], .cross_engine.files[]; .status != "scanned")
+  and .regression.status == "timeout"'
+check "no time left: neither the sandbox nor the regression run starts" test ! -e "${JOB}/net/sandbox.calls" -a ! -e "${JOB}/net/regression.argv"
 unset -f before_engines
 
 # fails <name> <step> <code>: the verify job fails there, and nothing after it
@@ -1059,6 +1141,76 @@ unset -f before_check
 job clean "${T}/fix.none"
 before_engines() { mkdir "${JOB}/verify/rt/verifix-verify/engines"; }
 fails "engine results that are already there fail the job" engines verify_state_invalid
+# processes [pattern]: those that the verify job of this case started.
+processes() { pgrep -f -- "${JOB}/verify/.*${1:-}"; }
+# gone: none is left, within 15 seconds.
+gone() {
+  local _
+  for _ in $(seq 150); do processes > /dev/null || return 0; sleep 0.1; done
+  return 1
+}
+# waits <file>: a program for a stand-in that works until it gets SIGTERM.
+waits() { printf 'trap %q TERM\n: > "${VFX_NET}/busy"\nsleep 60 &\nwait\n' ': > "${VFX_NET}/ended"; exit 1' > "$1"; }
+# On GitHub the runner ends what a failed job has left running. Here that is TERM.
+job clean "${T}/fix.none"
+waits "${JOB}/net/sandbox.probe"
+before_engines() { mkdir "${JOB}/verify/rt/verifix-verify/engines"; }
+fails "a fault of engines while the sandbox stage still runs fails the job at once" engines verify_state_invalid
+check "the sandbox stage still ran then (control)" processes 'verify\.sh sandbox$'
+# shellcheck disable=SC2046 # one process id in each word.
+kill -TERM $(processes 'verify\.sh sandbox$')
+check "TERM ends the sandbox stage and everything it started" gone
+job clean "${T}/fix.none"
+before_engines() { echo ok > "${JOB}/verify/rt/verifix-verify/sandbox"; }
+fails "a fault of the sandbox stage fails the job" engines verify_state_invalid
+check "the engines had ended then, not been stopped" test "$(cat "${JOB}/verify/rt/verifix-verify/engines/opengrep.exit")" == 0
+unset -f before_engines
+job clean "${T}/fix.none"
+before_regression() { mkdir "${JOB}/verify/rt/verifix-verify/regression"; }
+fails "a regression result that is already there fails the job" regression verify_state_invalid
+unset -f before_regression
+# TERM while both stages work: for the shell of the step and both stages, and for
+# the shell alone. Then the runner ends the rest. If one of the two has not started
+# after 30 seconds, all of it is ended here: the engine would take 900 seconds more.
+before_engines() {
+  (
+    for _ in $(seq 300); do
+      if [[ -e "${JOB}/net/busy" && -e "${JOB}/verify/rt/verifix-engine/argv" ]]; then
+        # shellcheck disable=SC2046 # one process id in each word.
+        kill -TERM $(processes "${TERM_FOR}")
+        exit
+      fi
+      sleep 0.1
+    done
+    {
+      if [[ ! -e "${JOB}/net/busy" ]]; then echo "the script of the sandbox"; fi
+      if [[ ! -e "${JOB}/verify/rt/verifix-engine/argv" ]]; then echo "the engine"; fi
+    } > "${JOB}/net/not-started"
+    # shellcheck disable=SC2046 # one process id in each word.
+    kill -TERM $(processes '(engines\.sh|verify\.sh (engines|sandbox))$')
+    # shellcheck disable=SC2046 # one process id in each word.
+    gone || kill -KILL $(processes)
+  ) &
+}
+for TERM_FOR in '(engines\.sh|verify\.sh (engines|sandbox))$' 'engines\.sh$'; do
+  job hang "${T}/fix.none"
+  waits "${JOB}/net/sandbox.probe"
+  run_job verify
+  if [[ -e "${JOB}/net/not-started" ]]; then
+    flunk "TERM for ${TERM_FOR}: not sent, because this did not start within 30 seconds: $(paste -sd ',' "${JOB}/net/not-started")"
+    show_job
+    continue
+  fi
+  check "TERM for ${TERM_FOR}: the job fails in this step, and reports nothing" \
+    test "${FAILED}" == engines -a ! -e "${JOB}/artifact" -a ! -e "${JOB}/outputs" -a -e "${JOB}/net/busy"
+  if [[ "${TERM_FOR}" == engines* ]]; then
+    check "TERM for the shell alone: both stages still run (control)" test "$(processes 'verify\.sh (engines|sandbox)$' | wc -l)" -ge 2
+    # shellcheck disable=SC2046 # one process id in each word.
+    kill -TERM $(processes 'verify\.sh (engines|sandbox)$')
+  fi
+  check "TERM for ${TERM_FOR}: nothing is left running" gone
+  check "TERM for ${TERM_FOR}: the script of the sandbox got the signal" test -e "${JOB}/net/ended"
+done
 unset -f before_engines
 job clean "${T}/fix.none"
 before_results() { echo x > "${JOB}/verify/rt/verifix-verify/covered.json"; }
@@ -1072,6 +1224,29 @@ before_upload() { mkdir -p "${JOB}/artifact/77"; echo x > "${JOB}/artifact/77/ve
 run_job verify
 check "an artifact is never overwritten" test "${FAILED}" == upload -a "$(cat "${JOB}/artifact/77/verifix-results-1.json")" == x
 unset -f before_upload
+
+echo "# No case above changed the machine"
+# probe.py runs in the sandbox, and checks that sudo does not work there.
+# shellcheck disable=SC2046 # one path in each word.
+check "only the scripts of the sandbox and of the regression run use sudo" test \
+  "$(cd "${repo}" && grep -rlwI sudo $(sed -n '/^FILES=(/,/^)/p' runner-bundle/build.sh | sed '1d;$d') | sort | paste -sd ' ')" == \
+  "verify/regression/regression.sh verify/sandbox/probe.py verify/sandbox/sandbox.sh"
+check "the stand-ins do not" absent -wE 'sudo|systemd-run|systemctl' "${here}"/fixtures/verify/{sandbox,regression}-standin.sh
+stood_in=0
+real=""
+for dir in "${T}"/job*/verify/rt/verifix-runner/verify; do
+  for name in sandbox regression; do
+    if cmp -s "${dir}/${name}/${name}.sh" "${here}/fixtures/verify/${name}-standin.sh"; then
+      stood_in=$((stood_in + 1))
+    else
+      real+="${dir} "
+    fi
+  done
+done
+check "every job with a runner bundle had both stand-ins (${stood_in})" test -z "${real}" -a "${stood_in}" -ge 60
+check "no sandbox, no user for it, and the same kernel.core_pattern as before" test "$(machine)" == "$(cat "${T}/machine.before")"
+check "no step wrote to GITHUB_ENV or GITHUB_PATH" test -z "$(find "${T}"/job*/{verify,report}/files -type f -size +0 -print -quit)"
+check "each step had these files (control)" test "$(find "${T}"/job*/verify/files -name regression.env | wc -l)" -ge 20
 
 echo "# Report: the inputs and the outputs of verify"
 artifact_ok=(ARTIFACT_NAME=verifix-results-1.json ARTIFACT_ID=77 "ARTIFACT_DIGEST=${body_sha}" GITHUB_RUN_ATTEMPT=1)
@@ -1149,6 +1324,19 @@ body_refused() {
   if grep -qF VFXCANARY "${D}/log"; then flunk "report refuses $1: the log has text of the artifact"; return; fi
   expect_code "report refuses $1" "$2" "${D}/log" "${RC}"
 }
+# Without its last argument results.py writes null for the regression run. That is
+# refused, unless the job had a failure to report. The other tests start from the
+# same files with a result.
+mkdir "${T}/fx"
+for file in "${fx}"/*.json; do
+  if jq -e '.verify_status == "ok" and .regression == null' "${file}" > /dev/null; then
+    body_of "${file}"
+    body_refused "${file##*/} without a regression result" artifact_schema_invalid
+  fi
+  sed '/"verify_status":"ok"/s/"regression":null}$/"regression":{"status":"passed","passed":3,"failed":0,"skipped":1}}/' \
+    "${file}" > "${T}/fx/${file##*/}"
+done
+fx="${T}/fx"
 for file in "${fx}"/*.json; do
   body_of "${file}"
   want="$(jq -c --arg nonce "${nonce}" --arg digest "$(sha256sum "${file}" | cut -d ' ' -f 1)" '
@@ -1227,6 +1415,10 @@ for number in 2.0 2e0 0.2e1 20e-1; do raw "version ${number}" "s/\"version\":2,/
 for number in 4.0 4e0 -0 0 -4 4.5 2147483648 1e400 99999999999999999999 NaN true '"4"' null '[4]'; do
   raw "a line ${number}" "s/\"line\":[0-9]*/\"line\":${number}/"
 done
+for number in 1.0 1e0 10e-1 -0 -1 0.5 1000001 1e400 NaN true false '"1"' '[1]'; do
+  raw "a number of skipped tests ${number}" "s/\"skipped\":1}/\"skipped\":${number}}/"
+done
+raw "a key twice in the regression result" 's/"skipped":1}/"skipped":1,"skipped":1}/'
 
 # The schema: closed, with the relations between the fields.
 # bad <name> <jq program> [fixture]
@@ -1261,7 +1453,40 @@ bad "no bundle hash" '.bundle_sha256 = null'
 bad "no bundle hash after a refusal" '.bundle_sha256 = null' bundle-rejected.json
 bad "a bundle hash after a failed fetch" ".bundle_sha256 = \"${fx_sha}\"" bundle-fetch-failed.json
 bad "differential results" '.differential = {}'
-bad "regression results" '.regression = {}'
+# The regression run. The files above have each status once.
+bad "an empty regression result" '.regression = {}'
+bad "no regression result" '.regression = null'
+bad "a regression result as text" '.regression |= tostring'
+for file in bundle-fetch-failed bundle-rejected apply-failed; do
+  bad "a regression result after ${file}" '.regression = {status: "setup_error", passed: null, failed: null, skipped: null}' "${file}.json"
+done
+for change in 'del(.status)' 'del(.passed)' 'del(.failed)' 'del(.skipped)' '.message = "VFXCANARY"' '.status = "VFXCANARY"' '.status = "ok"' \
+  '.status = "Passed"' '.status += "\n"' '.status = null' '.status = ["passed"]' '.passed = 0' '.passed = null' '.passed = 1000001' \
+  '.failed = 1' '.failed = null'; do
+  bad "a passed run with ${change}" ".regression |= (${change})"
+done
+fine "a passed run with 1000000 tests, and an unknown number of skipped ones" '.regression |= (.passed = 1000000 | .skipped = null)'
+for change in '.failed = 0' '.failed = null' '.failed = 1000001' '.failed = 0.5' '.failed = "1"' '.passed = -1' \
+  '.passed = 1000001' '.skipped = 1000001'; do
+  bad "a failed run with ${change}" ".regression |= (${change})" regression-failed.json
+done
+fine "a failed run with 1000000 failed tests, and nothing else known" \
+  '.regression = {status: "failed", passed: null, failed: 1000000, skipped: null}'
+for name in passed failed skipped; do
+  bad "isolation_failed with a number of ${name} tests" ".regression.${name} = 0" regression-isolation-failed.json
+done
+for status in baseline_failed flaky setup_error timeout output_capped no_tests; do
+  fine "${status} without numbers" ".regression = {status: \"${status}\", passed: null, failed: null, skipped: null}"
+  for name in passed failed skipped; do
+    bad "${status} with 1000001 ${name} tests" ".regression = {status: \"${status}\", passed: 0, failed: 0, skipped: 0, ${name}: 1000001}"
+  done
+done
+# list <pattern> <file>: the words in quotes from the line with the pattern up to
+# the first closing bracket.
+list() { tr '\n' ' ' < "$2" | grep -oP "$1\\K[^]}]*" | grep -oE '"[a-z_]+"' | sort; }
+check "the statuses are those of results.py" test "$(list 'def regression_result:.*?status \| one_of\(\[' "${T}/report-body.sh")" == \
+  "$(list 'REGRESSION_STATUS = \{' "${repo}/verify/body/results.py")"
+check "there are nine of them" test "$(list 'REGRESSION_STATUS = \{' "${repo}/verify/body/results.py" | wc -l)" -eq 9
 # Engines.
 bad "one engine" '.engines |= .[:1]'
 bad "three engines" '.engines += [.engines[0]]'
