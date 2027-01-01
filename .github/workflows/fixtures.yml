@@ -32,11 +32,15 @@
 #                           script run from the extracted bundle with a stub
 #                           engine. Also the other scripts of the verify job:
 #                           the stage driver, the Opengrep script with a stub
-#                           engine, and the results file.
+#                           engine, the results file, and the tests of the sandbox
+#                           and the regression run that need no systemd.
 #   sandbox                 the sandbox for customer code (verify/sandbox/) on the
 #                           real machine, with values made up by the test: the
 #                           checks before an install, a failure for each fault,
-#                           and the limits. Not a required check yet.
+#                           and the limits. Then the regression run
+#                           (verify/regression/) in that sandbox: small projects
+#                           made by the test, and suites that attack the run. It
+#                           needs PyPI. Not a required check yet.
 #   runner-bundle           builds the bundle twice and compares it with the
 #                           committed SHA-256 (runner-bundle/SHA256).
 #   verify-e2e              the steps of verify.yml in order, with the published
@@ -176,7 +180,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,6 +189,9 @@ jobs:
 
       - name: The sandbox, its checks and its limits
         run: bash tests/sandbox.sh
+
+      - name: The regression run in the sandbox
+        run: bash tests/regression.sh
 
   runner-bundle:
     name: runner-bundle

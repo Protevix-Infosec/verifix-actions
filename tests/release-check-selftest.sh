@@ -121,7 +121,7 @@ fixtures=.github/workflows/fixtures.yml
 bandit=verify/bandit/bandit.sh
 extra="outside the expected commands"
 changed="an expected install or download command was changed"
-unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected"
+unknown="only verify.sh, limits.json, bandit/bandit.ini, bandit/bandit.sh, body/results.py, bundle/bundle.py, bundle/limits.json, opengrep/opengrep.sh, regression/junit.py, regression/regression.sh, sandbox/limits.json, sandbox/probe.py and sandbox/sandbox.sh are expected"
 # add <file> <command>: adds a line to the first run script of a workflow
 # that has "set -euo pipefail". Used inside the mutation programs.
 export ADD='add() { L="$2" perl -0pi -e "s/( +)set -euo pipefail\n/\$1set -euo pipefail\n\$1\$ENV{L}\n/" "$1"; }'
@@ -390,7 +390,7 @@ mutate "limits.json replaced by a link" "${unknown}" "mv verify/limits.json l.js
 mutate "a download word in limits.json" "${extra}" "echo '{\"curl\": 1}' > verify/limits.json"
 # Every other file under verify/ is read too, must be there and is no link.
 for f in verify/verify.sh verify/opengrep/opengrep.sh verify/bandit/bandit.ini verify/body/results.py verify/bundle/bundle.py \
-  verify/sandbox/limits.json verify/sandbox/probe.py verify/sandbox/sandbox.sh; do
+  verify/regression/junit.py verify/regression/regression.sh verify/sandbox/limits.json verify/sandbox/probe.py verify/sandbox/sandbox.sh; do
   mutate "an installer appended to ${f}" "${f}: pip, another installer" "echo 'pip install x' >> ${f}"
   mutate "a pipe into a shell appended to ${f}" "${f}: ${piped}" "echo 'cat x | sh' >> ${f}"
   mutate "no ${f}" "${unknown}" "rm ${f}"
@@ -432,14 +432,21 @@ for block in "${pip_check}" "${clean}"; do
 done
 mutate "a comment without a line end before the next file" "verify/body/results.py: pip, another installer" \
   "printf '# note' >> ${bandit}; sed -i '1s/^/import urllib.request\n/' verify/body/results.py"
-# The sandbox: its two scripts have expected lines of their own.
+# The sandbox and the regression run: three scripts have expected lines of their
+# own. One of them is the only install without hashes, and it is in the sandbox.
 probe=verify/sandbox/probe.py
 sandbox=verify/sandbox/sandbox.sh
+regression=verify/regression/regression.sh
 mutate "another file of the sandbox" "${unknown}" "echo 'x = 1' > verify/sandbox/helper.py"
+mutate "another file of the regression run" "${unknown}" "echo 'x = 1' > verify/regression/helper.py"
+install='/^exec .* -m pip install /'
+locks='/^  for name in poetry.lock /'
+tables='/ grep -q -a -E .*poetry/'
 stops='/^  as_root systemctl stop /'
 connects='/^from socket import /'
 token_form='/^ *rb"gh/'
-for block in "${probe} ${connects}" "${probe} ${token_form}" "${sandbox} ${stops}"; do
+for block in "${probe} ${connects}" "${probe} ${token_form}" "${sandbox} ${stops}" "${regression} ${install}" \
+  "${regression} ${locks}" "${regression} ${tables}"; do
   f="${block%% *}"
   block="${block#* }"
   other="${probe}"
@@ -707,13 +714,14 @@ rb="${job}.steps[$(at ${job} runner)].run"
 one_url="verify.yml runner: exactly one URL, the runner bundle of one release"
 vary "the runner bundle from another host" "${one_url}" "${rb} |= sub(\"https://github.com/\", \"https://example.com/\")"
 vary "the runner bundle of another repository" "${one_url}" "${rb} |= sub(\"Protevix-Infosec/\", \"someone/\")"
-vary "the runner bundle of two releases" "${one_url}" "${rb} |= sub(\"runner-0.1.0/\", \"runner-0.1.1/\")"
-vary "the runner bundle from a branch" "${one_url}" "${rb} |= sub(\"releases/download/runner-0.1.0\", \"raw/main\")"
+vary "the runner bundle of two releases" "${one_url}" "${rb} |= sub(\"runner-[0-9.]+/\", \"runner-99.0.0/\")"
+vary "the runner bundle from a branch" "${one_url}" "${rb} |= sub(\"releases/download/runner-[0-9.]+\", \"raw/main\")"
 vary "a second URL in the runner step" "${one_url}" "${rb} += \"x=https://github.com/x/y\\n\""
 vary "a second fetch in the runner step" "exactly one fetch_verified call" "${rb} += \"fetch_verified x y z w v\\n\""
 vary "a runner pin that is not a literal" "each fetch_verified call needs a literal URL and a literal SHA-256" \
-  "${rb} |= sub(\"\\\"329bd9c0[0-9a-f]*\\\"\", \"\\\"\${PIN}\\\"\")"
-vary "another runner pin" "the pin of the runner bundle must equal runner-bundle/SHA256" "${rb} |= sub(\"329bd9c0\", \"429bd9c0\")"
+  "${rb} |= sub(\"\\\"[0-9a-f]{64}\\\"\", \"\\\"\${PIN}\\\"\")"
+vary "another runner pin" "the pin of the runner bundle must equal runner-bundle/SHA256" \
+  "${rb} |= sub(\"\\\"[0-9a-f]{64}\\\"\", \"\\\"$(printf '%064d' 0)\\\"\")"
 vary "no hash check of the runner bundle" "fetch_verified must be the same function as in scan.yml" "${rb} |= sub(\"_hash_mismatch\", \"_x\")"
 vary "the runner bundle unpacked before its hash check" "verify.yml runner: the hash check must come before any chmod or tar" \
   "${rb} |= sub(\"RUNNER_MAX_BYTES=\", \"tar -xf x\\nRUNNER_MAX_BYTES=\")"
@@ -801,7 +809,7 @@ mutate "a new rules version passes" "" \
 mutate "a new Opengrep version passes" "" \
   "sed -i 's|download/v1\.33\.1/|download/v1.34.0/|; s|OPENGREP_VERSION=\"1\.33\.1\"|OPENGREP_VERSION=\"1.34.0\"|' ${both}"
 mutate "a new runner version passes" "" \
-  "sed -i 's|runner-0\.1\.0|runner-0.2.0|g; s|329bd9c0|429bd9c0|' ${verify} runner-bundle/SHA256"
+  "sed -i 's|runner-[0-9.]*[0-9]|runner-99.0.0|g; s|$(head -c 64 "${repo}/runner-bundle/SHA256")|$(printf '%064d' 0)|' ${verify} runner-bundle/SHA256"
 mutate "a version constant that is no literal" "scan.yml fetch: ${head}" \
   "sed -i 's|^\\( *RULES_VERIFIX_VERSION=\\).*|\\1\"\$(true)\"|' ${both}"
 # hash_first says what is missing.
@@ -1150,6 +1158,11 @@ mutate "the tests of verify.yml run in another job" "${one}" \
 mutate "a failure of the tests of verify.yml ignored" "${one}" \
   "sed -i 's/^        run: bash tests\/verify-workflow.sh\$/& || true/' ${fixtures}"
 mutate "the tests of verify.yml with an env" "${one}" "yq -i '(.jobs.unit.steps[] | ${vw}).env.X = \"1\"' ${fixtures}"
+two_scripts="fixtures.yml sandbox: ${own}"
+rg='select(.run == "bash tests/regression.sh")'
+mutate "the tests of the regression run not run" "${two_scripts}" "yq -i 'del(.jobs.sandbox.steps[] | ${rg})' ${fixtures}"
+mutate "a failure of the tests of the regression run ignored" "${two_scripts}" \
+  "yq -i '(.jobs.sandbox.steps[] | ${rg}).run += \" || true\"' ${fixtures}"
 # templates/ and regular files.
 template="templates/: only caller-verifix.yml is expected"
 tpl=templates/caller-verifix.yml

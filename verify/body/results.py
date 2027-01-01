@@ -1,8 +1,10 @@
 # Builds the results file of a verify job: the callback body of Verifix ADR-0035
 # section 4 without `nonce` and `artifact_digest`, which only the report job can
-# add. Not in use yet: no workflow calls it. verify/verify.sh runs it.
+# add. verify/verify.sh runs it.
 #
-#   python3 -I -B results.py <job id> <commit> <dispatched sha256> <state dir> <bundle> <out>
+#   python3 -I -B results.py <job id> <commit> <dispatched sha256> <state dir> <bundle> <out> [regression]
+#       With the last word, the body has the result of the regression run. Without
+#       it, `regression` is null, as if there were no such run.
 #
 #   python3 -I -B results.py covered <state dir>
 #       Exit 0 if <state dir>/covered.json is a list that a body can hold. No
@@ -41,6 +43,11 @@ MAX_COVERED = 4
 # Far above the largest valid engine document, and small enough to read at once.
 MAX_DOCUMENT_BYTES = 16777216
 MAX_INTEGER = 2147483647
+MAX_TESTS = 1000000
+REGRESSION_STATUS = {
+    "passed", "failed", "baseline_failed", "flaky", "isolation_failed", "setup_error", "timeout", "output_capped",
+    "no_tests",
+}
 
 FAILURE_CODES = {"bundle_fetch_failed", "bundle_rejected", "apply_failed"}
 # The codes that verify.sh may record when there was no run of bandit.sh: those
@@ -239,6 +246,24 @@ def read_bandit(state, covered):
     return status, {"error_code": code, "files": files, "skipped_count": count}
 
 
+def read_regression(state):
+    """The `regression` section (ADR-0036 section 2). Everything that is not a valid
+    result, or that Verifix would refuse, is a setup_error."""
+    try:
+        need(marker(state, "regression/exit") == "0")
+        document = read_json(os.path.join(state, "regression/result.json"))
+        need(has_keys(document, "status", "passed", "failed", "skipped"))
+        status, counts = document["status"], [document[name] for name in ("passed", "failed", "skipped")]
+        need(type(status) is str and status in REGRESSION_STATUS)
+        need(all(count is None or whole(count, 0, MAX_TESTS) for count in counts))
+        need(status != "isolation_failed" or counts == [None, None, None])
+        need(status != "passed" or (counts[1] == 0 and whole(counts[0], 1)))
+        need(status != "failed" or whole(counts[1], 1))
+        return {"status": status, **dict(zip(("passed", "failed", "skipped"), counts))}
+    except Exception:
+        return {"status": "setup_error", "passed": None, "failed": None, "skipped": None}
+
+
 def bundle_hash(path):
     """The SHA-256 of the bundle, or None if there is no file to read."""
     digest = hashlib.sha256()
@@ -251,7 +276,7 @@ def bundle_hash(path):
     return digest.hexdigest()
 
 
-def build(job, commit, dispatched, state, bundle):
+def build(job, commit, dispatched, state, bundle, with_regression):
     """The body, and one line of fixed words for the log."""
     failure, sha256 = "bundle_fetch_failed", bundle_hash(bundle)
     if sha256 == dispatched:
@@ -260,7 +285,7 @@ def build(job, commit, dispatched, state, bundle):
     if failure == "bundle_fetch_failed":
         sha256 = None
     opengrep = bandit = "not_run"
-    rescan = cross_engine = None
+    rescan = cross_engine = regression = None
     if failure is None:
         need(marker(state, "applied") == "ok")
         covered = read_covered(state)
@@ -269,6 +294,8 @@ def build(job, commit, dispatched, state, bundle):
         opengrep, rescan = read_opengrep(state, covered)
         if wanted == "bandit":
             bandit, cross_engine = read_bandit(state, covered)
+        if with_regression:
+            regression = read_regression(state)
     body = {
         "version": 2,
         "kind": "verify",
@@ -285,11 +312,12 @@ def build(job, commit, dispatched, state, bundle):
         "cross_engine": cross_engine,
         # No such step exists yet. null is never a pass.
         "differential": None,
-        "regression": None,
+        "regression": regression,
     }
     if failure is not None:
         return body, f"verify failed, {failure}"
-    return body, f"verify ok, opengrep {opengrep}, bandit {bandit}"
+    line = f"verify ok, opengrep {opengrep}, bandit {bandit}"
+    return body, line if regression is None else f"{line}, regression {regression['status']}"
 
 
 def write(path, data, line):
@@ -315,13 +343,13 @@ def main(args):
         except Exception:
             raise Fault("verify_state_invalid") from None
         return
-    if len(args) != 6 or not all(
+    if not (len(args) == 6 or args[6:] == ["regression"]) or not all(
         re.fullmatch(pattern, value) for pattern, value in zip(
             (r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", r"[0-9a-f]{40}", r"[0-9a-f]{64}"), args)
     ):
         raise Fault("verify_usage")
     try:
-        body, line = build(*args[:5])
+        body, line = build(*args[:5], len(args) == 7)
     except Exception:
         raise Fault("verify_state_invalid") from None
     data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"

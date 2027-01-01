@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of verify/verify.sh, the stages of a verify job, with stand-ins for the
 # Bandit install, for both engines and, where a case does not call "real", for
-# bundle.py. The rest is real: opengrep.sh, "bandit.sh run" and results.py. Needs
+# bundle.py. sandbox.sh and regression.sh are always stand-ins. The rest is real:
+# opengrep.sh, "bandit.sh run" and results.py. Needs
 # bash, git, jq, perl, coreutils, setsid, pkill and ps (procps) and
 # /usr/bin/python3; no network.
 # tests/verify-unit.sh runs this file.
@@ -63,9 +64,9 @@ time_left() {
   echo "${now%%.*}" > "${RT}/verifix-job-start"
   sed -i "s/^JOB_SECONDS=.*/JOB_SECONDS=$1/" "${V}/verify.sh"
 }
-# stage <name>: appends to the log. RC is the exit code.
+# stage <arguments>: appends to the log. RC is the exit code.
 stage() {
-  RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" VFX_PROBE_SECRET=x timeout 120 bash "${V}/verify.sh" "$1" >> "${D}/log" 2> "${D}/stderr.$1"
+  RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" VFX_PROBE_SECRET=x timeout 120 bash "${V}/verify.sh" "$@" >> "${D}/log" 2> "${D}/stderr.$1"
   RC=$?
 }
 # all: every stage, as a workflow would call them. CODES has the exit codes.
@@ -788,13 +789,220 @@ stage results
 CODES="000${RC}"
 body "apply killed before its first marker, and only results follows" '.failure_code == "apply_failed"'
 
+echo "# The sandbox and the regression run"
+export LANGUAGE_PROFILE=python-3.12
+null_result='{"status":"%s","passed":null,"failed":null,"skipped":null}'
+# with_sandbox [jq program]: a new job with stand-ins for sandbox.sh and
+# regression.sh. Each runs the commands of ${D}/<its first argument>.do, if there.
+with_sandbox() {
+  fresh "$@"
+  export D
+  # shellcheck disable=SC2016 # the variables of the stand-ins.
+  printf '#!/bin/bash\necho "$1" >> "${D}/sandbox.calls"\nif [[ -e "${D}/$1.do" ]]; then source "${D}/$1.do"; fi\necho "verifix: sandbox $1 passed"\n' \
+    > "${V}/sandbox/sandbox.sh"
+  # shellcheck disable=SC2016 # the variables of the stand-ins.
+  printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "${D}/regression.argv"\nif [[ -e "${D}/run.do" ]]; then source "${D}/run.do"; fi\necho %q > "$5"\n' \
+    '{"status":"passed","passed":3,"failed":0,"skipped":1}' > "${V}/regression/regression.sh"
+}
+# limit_left <seconds>: the whole time of the job, and it starts now.
+limit_left() {
+  time_left 1200
+  sed -i "s/^JOB_LIMIT_S=.*/JOB_LIMIT_S=$1/" "${V}/verify.sh"
+}
+# whole: every stage, with the two new ones.
+whole() {
+  local name
+  CODES=""
+  for name in check apply sandbox engines regression "results regression"; do
+    # shellcheck disable=SC2086 # two words.
+    stage ${name}
+    CODES+="${RC}"
+  done
+  CODES="${CODES/#00/}"
+}
+status_is() { printf '%s and .regression == %s' "$(statuses ok ok)" "$(printf "${null_result}" "$1")"; }
+with_sandbox
+whole
+body "regression" "$(statuses ok ok) and .regression == {status: \"passed\", passed: 3, failed: 0, skipped: 1}"
+check "regression: sandbox.sh is called for setup and probe" test "$(paste -sd ' ' "${D}/sandbox.calls")" == "setup probe"
+read -r start_time < "${RT}/verifix-job-start"
+check "regression: the arguments of regression.sh" test "$(head -n 5 "${D}/regression.argv" | paste -sd ' ')" == \
+  "${WS}/original ${WS}/patched ${S}/covered.json python-3.12 ${S}/regression/result.json"
+check "regression: the end is 1,320 seconds after the start" test "$(($(tail -n 1 "${D}/regression.argv") - start_time))" -eq 1320
+check "regression: the log" test "$(grep -E 'sandbox|regression' "${D}/log")" == \
+  $'verifix: sandbox ready\nverifix: verify ok, opengrep ok, bandit ok, regression passed'
+stage results
+CODES="000${RC}"
+body "plain results writes null, whatever the regression run gave" "$(statuses ok ok) and .regression == null"
+stage regression
+fault_line="$(tail -n 1 "${D}/log")"
+check "regression twice: refused" test "${RC}:${fault_line}" == "1:::error::verifix: verify_state_invalid"
+stage sandbox
+check "sandbox twice: refused, and nothing is called again" test "${RC}:$(tail -n 1 "${D}/log"):$(wc -l < "${D}/sandbox.calls")" == \
+  "1:::error::verifix: verify_state_invalid:2"
+
+# sandbox_ends <name> <status> <step> <commands>: that step ends like this, and
+# regression.sh does not start.
+sandbox_ends() {
+  with_sandbox
+  if [[ -n "${LEFT:-}" ]]; then limit_left "${LEFT}"; fi
+  echo "$4" > "${D}/$3.do"
+  whole
+  body "sandbox: $1" "$(status_is "$2")"
+  check "sandbox: $1: regression.sh does not start" test ! -e "${D}/regression.argv"
+}
+says_isolation='echo "::error::verifix: isolation_failed"; exit 1'
+for step in setup probe; do
+  sandbox_ends "${step} fails a check" isolation_failed "${step}" "echo 'verifix: sandbox check failed: address_lists'; ${says_isolation}"
+  check "sandbox: ${step} fails a check: the log has its name" grep -qxF "verifix: sandbox check failed: address_lists" "${D}/log"
+  sandbox_ends "${step} says only the result" isolation_failed "${step}" "${says_isolation}"
+  sandbox_ends "${step} says setup_error" setup_error "${step}" 'echo "::error::verifix: setup_error"; exit 1'
+  sandbox_ends "${step} ends without a word" setup_error "${step}" 'echo VFXCANARY; exit 1'
+  sandbox_ends "${step} says it, but was killed" setup_error "${step}" 'echo "::error::verifix: isolation_failed"; kill -KILL $$'
+  sandbox_ends "${step} says more after it" setup_error "${step}" 'echo "::error::verifix: isolation_failed"; echo x; exit 1'
+done
+# When it is stopped, the real one says isolation_failed too.
+stopped='trap "echo ::error::verifix: isolation_failed; exit 1" TERM; sleep 30 & wait'
+LEFT=396 sandbox_ends "the probe takes too long" timeout probe "${stopped}"
+LEFT=396 sandbox_ends "the probe takes too long, after a failed check" isolation_failed probe \
+  "echo 'verifix: sandbox check failed: item_visible'; ${stopped}"
+LEFT=396 sandbox_ends "the probe takes too long, and then ends with 0" timeout probe 'trap "exit 0" TERM; sleep 30 & wait'
+check "sandbox: the probe takes too long, and then ends with 0: it is not ready" grep -qxF \
+  "::warning::verifix: sandbox not ready, timeout" "${D}/log"
+LEFT=390 sandbox_ends "no time for an install" timeout probe ":"
+check "sandbox: no time for an install: sandbox.sh is not called" test ! -e "${D}/sandbox.calls"
+with_sandbox
+rm "${V}/sandbox/limits.json"
+whole
+body "sandbox: no limits.json" "$(status_is timeout)"
+with_sandbox
+stage check
+stage apply
+stage regression
+stage results regression
+CODES="000${RC}"
+body "regression without the stage sandbox" "$(statuses error error) and .regression.status == \"setup_error\""
+with_sandbox
+echo ': > "${D}/busy"; sleep 60' > "${D}/probe.do"
+stage check
+stage apply
+kill_in sandbox "${D}/busy"
+CODES=""
+for name in engines regression; do stage "${name}"; CODES+="${RC}"; done
+stage results regression
+CODES="0${CODES}${RC}"
+body "sandbox killed" "$(status_is setup_error)"
+
+# run_ends <name> <status> <commands of regression.sh>
+run_ends() {
+  with_sandbox
+  echo "$3" > "${D}/run.do"
+  whole
+  body "regression.sh: $1" "$(status_is "$2")"
+}
+run_ends "fails" setup_error 'echo x > "$5"; exit 1'
+run_ends "writes a good result and fails" setup_error 'echo "{\"status\":\"passed\",\"passed\":3,\"failed\":0,\"skipped\":1}" > "$5"; exit 1'
+run_ends "is killed" setup_error 'kill -KILL $$'
+run_ends "writes something else" setup_error 'echo x > "$5"; exit 0'
+run_ends "writes nothing" setup_error 'exit 0'
+with_sandbox
+echo 'sleep 60' > "${D}/run.do"
+CODES=""
+for name in check apply sandbox engines; do stage "${name}"; done
+sed -i 's/^REGRESSION_END_S=.*/REGRESSION_END_S=1315/' "${V}/verify.sh"
+time_left 1200
+stage regression
+CODES="00${RC}"
+stage results regression
+CODES+="${RC}"
+body "regression.sh takes longer than the job has" "$(status_is setup_error)"
+# The time is over when the engines have ended.
+with_sandbox
+CODES=""
+for name in check apply sandbox engines; do stage "${name}"; done
+limit_left 389
+stage regression
+stage results regression
+CODES="000${RC}"
+body "too little time for an install after the engines" "$(status_is timeout)"
+check "too little time for an install after the engines: regression.sh does not start" test ! -e "${D}/regression.argv"
+# Exactly the time for it, with a clock that stands still.
+with_sandbox
+for name in check apply sandbox engines; do stage "${name}"; done
+sed -i 's/^time_before_install() {/seconds_left() { echo 390; }\n&/' "${V}/verify.sh"
+stage regression
+stage results regression
+CODES="000${RC}"
+body "exactly enough time for an install after the engines" "$(statuses ok ok) and .regression.status == \"passed\""
+# The stage sandbox can run at the same time as engines: neither ends the other or
+# removes its files.
+with_sandbox
+echo 'sleep 3' > "${D}/probe.do"
+stage check
+stage apply
+touch "${RT}/verifix-opengrep.other" "${RT}/verifix-regression.other"
+RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" sandbox >> "${D}/log" 2> "${D}/stderr.sandbox" &
+pid=$!
+wait "${pid}"
+check "sandbox: it does not remove private files of the engines" test "$?" -eq 0 -a -e "${RT}/verifix-opengrep.other"
+stage engines
+check "engines: they do not remove private files of the regression run" test -e "${RT}/verifix-regression.other"
+stage regression
+check "regression: it removes what regression.sh could not" test ! -e "${RT}/verifix-regression.other"
+with_sandbox
+echo 'sleep 3' > "${D}/probe.do"
+stage check
+stage apply
+RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" sandbox >> "${D}/log" 2> "${D}/stderr.sandbox" &
+pid=$!
+stage engines
+CODES="0${RC}"
+wait "${pid}"
+CODES+="$?"
+stage regression
+stage results regression
+CODES+="${RC}"
+body "sandbox beside engines" "$(statuses ok ok) and .regression.status == \"passed\""
+# A bundle that is refused: nothing starts.
+with_sandbox '.check = 10'
+whole
+body "a refused bundle" '.failure_code == "bundle_rejected" and .regression == null'
+check "a refused bundle: neither script starts" test ! -e "${D}/sandbox.calls" -a ! -e "${D}/regression.argv"
+# SIGTERM for the driver alone.
+for name in sandbox regression; do
+  with_sandbox
+  # shellcheck disable=SC2016 # the variables of the stand-ins.
+  echo 'trap ": > \"${D}/ended\"; exit 1" TERM; : > "${D}/busy"; sleep 60 & wait' > "${D}/run.do"
+  if [[ "${name}" == sandbox ]]; then mv "${D}/run.do" "${D}/probe.do"; fi
+  stage check
+  stage apply
+  if [[ "${name}" == regression ]]; then stage sandbox; fi
+  RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" "${name}" >> "${D}/log" 2> /dev/null &
+  pid=$!
+  for _ in $(seq 1 100); do [[ ! -e "${D}/busy" ]] || break; sleep 0.1; done
+  kill -TERM "${pid}"
+  wait "${pid}"
+  check "SIGTERM during ${name}: 143, and the script got the signal" test "$?" -eq 143 -a -e "${D}/ended"
+  all_ended "SIGTERM during ${name}"
+  stage results regression
+  check "SIGTERM during ${name}: setup_error" jq -e '.regression.status == "setup_error"' "${OUT}"
+done
+for profile in "" python-3.13 "python-3.12 "; do
+  with_sandbox
+  LANGUAGE_PROFILE="${profile}" stage regression
+  check "language profile '${profile}': refused" test "${RC}:$(tail -n 1 "${D}/log")" == "1:::error::verifix: verify_usage"
+done
+check "the job has 22 minutes, and the regression run ends 60 seconds before" test \
+  "$(value JOB_LIMIT_S) $(value REGRESSION_END_S)" == "1320 60"
+export -n D
+
 echo "# Faults of the driver: exit 1, and no results file"
 # fault <name> <code>: the last stage failed with exactly this line.
 fault() {
   check "$1: $2, and no results file" test "${RC}:$(tail -n 1 "${D}/log"):$(ls "${RT}/verifix-out" 2> /dev/null | wc -l)" \
     == "1:::error::verifix: $2:0"
 }
-for args in "" "scan" "check x" "main" "--help"; do
+for args in "" "scan" "check x" "main" "--help" "results x" "results regression x" "sandbox x" "regression x"; do
   fresh
   # shellcheck disable=SC2086
   RUNNER_TEMP="${RT}" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" ${args} >> "${D}/log" 2>&1
@@ -812,7 +1020,7 @@ fresh
 RUNNER_TEMP="${WS}/original" GITHUB_WORKSPACE="${WS}" bash "${V}/verify.sh" check >> "${D}/log" 2>&1
 RC=$?
 fault "RUNNER_TEMP inside the workspace" verify_usage
-for name in apply engines results; do
+for name in apply sandbox engines regression results; do
   fresh
   stage "${name}"
   fault "${name} before check" verify_state_invalid

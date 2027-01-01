@@ -7,5 +7,10 @@
   "shm_bytes": 67108864,
   "search_seconds": 240,
   "checks_seconds": 60,
-  "stop_seconds": 5
+  "stop_seconds": 5,
+  "install_seconds": 300,
+  "run_seconds": 200,
+  "spare_seconds": 90,
+  "output_bytes": 1048576,
+  "junit_bytes": 8388608
 }

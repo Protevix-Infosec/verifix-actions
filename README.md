@@ -80,24 +80,47 @@ Both commands take an optional last argument, a number of seconds, for a job wit
 
 These scripts are the stages of the verify job of Verifix ADR-0035. Only `verify.yml` runs them, from the runner bundle (see below). The edit format of the fix bundle is that of Verifix ADR-0036 section 6 (accepted).
 
-- `verify/verify.sh check|apply|engines|results` runs the stages of the job. A refused bundle, a failed apply or a failed engine does not fail the job: the stage ends normally and the results file says what happened. All engines share one deadline, 20 minutes after the start of the job. An engine that has no time left is reported as a timeout. A script that reaches its outer limit has no result, which is an error.
+- `verify/verify.sh check|apply|sandbox|engines|regression|results` runs the stages of the job. `verify.yml` does not call `sandbox` and `regression` yet (see below). A refused bundle, a failed apply or a failed engine does not fail the job: the stage ends normally and the results file says what happened. All engines share one deadline, 20 minutes after the start of the job. An engine that has no time left is reported as a timeout. A script that reaches its outer limit has no result, which is an error.
 - `verify/bundle/bundle.py check|apply` checks a fix bundle and makes the patched tree. The patched tree is a copy of the checkout without `.git`, with the edits; the checkout itself is only read. A bundle that breaks a rule is refused (`bundle_rejected`). So is a fix whose source file is missing, is a symlink, is over 1,000,000 bytes, or is not byte for byte the version that the bundle names (`apply_failed`). Only existing `.py` files can be changed, and never `conftest.py`, `setup.py`, `noxfile.py`, `sitecustomize.py`, `usercustomize.py`, a `.py` file named like a tool configuration (`vitest.config.py`, for example) or whose name starts with `Dockerfile`, or anything under `.github/`, `.circleci/` or a directory named `sitecustomize` or `usercustomize`. Upper and lower case make no difference. The refused names that no accepted ADR has, and the limits of the tree and of a source file, follow Verifix ADR-0041 (accepted). The patched tree appears only when it is complete. `verify/bundle/limits.json` holds the limits, and `tests/fixtures/verify/vector/` one example with its exact result.
 - `verify/opengrep/opengrep.sh <target> <covered.json> <out.json> <seconds>` scans the patched tree with Opengrep. Its checks and engine arguments are a byte copy of the scan step in `scan.yml`, and a test fails if the two differ. A covered file counts as scanned only if Opengrep lists it among the files it scanned. Every covered file that Opengrep scans as Python (`.py`, `.pyi` and executable Python scripts) must be UTF-8 and parse with the Python 3 of the runner. Otherwise Opengrep does not run. The scan is then reported as `incomplete` if a file does not pass, its check crashes or reaches its own limit, or the check cannot run (Python is missing, or a limit cannot be set). It is `timeout` if no time is left, and `error` after a fault of the script itself, such as a list of files that is cut short.
-- `verify/body/results.py` builds the results file: the callback body of ADR-0035 §4 without the two fields that only the report job can add. A document of an engine that is missing, cut off, contradictory or not exactly as expected is an error in that file, never a pass. `differential` and `regression` are always `null`, because no such step exists. `tests/fixtures/verify/results/` has the exact file for every state and every Bandit code.
+- `verify/body/results.py` builds the results file: the callback body of ADR-0035 §4 without the two fields that only the report job can add. A document of an engine that is missing, cut off, contradictory or not exactly as expected is an error in that file, never a pass. `differential` is always `null`, because no such step exists. `regression` is `null` too, unless `verify.sh results regression` asks for it. `tests/fixtures/verify/results/` has the exact file for every state and every Bandit code.
 
 The results file holds the paths of the covered files, rule and check ids, CWE numbers, line numbers and one count. It has no source text, engine message or name of any other file. The log has fixed codes and counts, and the names of skipped files as described above.
 
+### Regression run
+
+`verify/regression/` and `verify/sandbox/` are for the regression run of a later release. **`verify.yml` does not call it yet, so verify jobs run no customer code.** The design is Verifix ADR-0036 and ADR-0044.
+
+`verify/regression/regression.sh` installs the dependencies of the repository once, on a copy of the patched tree, and runs its tests with pytest at most three times: on the patched tree, on the original one if the first run was red, and on the patched tree again if the second one was green. The install and each run start in the sandbox described below, each with a new copy of its tree. After the install the virtual environment belongs to root and cannot be written in the sandbox. The result is one object with a status and the numbers of passed, failed and skipped tests of the first run:
+
+| Status | When |
+| --- | --- |
+| `passed` | The first run ended with 0, and its JUnit file is valid, shows no failure and at least one passed test |
+| `failed` | Red, green, red, and the same test failed, passed and failed |
+| `baseline_failed` | The original tree was red too |
+| `flaky` | The third run was green, or no test failed, passed and failed |
+| `no_tests` | pytest found no test, or all were skipped |
+| `timeout` | The install (300 seconds) or a run (200 seconds) took too long, or there was too little time left to start it |
+| `output_capped` | A run printed over 1 MiB, or its JUnit file is over 8 MiB |
+| `isolation_failed` | A check of the sandbox failed before the install, or its sandbox did not start |
+| `setup_error` | Everything else, such as a failed install, too much memory, or a result that is not clear |
+
+- The repository must have a `requirements.txt` in its root folder. It is installed with `requirements-dev.txt`, `requirements-test.txt` and `requirements-tests.txt`, if they exist, in one call of pip. pytest must be among them. A repository that uses Poetry or uv is a `setup_error`. Python comes from the tool cache of the machine, in the version of the language profile.
+- If the install put a copy of a patched file into the virtual environment, the tests could use that copy, so this is a `setup_error`. This holds for a copy of a patched file, and can also hold for an older version of it. A package installed with `-e .` has no such copy.
+- `verify/regression/junit.py` reads the JUnit files with the Python of the system, outside the sandbox and without rights. It refuses a file with a document type or an entity. It takes only the counts and, to compare runs, the names and results of the tests.
+- No output, name or text of the repository is in the log or in the result.
+
 ### Sandbox for customer code
 
-`verify/sandbox/` prepares the regression run of a later release. **No workflow and no other script calls it, and its three files are not in the runner bundle.** Verify jobs run no customer code. The design is Verifix ADR-0036 section 5 and ADR-0044 (both accepted).
+Only the regression run uses the sandbox. `verify/verify.sh sandbox` sets it up and runs its probe.
 
-- `verify/sandbox/sandbox.sh setup|probe|recheck|run|result` starts commands with `systemd-run`, as a user without rights, in a file system that starts empty. `run` refuses every command until root has recorded a finished `setup`, a pass of `probe` and then of `recheck`, and only while the disk image is mounted. All three start their process with the same function and the same settings.
+- `verify/sandbox/sandbox.sh setup|probe|recheck|run|result` starts commands with `systemd-run`, as a user without rights, in a file system that starts empty. `run` refuses every command until root has recorded a finished `setup`, a pass of `probe` and then of `recheck`, and only while the disk image is mounted and `kernel.core_pattern` has the value that `setup` gave it. All three start their process with the same function and the same settings.
 - `verify/sandbox/probe.py` makes the five checks of ADR-0036 section 5, inside the sandbox, and their controls outside. Before it gets its input, root reads the blocked and the allowed addresses back from the running sandbox. Both lists must be exact. Before the first command, every failed check, missing control or unexpected end gives `isolation_failed`, and nothing is installed. Once a command has run in the sandbox, a failure gives `setup_error`, because the command could have caused it. If the script itself is killed with `KILL`, it prints no code, but it does not exit with 0. The log has only fixed codes and counts.
-- `verify/sandbox/limits.json` holds the limits: memory, processes, the disk image, `/tmp`, `/var/tmp`, `/dev/shm`, and the seconds for the search, the other checks and a stop.
+- `verify/sandbox/limits.json` holds the limits: memory, processes, the disk image, `/tmp`, `/var/tmp`, `/dev/shm`, and the seconds for the search, the other checks and a stop. It also holds those of the regression run: the seconds for the install and for each run, the time of the job that must stay free, and the sizes of the output and of the JUnit file.
 
 ### Runner bundle
 
-A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the nine files a verify job needs into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. The bundle is published as the asset `verifix-runner-<version>.tar` of this repository's `runner-<version>` release. `verify.yml` downloads it and checks the SHA-256 pin baked into the workflow, which must equal `runner-bundle/SHA256`. `docs/RELEASING.md` says how to publish one.
+A reusable workflow does not bring the other files of its repository along. `runner-bundle/build.sh <out.tar>` therefore packs the fourteen files a verify job needs into one plain tar, with their layout: `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/regression/regression.sh`, `verify/regression/junit.py`, `verify/sandbox/sandbox.sh`, `verify/sandbox/probe.py`, `verify/sandbox/limits.json`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt`. The same files always give the same bytes, and `runner-bundle/SHA256` holds the expected hash. The bundle is published as the asset `verifix-runner-<version>.tar` of this repository's `runner-<version>` release. `verify.yml` downloads it and checks the SHA-256 pin baked into the workflow, which must equal `runner-bundle/SHA256`. `docs/RELEASING.md` says how to publish one.
 
 ## Verify workflow
 
@@ -194,7 +217,7 @@ To withdraw a release, remove its allow-list entry, update the Verifix checkout 
 - a real Opengrep scan of `tests/fixtures/repo`, also with `verify/opengrep/opengrep.sh`;
 - a self-test that most release-check rules, not all, reject a mutated copy of the repository.
 
-It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the other scripts of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256. `sandbox` tests `verify/sandbox/` with the `systemd` of the real machine and values made up by the test; `verify-unit` runs its tests that need no `systemd`.
+It also tests the Bandit script (`bandit-unit`, `bandit-install`, `bandit-e2e`) and the runner bundle: `verify-unit` checks what is in it, runs the Bandit script from it with a stub engine and tests the other scripts of the verify job with stubs, and `runner-bundle` builds it twice and compares it with the committed SHA-256. `sandbox` tests `verify/sandbox/` and `verify/regression/` with the `systemd` of the real machine, values made up by the test, small projects and suites that attack the run; `verify-unit` runs their tests that need no `systemd`.
 
 **release-check is a guard against mistakes, not the security control.** A pull request can change `release-check.yml` itself. The controls are:
 
@@ -224,7 +247,8 @@ Required repository settings:
 - `verify/limits.json`: the limits on the files Bandit skips.
 - `verify/bandit/`: the Bandit script and its ini. `tests/bandit-unit.sh`, `tests/bandit-install.sh` and `tests/bandit-e2e.sh` test it.
 - `verify/verify.sh`, `verify/bundle/`, `verify/opengrep/opengrep.sh` and `verify/body/results.py`: the stages of a verify job, its fix bundle, its Opengrep scan and its results file. `tests/verify-driver.sh`, `tests/verify-bundle.sh`, `tests/verify-opengrep.sh` and `tests/verify-results.sh` test them; `tests/verify-unit.sh` runs all four.
-- `verify/sandbox/`: the sandbox for customer code, its probe and its limits. Not in use yet. `tests/sandbox-unit.sh`, which `tests/verify-unit.sh` runs, and `tests/sandbox.sh` test it.
+- `verify/regression/`: the regression run and its reader of JUnit files. `verify.yml` does not call it yet. `tests/regression-unit.sh`, which `tests/verify-unit.sh` runs, and `tests/regression.sh` test it.
+- `verify/sandbox/`: the sandbox for customer code, its probe and its limits. Only the regression run uses it. `tests/sandbox-unit.sh`, which `tests/verify-unit.sh` runs, and `tests/sandbox.sh` test it.
 - `requirements/`: the hash-locked Bandit requirements and the script that generates them.
 - `runner-bundle/build.sh`: builds the runner bundle. `tests/verify-unit.sh` tests it.
 - `runner-bundle/SHA256`: the hash the bundle must have. `tests/runner-bundle.sh` checks it.

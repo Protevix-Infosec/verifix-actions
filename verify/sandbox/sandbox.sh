@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The sandbox for customer code in a verify job, and the checks that must pass
 # before anything else starts in it (Verifix ADR-0036 section 5 and ADR-0044).
-# Dormant: no workflow and no other script calls it yet.
+# verify/verify.sh and verify/regression/regression.sh call it. No workflow calls
+# those stages yet.
 #
-#   sandbox.sh setup     once: the user, the disk image and the empty file system,
-#                        and stops the services that listen on abstract sockets
+#   sandbox.sh setup     once: the user, the disk image and the empty file system.
+#                        Stops the services that listen on abstract sockets, and
+#                        sets kernel.core_pattern to "core"
 #   sandbox.sh probe     all five checks. Can run beside the engines
 #   sandbox.sh recheck   all checks but the search, directly before the install
 #   sandbox.sh run <name> <seconds> <command...>
@@ -48,6 +50,7 @@ set -euo pipefail
 W=/srv/vfx
 LOG_ROOT=/home/runner/actions-runner
 TOOL_CACHE=/opt/hostedtoolcache/Python
+CORE_PATTERN=/proc/sys/kernel/core_pattern
 IP_DENY="127.0.0.0/8 169.254.0.0/16 168.63.129.16 fd00:ec2::254"
 IP_ALLOW="127.0.0.1 127.0.0.53 127.0.0.54"
 # The same two lists as systemd shows them, sorted. They are written out here, so
@@ -55,6 +58,8 @@ IP_ALLOW="127.0.0.1 127.0.0.53 127.0.0.54"
 SHOWN_DENY="127.0.0.0/8 168.63.129.16/32 169.254.0.0/16 fd00:ec2::254/128"
 SHOWN_ALLOW="127.0.0.1/32 127.0.0.53/32 127.0.0.54/32"
 LIMIT_NAMES="memory_bytes tasks disk_bytes tmp_bytes var_tmp_bytes shm_bytes search_seconds checks_seconds stop_seconds"
+# These are in the same file and are read by verify/regression/regression.sh.
+OTHER_LIMIT_NAMES="install_seconds run_seconds spare_seconds output_bytes junit_bytes"
 memory_bytes="" tasks="" disk_bytes="" tmp_bytes="" var_tmp_bytes="" shm_bytes=""
 search_seconds="" checks_seconds="" stop_seconds=""
 
@@ -97,12 +102,12 @@ stopped() {
 }
 
 # read_limits <file>: sets the variables named in LIMIT_NAMES. The file must have
-# exactly these keys, with whole numbers from 1.
+# exactly the keys of both lists, with whole numbers from 1.
 read_limits() {
   local values
   [[ -f "$1" && ! -L "$1" ]] || return 1
-  values="$(jq -r -s --arg names "${LIMIT_NAMES}" '($names | split(" ")) as $names
-    | if length == 1 and (.[0] | type) == "object" and (.[0] | keys) == ($names | sort)
+  values="$(jq -r -s --arg names "${LIMIT_NAMES}" --arg others "${OTHER_LIMIT_NAMES}" '($names | split(" ")) as $names
+    | if length == 1 and (.[0] | type) == "object" and (.[0] | keys) == ($names + ($others | split(" ")) | sort)
         and all(.[0][]; type == "number" and . >= 1 and . <= 1000000000000 and floor == .)
       then [.[0][$names[]]] | map(tostring) | join(" ") else empty end' "$1" 2> /dev/null)" || return 1
   [[ "${values}" =~ ^[0-9]+(\ [0-9]+){8}$ ]] || return 1
@@ -132,8 +137,13 @@ disk_mounted() {
     && "$(as_root stat -c %Hd:%Ld "${W}/run")" == "${image#* }" ]]
 }
 
-# set_up: root has recorded that setup came to its end, and the disk is still there.
-set_up() { as_root test -f "${W}/state/ready" && disk_mounted; }
+# core_set: kernel.core_pattern has exactly the value of setup. set_core sets it.
+core_set() { [[ "$(cat "${CORE_PATTERN}" 2> /dev/null)" == "core" ]]; }
+set_core() { echo core | as_root tee "${CORE_PATTERN}" > /dev/null && core_set; }
+
+# set_up: root has recorded that setup came to its end, and the disk and the value
+# are still there.
+set_up() { as_root test -f "${W}/state/ready" && disk_mounted && core_set; }
 
 # gate_open: root has also recorded that all checks have passed.
 gate_open() { set_up && as_root test -f "${W}/state/searched" && as_root test -f "${W}/state/passed"; }
@@ -224,6 +234,13 @@ forget() { as_root rm -f -- "${W}/res/$1" "${W}/res/$1.started" "${W}/res/$1.sto
 has_started() { as_root test -f "${W}/res/$1.started"; }
 result_of() { as_root cat -- "${W}/res/$1"; }
 
+# start_probe <seconds> <arguments...>: with a note when it is over, so that feed
+# does not wait for a sandbox that could not start.
+start_probe() {
+  start probe "$@" || true
+  as_root touch -- "${W}/res/probe.stopped"
+}
+
 # shown_list <property> <text>: the entries that systemd shows, sorted.
 shown_list() { sed -n "s/^$1=//p" <<< "$2" | tr ' ' '\n' | LC_ALL=C sort | paste -s -d ' '; }
 
@@ -248,8 +265,8 @@ feed() {
   for ((try = 0; try < 300; try++)); do
     active="$(as_root systemctl show vfx-probe.service --property=ActiveState --value)" || active=""
     if [[ "${active}" == "active" ]]; then break; fi
-    # It has ended already.
-    if as_root test -e "${W}/res/probe"; then return 3; fi
+    # It has ended already, or could not start.
+    if as_root test -e "${W}/res/probe" || as_root test -e "${W}/res/probe.stopped"; then return 3; fi
     sleep 0.1
   done
   [[ "${active}" == "active" ]] || return 3
@@ -368,7 +385,7 @@ isolate() {
   running=probe
   # The last line is the exit code of feed.
   if IFS= read -r -d '' output \
-    < <(set +e; feed "${mode}" | start probe "${seconds}" "${arguments[@]}"; echo "${PIPESTATUS[0]}"); then
+    < <(set +e; feed "${mode}" | start_probe "${seconds}" "${arguments[@]}"; echo "${PIPESTATUS[0]}"); then
     # The probe may still run, and the next one could not start.
     as_root systemctl stop vfx-probe.service || true
     fault probe_output
@@ -406,6 +423,7 @@ do_setup() {
   fresh_work || fault work_folder
   # A machine may lack some of them. The probe notices one that still listens.
   as_root systemctl stop multipathd.socket multipathd.service iscsid.socket iscsid.service ssh.socket ssh.service || true
+  set_core || fault core_pattern
   # The last step. Without it, nothing starts in the sandbox.
   record ready
 }

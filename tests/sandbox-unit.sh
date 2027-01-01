@@ -4,7 +4,7 @@
 # prints, the limits file, the comparison of the address lists, the judgement of
 # the probe's output, the order of the steps, signals and the gate.
 # tests/sandbox.sh tests the sandbox itself. tests/verify-unit.sh runs this file.
-# Needs bash, jq, coreutils and /usr/bin/python3, and a user other than root.
+# Needs bash, jq, coreutils, ps and /usr/bin/python3, and a user other than root.
 #
 # Usage: bash tests/sandbox-unit.sh   (from the repository root)
 set -uo pipefail
@@ -272,7 +272,11 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
         server.bind(f"\0vfxtest-{kind.name}-{os.getpid()}")
         if kind != socket.SOCK_DGRAM:
             server.listen()
-        case(f"a Unix socket of the kind {kind.name}", probe.reaches(f"\0vfxtest-{kind.name}-{os.getpid()}".encode()) and probe.unix_sockets() == {"unix_socket"})
+        # Only the socket of this case: any other one of the machine would also count.
+        name = f"\0vfxtest-{kind.name}-{os.getpid()}".encode()
+        listed = name in probe.socket_names()
+        with mock.patch.object(probe, "socket_names", lambda: {name}):
+            case(f"a Unix socket of the kind {kind.name}", listed and probe.reaches(name) and probe.unix_sockets() == {"unix_socket"})
 with mock.patch.object(probe, "socket_names", set):
     case("no Unix socket is listed", probe.unix_sockets() == {"socket_list"})
 
@@ -471,8 +475,10 @@ split_step "${box}/sandbox.sh" "${T}/functions.sh" "${T}/main.sh" || exit 1
 # in_wrapper <commands>: runs them after the functions of the script.
 in_wrapper() {
   # shellcheck disable=SC2016 # the variables are for the inner shell.
-  bash -c 'source "$1"; W="$2"; sudo() { if [[ "$1" == "-n" ]]; then shift; fi; "$@"; }; eval "$3"' _ "${T}/functions.sh" "${T}/vfx" "$1" 2> /dev/null
+  bash -c 'source "$1"; W="$2"; CORE_PATTERN="$2.core"; sudo() { if [[ "$1" == "-n" ]]; then shift; fi; "$@"; }; eval "$3"' \
+    _ "${T}/functions.sh" "${T}/vfx" "$1" 2> /dev/null
 }
+echo core > "${T}/vfx.core"
 mkdir -p "${T}/vfx/state" "${T}/vfx/res" "${T}/vfx/bin"
 
 limits() { in_wrapper "read_limits '$1' && echo \"\${memory_bytes} \${tasks} \${disk_bytes} \${tmp_bytes} \${var_tmp_bytes} \${shm_bytes} \${search_seconds} \${checks_seconds} \${stop_seconds}\""; }
@@ -486,6 +492,9 @@ while IFS= read -r change; do
   check "limits.json refused: ${change}" test -z "$(limits "${T}/limits.${n}.json")"
 done << 'CASES'
 del(.tasks)
+del(.run_seconds)
+.junit_bytes = 0
+.output_bytes = "1"
 .more = 1
 .tasks = 0
 .tasks = -1
@@ -535,6 +544,14 @@ check "input: nothing is sent if a list differs" test \
 check "input: nothing is sent if the sandbox has ended" test \
   "$(in_wrapper "${values} systemctl() { echo inactive; }; echo x > \"\${W}/res/probe\"; rc=0; feed full || rc=\$?; echo \${rc}")" == 3
 rm "${T}/vfx/res/probe"
+begin="${SECONDS}"
+check "input: nothing is sent if the sandbox could not start" test \
+  "$(in_wrapper "${values} systemctl() { echo inactive; }; echo x > \"\${W}/res/probe.stopped\"; rc=0; feed full || rc=\$?; echo \${rc}")" == 3
+rm "${T}/vfx/res/probe.stopped"
+check "input: the end of a start is noted, also of one that fails" test "$(in_wrapper 'start() { echo "start $*"; return 1; }
+  start_probe 5 again; test -e "${W}/res/probe.stopped" && echo noted')" == $'start probe 5 again\nnoted'
+rm "${T}/vfx/res/probe.stopped"
+check "input: neither of the two waits" test "$((SECONDS - begin))" -le 5
 
 # events <name> <JSON> <want>: the values of the dispatch.
 events() {
@@ -725,10 +742,120 @@ gate "only the search has passed" "ready searched" "install 5 /usr/bin/true" "no
 gate "only the recheck is recorded" "ready passed" "install 5 /usr/bin/true" "not started"
 gate "all are recorded" "ready searched passed" "install 5 /usr/bin/true" started
 check "gate: the command is started" grep -q -- "--unit=vfx-install .* -- /usr/bin/true$" "${T}/ran"
+# kernel.core_pattern: only the exact value of setup is good.
+ready() { check "core_pattern: $1: $2" test "$(in_wrapper "${disk} set_up && echo ready || echo refused")" == "$2"; }
+others=("" Core core.%p /core ./core "core " " core" "core x" "|core" "|/usr/bin/true %p" "@core" "@/run/x.socket" $'core\ncore')
+for value in "${others[@]}"; do
+  printf '%s\n' "${value}" > "${T}/vfx.core"
+  gate "core_pattern is '${value}'" "ready searched passed" "install 5 /usr/bin/true" "not started"
+  ready "'${value}'" refused
+done
+rm "${T}/vfx.core"
+gate "core_pattern cannot be read" "ready searched passed" "install 5 /usr/bin/true" "not started"
+echo core > "${T}/vfx.core"
+gate "core_pattern has the value again" "ready searched passed" "install 5 /usr/bin/true" started
+ready "the value of setup" ready
+
+# setup_core <name> <value before> <tee> <want>: the whole setup with stand-ins, and
+# the value after it. What it prints, and whether it was finished.
+setup_core() {
+  local got
+  printf '%s\n' "$2" > "${T}/vfx.core"
+  got="$(in_wrapper "W='${T}/new'; as_root() { if [[ \"\$1\" == tee ]]; then $3; fi; }; fresh_work() { :; }
+    record() { echo \"\$1 \$(cat \"\${CORE_PATTERN}\")\"; }; do_setup")"
+  check "setup: core_pattern: $1" test "${got}" == "$4"
+}
+bad="verifix: sandbox check failed: core_pattern"
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+write='command tee "$2"'
+setup_core "set, before setup is recorded as finished" "|/usr/bin/true" "${write}" "ready core"
+setup_core "it was plain, with another name" "other" "${write}" "ready core"
+setup_core "it cannot be written" "|/usr/bin/true" "return 1" "${bad}"
+setup_core "it has the value, but cannot be written" core "return 1" "${bad}"
+for value in "${others[@]}"; do
+  setup_core "it reads back '${value}'" "${value}" "cat > /dev/null" "${bad}"
+done
+echo core > "${T}/vfx.core"
 gate "the name probe needs no record" "" "probe 5 again" started
 check "gate: and starts only the probe" grep -q -- "--unit=vfx-probe .* -- /usr/bin/python3 -I -B ${T}/vfx/bin/probe.py again$" "${T}/ran"
 gate "a command with the name probe" "" "probe 5 /usr/bin/true" started
 check "gate: is still only an argument of the probe" grep -q -- "-- /usr/bin/python3 -I -B ${T}/vfx/bin/probe.py /usr/bin/true$" "${T}/ran"
+
+echo "# tests/machine.sh"
+# machine <name> <commands> <exit code> <end of the last line>: with stand-ins. The
+# service ssh.service runs while there is a file ssh. Bash can print a line of its own
+# about a process that was ended, so only the last line counts. "comes" waits at most
+# 20 s for a file, and "ended" at most 5 s for the end of the process noted in born.
+# A case ends after 2 minutes, also if it has stopped itself. Then no other one runs.
+mkdir "${T}/machine"
+hung=""
+machine() {
+  local log rc last
+  if [[ -n "${hung}" ]]; then flunk "machine: $1 (not run, as another case hung)"; return; fi
+  rm -rf "${T}/machine/"*
+  echo before > "${T}/machine/core"
+  touch "${T}/machine/ssh"
+  # shellcheck disable=SC2016 # the variables are for the inner shell.
+  log="$(timeout --kill-after=10 120 bash -c 'source "$1"; cd "$2" || exit 9; vfxtest_paths=("$2/path"); core_pattern=core; units=""
+    sudo() { "$@"; }; getent() { return 1; }; mountpoint() { return 1; }
+    systemctl() { case "$*" in "is-active --quiet ssh.service") test -e ssh ;; "start ssh.service") touch ssh ;; is-*) return 1 ;; list-units*) printf "${units}" ;;
+      "reset-failed vfx-*.service vfxtest-left.service") units="" ;; esac; }
+    comes() { for _ in $(seq 400); do if [[ -e "$1" ]]; then return 0; fi; sleep 0.05; done; echo "the file $1 did not come" >&2; return 1; }
+    ended() {
+      for _ in $(seq 50); do
+        if ! kill -0 "$(cat born)" || [[ "$(command ps -o stat= -p "$(cat born)")" == Z* ]]; then echo ended; return; fi
+        sleep 0.1
+      done 2> /dev/null
+      echo "still runs"
+    }
+    eval "$3"' _ "${here}/machine.sh" "${T}/machine" "$2" 2>&1)"
+  rc=$?
+  if [[ "${rc}" -eq 124 || "${rc}" -eq 137 ]]; then hung=yes; fi
+  last="${log##*$'\n'}"
+  if [[ "${rc}" -eq "$3" && "${last##*: }" == "$4" ]]; then pass "machine: $1"; return; fi
+  flunk "machine: $1 (exit ${rc})"
+  tail -n 5 <<< "${log}" | sed 's/^/#   /'
+}
+machine "nothing is there" 'take_machine; echo x' 0 x
+machine "a path is there" 'touch path; take_machine; echo x' 1 "${T}/machine/path"
+machine "a dangling link is there" 'ln -s no path; take_machine; echo x' 1 "${T}/machine/path"
+machine "a unit is there" 'units="vfx-run1.service loaded active running x\n"; take_machine; echo x' 1 vfx-run1.service
+machine "the value cannot be read" 'rm core; take_machine; echo x' 1 "kernel.core_pattern cannot be read"
+machine "a failed unit of the test" 'take_machine; units="vfx-run1.service loaded failed failed x\n"; leave_machine; echo $?' 0 0
+# A child that gets TERM, needs time to end, and makes the path before it does.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+child='take_machine
+  (trap "sleep 0.5; touch path told; exit" TERM; touch set; for _ in $(seq 400); do sleep 0.1; done) > /dev/null 2>&1 &
+  comes set || exit 9'
+gone='leave_machine && test -e told -a ! -e path && echo gone'
+machine "a child that still runs, and needs time to end" "${child}; ${gone}" 0 gone
+machine "the first search fails" "ps() { if [[ -e tried ]]; then command ps \"\$@\"; else touch tried; return 1; fi; }; ${child}; ${gone}" 0 gone
+# The child starts another one after the first search. Without a trap it ends at once.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a process that starts after the first search" 'take_machine
+  ps() { command ps "$@"; if [[ ! -e go ]]; then touch go; comes born; fi; }
+  (comes go; (echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done)) > /dev/null 2>&1 &
+  leave_machine; comes born && ended' 0 ended
+# The same after the second search, and the child ends itself. It must be stopped by
+# then, so there is no other process. The wait of 1 s is only for one that is not.
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a child is stopped before the second search" 'take_machine
+  ps() {
+    command ps "$@"
+    if [[ ! -e first ]]; then touch first; return; fi
+    if [[ ! -e go ]]; then touch go; for _ in $(seq 20); do if [[ -e born ]]; then break; fi; sleep 0.05; done; fi
+  }
+  (comes go; (echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done) &) > /dev/null 2>&1 &
+  leave_machine; if [[ -e born ]]; then ended; else echo "no other one"; fi' 0 "no other one"
+# shellcheck disable=SC2016 # the variables are for the inner shell.
+machine "a child that ignores TERM" 'take_machine
+  (trap "" TERM; echo "${BASHPID}" > pid; mv pid born; for _ in $(seq 400); do sleep 0.1; done) > /dev/null 2>&1 &
+  comes born || exit 9
+  vfxtest_tries=10; leave_machine; echo "$? $(ended)"' 0 "1 ended"
+machine "all is as before" 'take_machine; rm ssh; echo core > core; touch path; leave_machine && test -e ssh -a ! -e path && cat core' 0 before
+machine "a path is left" 'take_machine; rm() { :; }; touch path; leave_machine' 1 "${T}/machine/path"
+machine "the value is left" 'take_machine; echo core > core; tee() { cat; }; leave_machine' 1 kernel.core_pattern
+machine "a service does not start again" 'take_machine; rm ssh; touch() { return 1; }; leave_machine' 1 ssh.service
 
 # usage <arguments...>: refused before anything else.
 usage() {

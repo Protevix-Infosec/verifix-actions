@@ -68,11 +68,11 @@ If the runner image moves off Python 3.12, `bandit.sh` refuses to run until the 
 
 ## Changing a file in the runner bundle
 
-The runner bundle holds `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). `verify.yml` uses the published bundle, not the files of its own commit. So a pull request that changes one of these files, in any byte, must also update the hash, and needs a new release and a new pin: `release-check` fails while the pin in `verify.yml` differs from `runner-bundle/SHA256`.
+The runner bundle holds `verify/verify.sh`, `verify/opengrep/opengrep.sh`, `verify/body/results.py`, `verify/bundle/bundle.py`, `verify/bundle/limits.json`, `verify/bandit/bandit.sh`, `verify/bandit/bandit.ini`, `verify/regression/regression.sh`, `verify/regression/junit.py`, `verify/sandbox/sandbox.sh`, `verify/sandbox/probe.py`, `verify/sandbox/limits.json`, `verify/limits.json` and `requirements/bandit-1.9.4.lock.txt` (see README). `verify.yml` uses the published bundle, not the files of its own commit. So a pull request that changes one of these files, in any byte, must also update the hash, and needs a new release and a new pin: `release-check` fails while the pin in `verify.yml` differs from `runner-bundle/SHA256`.
 
 **The hash detects drift only.** A pull request that changes both a file and the hash passes the checks, so review is the control, not the hash.
 
-The three files in `verify/sandbox/` are not in the bundle yet, because nothing calls them. `tests/verify-unit.sh` names them as the only exception. The pull request that first uses them adds them to the bundle with the steps below and removes the exception.
+Every file under `verify/` must be in the bundle. `tests/verify-unit.sh` checks that.
 
 1. Review the diff of every bundled file and say in the pull request why each one changed. If you cannot explain a change, stop: do not update the hash.
 2. If a file is added, removed or renamed, change the lists in `runner-bundle/build.sh` and `tests/verify-unit.sh`, in the same order, and the file names in this section and the README. A new Bandit version renames the lock file; `tests/fixtures/bandit/stub-python.sh` must then report the new version too. Any change to `runner-bundle/build.sh` also needs its new SHA-256 as `build_sha256` in rule 10 of `.github/workflows/release-check.yml`, in the same pull request. For a file under `verify/`, also change in rule 10 the list of known files (in the order of `LC_ALL=C sort`), the error message and, if the file has expected blocks, those blocks and the `case` that selects them, and change `tests/release-check-selftest.sh`.
@@ -99,7 +99,7 @@ The release must be published **before** the pull request that pins it is merged
 5. Check the draft: the tag name, the target commit, exactly one asset with that name, and that the asset digest GitHub shows is `sha256:` and the hash from step 3.
 6. Publish it: `gh release edit runner-<x.y.z> --repo Protevix-Infosec/verifix-actions --draft=false --latest=false`.
 7. Verify it from outside: download the asset by its public URL without signing in, and compare its SHA-256 again. Check that the tag points to the commit from step 1.
-8. In `verify.yml`, set the URL (the version is in it twice) and the pin in the step `Fetch and verify the runner bundle`. Change the old version and pin in `tests/verify-workflow.sh` and `tests/release-check-selftest.sh` too (see "Changing a pinned version"). `release-check` compares the pin with `runner-bundle/SHA256`, and `verify-e2e` downloads the published asset. Do not merge before `verify-e2e` has passed.
+8. In `verify.yml`, set the URL (the version is in it twice) and the pin in the step `Fetch and verify the runner bundle`. Change the old version in `tests/verify-workflow.sh` too (see "Changing a pinned version"). `release-check` compares the pin with `runner-bundle/SHA256`, and `verify-e2e` downloads the published asset. Do not merge before `verify-e2e` has passed.
 
 ## Publishing a rules bundle
 

@@ -242,11 +242,36 @@ ln -s a.py "${SRC}/link.py"
 mkdir "${T}/outside"
 printf '%b' "${sink}" > "${T}/outside/o.py"
 ln -s "${T}/outside" "${SRC}/outside"
-ln -s "${T}/outside/o.py" "${SRC}/o.py"
+ln -s "${T}/outside" "${SRC}/outside.py"
+ln -s "${T}/outside/o.py" "${SRC}/o.txt"
+ln -s "${SRC}/a.py" "${SRC}/absolute.py"
+ln -s link.py "${SRC}/chain.py"
+mkdir "${SRC}/.github"
+ln -s "${T}/outside/o.py" "${SRC}/.github/o.py"
+engine_on "${SRC}"
+check "links to files are listed under their own names, and linked directories are not entered" test "${ENGINE}" == "1 0 4 4"
 scan "${SRC}" a.py
 check "links to files and directories do not disturb the run or its document" jq -e \
   "(.files | length) == 1 and ${mapped} == [[\"a.py\", 3, \"B605\", 78]]" "${OUT}"
+check "and the log names the excluded link" log_is 1 1 .github/o.py
+rm "${SRC}/absolute.py" "${SRC}/chain.py" "${SRC}/link.py"
+# outside_link <name> <file to link to>
+outside_link() {
+  ln -s "$2" "${SRC}/$1"
+  engine_on "${SRC}"
+  check "$1: a link is listed under its own name" test "${ENGINE}" == "1 0 2 2"
+  scan "${SRC}" a.py
+  expect_code "$1: a link must lead to a file of the repository" bandit_file_skipped "${LOG}" "${RC}"
+  check "$1: its document has the code and does not say what was skipped" error_doc bandit_file_skipped
+  rm "${SRC}/$1"
+}
+outside_link o.py "${T}/outside/o.py"
+outside_link o.pyw ../outside/o.py
+outside_link chain.py o.txt
+outside_link through.py outside/o.py
 ln -s nowhere "${SRC}/dangling.py"
+engine_on "${SRC}"
+check "a dangling link is in the engine's list of errors" test "${ENGINE%% *}:$(jq '.errors | length' "${T}/raw.json")" == "1:1"
 scan "${SRC}" a.py
 expect_code "a dangling link named .py is an error" bandit_file_skipped "${LOG}" "${RC}"
 fresh

@@ -7,7 +7,7 @@
 # It changes the machine: it adds a user and /srv/vfx, stops services and listens
 # on addresses. So it runs only in a job on GitHub's machines, or as root in a
 # container with systemd, where it first adds what such a machine has
-# (stand_in_machine). A few things need the real machine. In a container each of
+# (tests/machine.sh). A few things need the real machine. In a container each of
 # them prints "not shown here"; in a job that line is a failure.
 #
 # The values are made up here, in an event file of the test. Most tests use a copy
@@ -22,62 +22,23 @@ repo="$(dirname "${here}")"
 # shellcheck source=tests/lib.sh
 source "${here}/lib.sh"
 export LC_ALL=C
-in_job=""
-if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then in_job=yes; fi
-
-# stand_in_machine: what the controls need, for a container.
-stand_in_machine() {
-  local base=/home/runner/work/_temp file
-  # As on Ubuntu, resolv.conf is a link into /run. The server is that of the container.
-  mkdir -p /etc/systemd/resolved.conf.d
-  sed -n 's/^nameserver /DNS=/p' /etc/resolv.conf | sed '1i [Resolve]' > /etc/systemd/resolved.conf.d/stand-in.conf
-  umount /etc/resolv.conf
-  ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-  systemctl restart systemd-resolved
-  for file in multipathd ssh; do
-    printf '[Service]\nExecStart=/usr/bin/sleep infinity\n' > "/run/systemd/system/${file}.service"
-    printf '[Socket]\nListenStream=@stand-in-%s\n' "${file}" > "/run/systemd/system/${file}.socket"
-  done
-  systemctl daemon-reload
-  systemctl start multipathd.socket ssh.socket
-  systemctl start multipathd.service ssh.service
-  useradd --create-home runner
-  echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
-  mkdir -p "${base}/files" /home/runner/work/repo /home/runner/actions-runner/cached/1/_diag /opt/hca /opt/hostedtoolcache/Python
-  echo x > /home/runner/actions-runner/cached/1/_diag/Worker_1.log
-  for file in env path output; do : > "${base}/files/${file}"; done
-  cp -r "${repo}/verify" "${repo}/tests" /home/runner/work/repo/
-  chown -R runner:runner /home/runner
-  ip address add 169.254.169.254/32 dev lo
-  systemd-run --quiet --unit=stand-in-metadata /usr/bin/python3 -m http.server 80 --bind 169.254.169.254 --directory /opt/hca
-}
-if [[ -z "${in_job}" && "${1:-}" != "in-container" ]]; then
-  if [[ "$(id -u)" -ne 0 || ! -e /.dockerenv || ! -d /run/systemd/system ]]; then
-    echo "tests/sandbox.sh runs only in a job, or as root in a container with systemd" >&2
-    exit 1
-  fi
-  stand_in_machine || exit 1
-  base=/home/runner/work
-  exec runuser -u runner -- env -i HOME=/home/runner PATH=/usr/sbin:/usr/bin:/sbin:/bin RUNNER_TEMP="${base}/_temp" \
-    GITHUB_WORKSPACE="${base}/repo" GITHUB_ENV="${base}/_temp/files/env" GITHUB_PATH="${base}/_temp/files/path" \
-    GITHUB_OUTPUT="${base}/_temp/files/output" bash "${base}/repo/tests/sandbox.sh" in-container
-fi
-
-not_shown() {
-  echo "not shown here: $1"
-  if [[ -n "${in_job}" ]]; then flunk "$1 must be shown in a job"; fi
-}
+# shellcheck source=tests/machine.sh
+source "${here}/machine.sh"
+on_machine sandbox.sh "$@"
 
 W=/srv/vfx
 extra=/usr/share/vfxtest
 planted=/usr/lib/vfxtest-planted
 marker="${W}/run/work/marker"
-T="$(mktemp -d "${RUNNER_TEMP}/sandbox-test.XXXXXX")" || exit 1
+take_machine
+T="$(mktemp -d "${RUNNER_TEMP}/sandbox-test.XXXXXX")" || no_setup "no temporary folder"
 server=""
 clean_up() {
+  local rc=0
   if [[ -n "${server}" ]]; then kill "${server}" 2> /dev/null; fi
-  sudo umount -R "${W}/run" 2> /dev/null
-  sudo rm -rf "${W}" "${T}" "${extra}" "${planted}"
+  leave_machine || rc=1
+  sudo rm -rf "${T}"
+  if [[ "${rc}" -ne 0 ]]; then exit 1; fi
 }
 trap clean_up EXIT
 nonce="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')"
@@ -235,7 +196,23 @@ printf '[Unit]\nRefuseManualStop=yes\n[Service]\nExecStart=/usr/bin/python3 %s u
 sudo systemctl daemon-reload
 sudo systemctl start iscsid.service
 sleep 1
+# In a job, another value first, as a control. In a container the value is that of the
+# whole machine, so there it is only another plain name.
+# shellcheck disable=SC2016 # $$ is for the inner shell.
+segv=(/usr/bin/bash --noprofile --norc -c 'kill -SEGV "$$"')
+if [[ -n "${in_job}" ]]; then
+  printf '#!/bin/bash\ncat > /dev/null\ntouch "%s"\n' "${T}/mark" > "${T}/value-before"
+  chmod 755 "${T}/value-before"
+  echo "|${T}/value-before" | sudo tee "${core_pattern}" > /dev/null
+  (cd "${T}" && "${segv[@]}") 2> /dev/null
+  for _ in $(seq 50); do if sudo test -e "${T}/mark"; then break; fi; sleep 0.1; done
+  check "the value before setup: the control leaves its mark" sudo test -e "${T}/mark"
+  sudo rm -f "${T}/mark"
+else
+  echo vfxtest-before | sudo tee "${core_pattern}" > /dev/null
+fi
 passes "setup" setup
+check "setup sets kernel.core_pattern" test "$(cat "${core_pattern}")" == core
 sudo find "${W}" -printf '%M %u:%g /%P %l\n' | sed 's/ $//' > "${T}/folders"
 same "setup: owner and mode of each folder" "${T}/folders" "drwxr-xr-x root:root /
 drwxr-xr-x root:root /bin
@@ -290,11 +267,23 @@ for place in "${W}/run" "${W}/run/work"; do
   no_install "another file system over ${place#"${W}/"}"
   sudo umount "${place}"
 done
+echo core.%p | sudo tee "${core_pattern}" > /dev/null
+no_install "another kernel.core_pattern"
+echo core | sudo tee "${core_pattern}" > /dev/null
 stand_in
-check "after both, the install starts" marked
+check "after all of them, the install starts" marked
 check "and run says nothing of its own" test "${RC}" -eq 0 -a ! -s "${T}/log"
 call result install
 check "result" test "$(cat "${T}/log")" == "success 0"
+call run segv 20 "${segv[@]}"
+call result segv
+check "a command that ends with SEGV: signal SEGV" test "$(cat "${T}/log")" == "signal SEGV"
+if [[ -n "${in_job}" ]]; then
+  sleep 5
+  check "after setup: no mark" bash -c '! sudo test -e "$1"' _ "${T}/mark"
+else
+  not_shown "the control for the value before setup"
+fi
 # shellcheck disable=SC2016 # nothing may replace them.
 arguments=('$HOME' '${HOME}' '$$' '%n %%' 'a "b" \x41' '' ';')
 call run arguments 20 /usr/bin/printf '[%s]' "${arguments[@]}"
@@ -359,7 +348,8 @@ same "the visible files and mounts" "${T}/visible" "/etc
 /tmp rw nosuid nodev
 /usr ro nosuid
 /var/tmp rw nosuid nodev"
-# /dev/mqueue belongs to this sandbox alone, and LimitMSGQUEUE limits it.
+# /dev/mqueue belongs to this sandbox alone, and the system's default LimitMSGQUEUE
+# limits it.
 call run writable 60 /usr/bin/bash -c 'find / \( -path /proc -o -path /sys -o -path /usr \) -prune -o -type d -writable -print 2> /dev/null'
 same "the folders that can be written" "${T}/log" "/dev/mqueue
 /dev/shm
@@ -613,7 +603,9 @@ sudo chmod 0700 "${W}/res"
 
 echo "# The start"
 copy sandbox.sh 's|^    "RootDirectory=${W}/root"$|    "RootDirectory=${W}/no-such-folder"|'
+begin="${SECONDS}"
 refused "the sandbox does not start" sandbox_start
+check "the sandbox does not start: this is known soon" test "$((SECONDS - begin))" -le 15
 copy probe.py 's/^def items():$/&\n    time.sleep(30)/'
 (
   when_active vfx-probe.service
@@ -792,8 +784,9 @@ def test_asyncio():
         return await process.wait()
     assert asyncio.run(run()) == 3
 PY
-call run suite 120 /usr/bin/bash -c '/usr/bin/python3 -m venv v && v/bin/python -m pip install --quiet --disable-pip-version-check pytest==8.4.2 \
-  && v/bin/python -m pytest -q -p no:cacheprovider test_uses.py'
+sudo tee "${W}/run/work/pytest.lock.txt" < "${here}/fixtures/verify/regression/pytest.lock.txt" > /dev/null
+call run suite 120 /usr/bin/bash -c '/usr/bin/python3 -m venv v && v/bin/python -m pip install --quiet --disable-pip-version-check \
+  --require-hashes --only-binary=:all: -r pytest.lock.txt && v/bin/python -m pytest -q -p no:cacheprovider test_uses.py'
 cp "${T}/log" "${T}/suite"
 call result suite
 check "an install with pip and a suite work: success 0" test "$(cat "${T}/log")" == "success 0"
@@ -835,8 +828,7 @@ echo "#   $((SECONDS - begin)) s"
 again
 stand_in
 check "the install starts" marked
-# Recorded for the choice of the machine's settings.
-if [[ "$(cat /proc/sys/kernel/core_pattern)" == "|"* ]]; then echo "core_pattern starts a handler: yes"; else echo "core_pattern starts a handler: no"; fi
+check "kernel.core_pattern still has the value of setup" test "$(cat "${core_pattern}")" == core
 if [[ -z "${in_job}" ]]; then not_shown "the machine image, the time of the search on it, and its metadata addresses"; fi
 
 check "no log has a value, a path or an address" bash -c '! grep -qE -e "$1|$2|/|[0-9]+\.[0-9]+\.[0-9]+" "$3"' _ \
