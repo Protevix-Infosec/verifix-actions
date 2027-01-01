@@ -6,8 +6,9 @@
 # Design: Verifix ADR-0026 (Accepted) sections 1 to 4, ADR-0030 (Accepted)
 # sections 3 to 7 (fix bundle, dispatch payload v2, bundle fetch, verify job,
 # pinned engines) and ADR-0035 (Accepted) sections 3 to 5 (this file, the
-# callback body, release-check). ADR-0036 (Accepted) section 6 has the format of
-# the fix bundle. The retries of the bundle fetch (ADR-0035 section 3.8) do not
+# callback body, release-check). ADR-0036 (Accepted) has the regression run and its
+# sandbox (sections 1 to 5, with ADR-0044) and the format of the fix bundle (section
+# 6). The retries of the bundle fetch (ADR-0035 section 3.8) do not
 # change ADR-0030's single successful fetch.
 #
 # Two jobs, as in scan.yml:
@@ -16,17 +17,22 @@
 #           dispatched payload and the inputs, and fetches the fix bundle once.
 #           Then fetches the pinned runner bundle, Opengrep and rules, checks
 #           out the dispatched commit, applies the fix to a copy of it, runs
-#           Opengrep and Bandit on that copy and uploads one closed results
-#           artifact. Everything this job produces is customer-attested
+#           Opengrep and Bandit on that copy, installs the dependencies of the
+#           repository and runs its tests in a sandbox, and uploads one closed
+#           results artifact. Everything this job produces is customer-attested
 #           (ADR-0026 residual risk R1).
 #   report  id-token: write only. Never checks out code and never gets the fix
 #           bundle. Downloads the artifact by id, checks its SHA-256 and its
 #           closed schema, builds the callback body and sends it in the same way
 #           as scan.yml's report job.
 #
-# No step runs code of the repository: its dependencies are not installed and
-# its tests are not run. The results say so: `differential` and `regression`
-# are null.
+# Only the step `regression` runs code of the repository, and only in the sandbox
+# (verify/sandbox/sandbox.sh): the install of its dependencies and its tests. The
+# scripts of the runner bundle use sudo to set it up. The step `engines` has ended
+# before that code starts. The event file, the runner's folders and its processes
+# are not visible in the sandbox, and no code of the repository starts there before
+# its checks have passed. The steps `results` and `upload` run after that code, on
+# the same machine. `differential` is null, because no such step exists.
 #
 # What is a result, and what fails the job. Only a job that succeeds can report,
 # and only what the closed body has a field for (ADR-0035 section 4).
@@ -35,7 +41,9 @@
 #   later step runs, except those that write and upload this result. Also
 #   reported: an engine that failed, ran out of time or missed a file, and a
 #   Bandit that could not be installed. The status of that engine or file then
-#   says so, and it never looks like a run without findings.
+#   says so, and it never looks like a run without findings. Also reported: every
+#   end of the regression run, such as a sandbox that did not pass its checks or no
+#   time left. Only the status `passed` means that the tests passed.
 #   The job fails and nothing is reported: another platform, an invalid payload,
 #   a runner bundle, Opengrep or rules file that cannot be fetched or does not
 #   match its pin, a failed checkout, another commit, a commit over the size
@@ -599,9 +607,11 @@ jobs:
 
       # Opengrep and then Bandit, both on the patched tree, with Verifix rules
       # and configuration only. verify/bandit/bandit.sh installs Bandit from its
-      # hash-locked list. An engine that fails is a result, so there is no
-      # output `status` here.
-      - name: Run Opengrep and Bandit
+      # hash-locked list. The stage sandbox runs beside them, to save time: it
+      # sets up the sandbox and searches it for secrets. No code of the repository
+      # runs yet. An engine that fails is a result, and so is a sandbox that is not
+      # ready, so there is no output `status` here.
+      - name: Run Opengrep and Bandit, and check the sandbox
         id: engines
         if: steps.apply.outputs.status == 'ok'
         env:
@@ -610,11 +620,33 @@ jobs:
           BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
         run: |
           set -euo pipefail
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" sandbox &
+          sandbox=$!
           bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" engines
+          # The next step needs both to have ended. A fault of either one fails
+          # the job.
+          wait "${sandbox}"
+
+      # Installs the dependencies of the repository and runs its tests with pytest,
+      # at most three times, all in the sandbox. This is the only step that runs
+      # code of the repository. Every end of it is a result, so there is no output
+      # `status` here either.
+      - name: Run the tests of the repository in the sandbox
+        id: regression
+        if: steps.apply.outputs.status == 'ok'
+        env:
+          SCAN_JOB_ID: ${{ inputs.scan_job_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          BUNDLE_SHA256: ${{ github.event.client_payload.bundle_sha256 }}
+          LANGUAGE_PROFILE: ${{ inputs.language_profile }}
+        run: |
+          set -euo pipefail
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" regression
 
       # Runs after each reported failure above, but not after a failed step. It
       # reads what the stages left, not the outputs of the steps, so a stage that
-      # did not finish cannot look like one that did.
+      # did not finish cannot look like one that did. After a reported failure
+      # above, `regression` is null in the results. Otherwise it is an object.
       - name: Write the results
         id: results
         env:
@@ -626,7 +658,7 @@ jobs:
           fail() { echo "::error::verifix: $1"; exit 1; }
           # The whole callback body may have 2 MiB (ADR-0035 section 4.1).
           max_bytes=2097152
-          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" results
+          bash "${RUNNER_TEMP}/verifix-runner/verify/verify.sh" results regression
           # One name per run attempt: artifact names are unique within a run.
           name="verifix-results-${GITHUB_RUN_ATTEMPT}.json"
           file="${RUNNER_TEMP}/verifix-out/${name}"
@@ -804,6 +836,16 @@ jobs:
                 then $status == "ok" and (.skipped_count | whole(0; 1000)) and (.files | files(["scanned"]; bandit_result))
                 else (.error_code | bandit_status) == $status and .skipped_count == null
                   and (.files | files(["error"]; false)) end;
+            # The counts are those of the first run. One that is not known is null.
+            def regression_result:
+              closed(["failed", "passed", "skipped", "status"])
+              and (.status | one_of(["passed", "failed", "baseline_failed", "flaky", "isolation_failed", "setup_error",
+                "timeout", "output_capped", "no_tests"]))
+              and all(.passed, .failed, .skipped; . == null or whole(0; 1000000))
+              and if .status == "isolation_failed" then all(.passed, .failed, .skipped; . == null)
+                elif .status == "passed" then .failed == 0 and (.passed | whole(1; 1000000))
+                elif .status == "failed" then .failed | whole(1; 1000000)
+                else true end;
             length == 1 and (.[0]
               | closed(["bundle_sha256", "commit_sha", "cross_engine", "differential", "engines", "failure_code", "kind",
                   "regression", "rescan", "scan_job_id", "verify_status", "version"])
@@ -815,15 +857,16 @@ jobs:
                 and all(.[]; closed(["engine", "status", "version"])
                   and (.status | one_of(["ok", "error", "timeout", "incomplete", "not_run"])))
                 and [.[] | [.engine, .version]] == [["opengrep", "1.33.1"], ["bandit", "1.9.4"]])
-              and .differential == null and .regression == null
+              and .differential == null
               and (.engines[0].status as $opengrep | .engines[1].status as $bandit
                 | if .verify_status == "failed" then
                     (.failure_code | one_of(["bundle_fetch_failed", "bundle_rejected", "apply_failed"]))
                     and .bundle_sha256 == (if .failure_code == "bundle_fetch_failed" then null else env.BUNDLE_SHA256 end)
                     and $opengrep == "not_run" and $bandit == "not_run" and .rescan == null and .cross_engine == null
+                    and .regression == null
                   else
                     .verify_status == "ok" and .failure_code == null and .bundle_sha256 == env.BUNDLE_SHA256
-                    and $opengrep != "not_run"
+                    and $opengrep != "not_run" and (.regression | regression_result)
                     and (.rescan | closed(["files"]) and (.files | files(["scanned", "not_scanned"]; rescan_result))
                       and all(.files[]; .status == "scanned" or .results == [])
                       and ($opengrep == "ok" or all(.files[]; .status == "not_scanned")))
