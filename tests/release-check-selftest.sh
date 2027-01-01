@@ -13,6 +13,10 @@ T="$(mktemp -d)"
 trap 'rm -rf "${T}"' EXIT
 yq -e '.jobs.policy.steps[] | select(.name == "Policy checks") | .run' "${repo}/.github/workflows/release-check.yml" \
   > "${T}/policy.sh" || { echo "policy step not found"; exit 1; }
+# actionlint adds a line to a script and writes it into a pipe that nothing reads
+# yet. A pipe holds 64 KiB, so with a longer script it never ends.
+check "the policy script is short enough for actionlint ($(stat -c %s "${T}/policy.sh") bytes)" \
+  test "$(stat -c %s "${T}/policy.sh")" -lt 65400
 
 # Several cases run at the same time, each in its own copy and subshell, so a
 # case sees LINE and the other variables as they were when it was started. Each
@@ -579,12 +583,12 @@ vary "another value in the job env" "job env must hold exactly the bundle URL" "
 vary "no job env" "unexpected job keys" "del(${job}.env)"
 vary "another pinned action" "only checkout and upload use an action" "${job}.steps |= [${checkout}] + ."
 vary "an action pinned by tag" "uses must be actions/" "${job}.steps[0] = {\"id\": \"platform\", \"uses\": \"actions/checkout@v7\"}"
-order="the steps must be exactly the twelve expected ones, by id and name, in this order"
+order="the steps must be exactly the thirteen expected ones, by id and name, in this order"
 vary "the steps in another order" "${order}" "${job}.steps |= [.[1], .[0]] + .[2:]"
 vary "no platform gate" "${order}" "del(${job}.steps[0])"
 vary "a step after the last one" "${order}" "${job}.steps += [{\"id\": \"more\", \"run\": \"true\"}]"
 vary "a step without an id" "${order}" "${job}.steps += [{\"run\": \"true\"}]"
-for id in platform validate fetch runner check tools checkout commit apply engines results upload; do
+for id in platform validate fetch runner check tools checkout commit apply engines regression results upload; do
   vary "no step ${id}" "${order}" "del(${job}.steps[$(at ${job} ${id})])"
   vary "another name for step ${id}" "${order}" "${job}.steps[$(at ${job} ${id})].name += \" x\""
 done
@@ -599,21 +603,27 @@ conditions="the conditions of the steps must stay exactly as they are"
 for id in platform validate fetch runner results upload; do
   vary "a condition on step ${id}" "${conditions}" "${job}.steps[$(at ${job} ${id})].if = \"always()\""
 done
-for id in check tools checkout commit apply engines; do
+for id in check tools checkout commit apply engines regression; do
   vary "no condition on step ${id}" "${conditions}" "del(${job}.steps[$(at ${job} ${id})].if)"
   vary "step ${id} runs also after a failure" "${conditions}" "${job}.steps[$(at ${job} ${id})].if |= \"always() || \" + ."
 done
-vary "engines waits for another step" "${conditions}" "${job}.steps[$(at ${job} engines)].if |= sub(\"apply\", \"check\")"
+for id in engines regression; do
+  vary "${id} waits for another step" "${conditions}" "${job}.steps[$(at ${job} ${id})].if |= sub(\"apply\", \"check\")"
+done
 vary "a condition in the report job" "verify.yml report: a step has an unexpected key" "${report}.steps[3].if = \"always()\""
 only="verify.yml verify: the env of the steps must stay exactly as it is"
 vary "an env on the fetch step" "${only}" "${job}.steps[2].env.X = \"1\""
 vary "another value in the env of validate" "${only}" "${job}.steps[1].env.X = \"1\""
 vary "a value missing in the env of validate" "${only}" "del(${job}.steps[1].env.RUNNER_ENV)"
 vary "another expression in the env of validate" "${only}" "${job}.steps[1].env.RUNNER_ENV = \"github-hosted\""
-for id in check apply engines results; do
+for id in check apply engines regression results; do
   vary "another commit in the env of ${id}" "${only}" "${job}.steps[$(at ${job} ${id})].env.COMMIT_SHA = \"\${{ github.sha }}\""
   vary "another bundle hash in the env of ${id}" "${only}" "${job}.steps[$(at ${job} ${id})].env.BUNDLE_SHA256 = \"x\""
 done
+tests="${job}.steps[$(at ${job} regression)]"
+vary "no language profile for the regression run" "${only}" "del(${tests}.env.LANGUAGE_PROFILE)"
+vary "a fixed language profile for the regression run" "${only}" "${tests}.env.LANGUAGE_PROFILE = \"python-3.12\""
+vary "the nonce in the env of the regression run" "${only}" "${tests}.env.X = \"\${{ github.event.client_payload.nonce }}\""
 # The actions and their settings.
 uses="only checkout and upload use an action, with exactly the expected settings"
 vary "a with on a run step" "${uses}" "${job}.steps[2].with.x = \"1\""
@@ -643,7 +653,26 @@ vary "a stage run in another step" "${stages}" \
   "${job}.steps[7].run += \"bash \\\"\${RUNNER_TEMP}/verifix-runner/verify/verify.sh\\\" engines\\n\""
 vary "another script of the runner bundle" "${stages}" \
   "${job}.steps[$(at ${job} engines)].run += \"bash \\\"\${RUNNER_TEMP}/verifix-runner/verify/bandit/bandit.sh\\\"\\n\""
-vary "a failure of a stage ignored" "${stages}" "${job}.steps[$(at ${job} engines)].run |= sub(\"engines\\n\", \"engines || true\\n\")"
+engines="${job}.steps[$(at ${job} engines)]"
+results="${job}.steps[$(at ${job} results)]"
+vary "a failure of a stage ignored" "${stages}" "${engines}.run |= sub(\"engines\\n\", \"engines || true\\n\")"
+# The sandbox stage beside engines. A dot stands for a character of the shell.
+beside='bash .[^\n]*verify.sh. sandbox &\n'
+vary "no sandbox stage" "${stages}" "${engines}.run |= sub(\"${beside}\", \"\")"
+vary "the sandbox stage not beside engines" "${stages}" "${engines}.run |= sub(\"sandbox &\", \"sandbox\")"
+vary "the process of the sandbox stage not kept" "${stages}" "${engines}.run |= sub(\"sandbox=..\\n\", \"\")"
+vary "another process kept" "${stages}" "${engines}.run |= sub(\"sandbox=..\\n\", \"sandbox=1\\n\")"
+vary "nothing waits for the sandbox stage" "${stages}" "${engines}.run |= sub(\"wait .*\\n\", \"\")"
+vary "a wait for no process" "${stages}" "${engines}.run |= sub(\"wait .*\\n\", \"wait\\n\")"
+vary "a failure of the sandbox stage ignored" "${stages}" "${engines}.run |= sub(\"(wait .*)\\n\", \"\${1} || true\\n\")"
+vary "engines before the sandbox stage" "${stages}" \
+  "${engines}.run |= sub(\"(${beside}sandbox=..\\n)(bash [^\\n]*engines\\n)\", \"\${2}\${1}\")"
+vary "the regression stage in the engines step too" "${stages}" \
+  "${engines}.run += \"bash \\\"\${RUNNER_TEMP}/verifix-runner/verify/verify.sh\\\" regression\\n\""
+vary "a failure of the regression stage ignored" "${stages}" "${tests}.run |= sub(\"regression\\n\", \"regression || true\\n\")"
+vary "the regression step runs another stage" "${stages}" "${tests}.run |= sub(\"regression\\n\", \"engines\\n\")"
+vary "the regression script run directly" "${stages}" "${tests}.run |= sub(\"verify.sh. regression\", \"regression/regression.sh\\\"\")"
+vary "results without the regression run" "${stages}" "${results}.run |= sub(\"results regression\", \"results\")"
 # The report job.
 vary "the report job's name" "the job name must stay report" "${report}.name = \"Report\""
 vary "the report job does not wait" "verify.yml report: unexpected job keys" "del(${report}.needs)"

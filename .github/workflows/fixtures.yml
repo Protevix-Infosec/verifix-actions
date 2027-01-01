@@ -45,10 +45,13 @@
 #                           committed SHA-256 (runner-bundle/SHA256).
 #   verify-e2e              the steps of verify.yml in order, with the published
 #                           runner bundle, the pinned Opengrep and rules, and
-#                           Bandit from PyPI. Only the fetch of the fix bundle,
-#                           the checkout and the callback are stubs. Not a
-#                           required check: it needs four downloads.
-# No job has secrets or write permissions, and none runs customer code.
+#                           Bandit from PyPI. The fetch of the fix bundle, the
+#                           checkout and the callback are stubs. The sandbox and
+#                           the regression run are real in one case, and
+#                           stand-ins otherwise. Not a required check: it needs
+#                           downloads, also from PyPI.
+# No job has secrets or write permissions, and none runs customer code. The jobs
+# sandbox and verify-e2e run small projects made by the tests, in the sandbox.
 
 name: fixtures
 

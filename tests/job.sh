@@ -10,11 +10,16 @@
 # another expression or condition, stops the job, so a change cannot pass
 # unnoticed.
 #
+# sandbox.sh and regression.sh of the runner bundle change the machine. So after
+# the step runner they are replaced by stand-ins too, unless a test sets
+# JOB_SANDBOX to "real".
+#
 # new_job <dir> sets JOB, a directory with
 #   event.json   the dispatch event, written by job_event
-#   net/         what the curl stub answers and records
+#   net/         what the curl stub and the two stand-ins answer and record
 #   verify/, report/   for each job: rt (RUNNER_TEMP), ws (GITHUB_WORKSPACE),
-#                      out/<step> (GITHUB_OUTPUT) and log/<step>
+#                      out/<step> (GITHUB_OUTPUT), files/<step>.env and .path
+#                      (GITHUB_ENV and GITHUB_PATH) and log/<step>
 #   artifact/<id>/<name>, outputs   what the verify job leaves for report
 # run_job <verify|report> sets RAN, the steps that ran, and FAILED, the step
 # that failed or nothing.
@@ -25,6 +30,7 @@ JOB_CAPABILITY="-Cz8wXyV6uT_sRqP5oNmLkJ4iHgFeDcB3aZ2yX1wVu8"
 JOB_ID="11111111-2222-4333-8444-555555555555"
 # A script to run in place of a step's own one, by step id.
 declare -A REPLACE=()
+JOB_SANDBOX=stand-in
 
 new_job() {
   JOB="$1"
@@ -123,12 +129,20 @@ may_run() {
   [[ "$(value_of "${job_dir}/out/${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")" == "${BASH_REMATCH[3]}" ]]
 }
 
+# place_stand_ins: in the unpacked runner bundle, which is read-only.
+place_stand_ins() {
+  local name to="${job_dir}/rt/verifix-runner/verify"
+  for name in sandbox regression; do
+    chmod u+w "${to}/${name}/${name}.sh" && cp "${job_here}/fixtures/verify/${name}-standin.sh" "${to}/${name}/${name}.sh" || return 1
+  done
+}
+
 run_job() {
   local job="$1" job_dir="${JOB}/$1" count i id step_json uses script name text
   local -a variables
   RAN=""
   FAILED=""
-  mkdir -p "${job_dir}/rt" "${job_dir}/ws" "${job_dir}/out" "${job_dir}/log" "${job_dir}/home"
+  mkdir -p "${job_dir}/rt" "${job_dir}/ws" "${job_dir}/out" "${job_dir}/files" "${job_dir}/log" "${job_dir}/home"
   count="$(jq --arg job "${job}" '.jobs[$job].steps | length' "${JOB}/workflow.json")"
   for ((i = 0; i < count; i++)); do
     step_json="$(jq -c --arg job "${job}" --argjson i "${i}" '.jobs[$job].steps[$i]' "${JOB}/workflow.json")"
@@ -161,14 +175,20 @@ run_job() {
       script="${job_dir}/${id}.sh"
       jq -j .run <<< "${step_json}" > "${script}"
     fi
+    : > "${job_dir}/files/${id}.env"
+    : > "${job_dir}/files/${id}.path"
     (
       cd "${job_dir}/ws" || exit 125
       exec env -i PATH="${JOB}/bin-${job}:/usr/bin:/bin" HOME="${job_dir}/home" LANG=C.UTF-8 RUNNER_OS=Linux RUNNER_ARCH=X64 \
         RUNNER_TEMP="${job_dir}/rt" GITHUB_WORKSPACE="${job_dir}/ws" GITHUB_OUTPUT="${job_dir}/out/${id}" \
         GITHUB_EVENT_PATH="${JOB}/event.json" GITHUB_EVENT_NAME=repository_dispatch GITHUB_RUN_ATTEMPT=1 \
+        GITHUB_ENV="${job_dir}/files/${id}.env" GITHUB_PATH="${job_dir}/files/${id}.path" \
         VFX_NET="${JOB}/net" VFX_REAL="${VFX_REAL:-}" "${variables[@]}" \
         bash --noprofile --norc -eo pipefail "${script}"
     ) < /dev/null > "${job_dir}/log/${id}" 2>&1 || { FAILED="${id}"; return; }
+    if [[ "${id}" == "runner" && "${JOB_SANDBOX}" != "real" ]]; then
+      place_stand_ins || { FAILED="stand-ins"; return; }
+    fi
   done
   : > "${JOB}/outputs.${job}"
   while IFS='=' read -r name text; do
@@ -238,7 +258,16 @@ body_agrees() {
     (keys_unsorted == ["version", "kind", "scan_job_id", "nonce", "commit_sha", "artifact_digest", "bundle_sha256",
       "verify_status", "failure_code", "engines", "rescan", "cross_engine", "differential", "regression"])
     and .version == 2 and .kind == "verify" and .scan_job_id == $id and .nonce == $nonce and .commit_sha == $commit
-    and .artifact_digest == $digest and .differential == null and .regression == null
+    and .artifact_digest == $digest and .differential == null
+    and (.verify_status == "failed") == (.regression == null)
+    and (.regression == null or (.regression
+      | keys == ["failed", "passed", "skipped", "status"]
+        and ([.passed, .failed, .skipped] | all(. == null or (type == "number" and . >= 0 and . == floor)))
+        and (.status != "passed" or (.passed > 0 and .failed == 0))
+        and (.status != "failed" or .failed > 0)
+        and (.status != "isolation_failed" or [.passed, .failed, .skipped] == [null, null, null])
+        and (.status | IN("passed", "failed", "baseline_failed", "flaky", "no_tests", "timeout", "output_capped",
+          "isolation_failed", "setup_error"))))
     and [.engines[] | .engine, .version] == ["opengrep", "1.33.1", "bandit", "1.9.4"]
     and (.verify_status == "failed") == (.failure_code != null)
     and (.verify_status == "failed") == (.rescan == null)

@@ -1,9 +1,9 @@
 # shellcheck shell=bash
-# For the two tests that need the real systemd, tests/sandbox.sh and
-# tests/regression.sh. Sourced, not run. They change the machine, so they run only
-# in a job on GitHub's machines, or as root in a container with systemd, where
-# this first adds what such a machine has. Needs ${repo} and ${here}. One job runs
-# both tests on the same machine, so each leaves it as it was.
+# For the tests that need the real systemd, tests/sandbox.sh, tests/regression.sh
+# and one run of tests/verify-e2e.sh. Sourced, not run. They change the machine, so
+# they run only in a job on GitHub's machines, or as root in a container with
+# systemd, where this first adds what such a machine has. Needs ${repo} and ${here}.
+# One job runs the first two on the same machine, so each leaves it as it was.
 in_job=""
 if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then in_job=yes; fi
 
@@ -30,7 +30,7 @@ stand_in_machine() {
   echo x > /home/runner/actions-runner/cached/1/_diag/Worker_1.log
   for file in env path output; do : > "${base}/files/${file}"; done
   # shellcheck disable=SC2154 # set by the test that sources this file.
-  cp -r "${repo}/verify" "${repo}/tests" /home/runner/work/repo/
+  cp -r "${repo}/verify" "${repo}/tests" "${repo}/.github" /home/runner/work/repo/
   chown -R runner:runner /home/runner
   ip address add 169.254.169.254/32 dev lo
   systemd-run --quiet --unit=stand-in-metadata /usr/bin/python3 -m http.server 80 --bind 169.254.169.254 --directory /opt/hca \
