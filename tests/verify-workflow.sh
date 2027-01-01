@@ -807,7 +807,7 @@ check "the recorder saw tar (control)" grep -qaF "CALL tar" "${D}/record"
 check "nothing in it can be written" test -z "$(find "${D}/rt/verifix-runner" -perm /222 -print -quit)"
 mapfile -d '' -t argv < "${D}/argv.1"
 check "the URL is the release asset" test "${argv[-1]}" == \
-  "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.1.0/verifix-runner-0.1.0.tar"
+  "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.2.0/verifix-runner-0.2.0.tar"
 check "the download has a size limit, and TLS on every redirect" bash -c \
   '[[ " $1 " == *" --max-filesize 1048576 "* && " $1 " == *" --proto =https --proto-redir =https --tlsv1.2 "* ]]' _ "${argv[*]}"
 cp "${T}/runner.tar" "${T}/changed.tar"
@@ -955,7 +955,7 @@ n_job=0
 job() {
   n_job=$((n_job + 1))
   new_job "${T}/job${n_job}" || exit 1
-  cp "${T}/runner.tar" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+  cp "${T}/runner.tar" "${JOB}/net/files/verifix-runner-0.2.0.tar"
   echo "$1" > "${JOB}/net/mode"
   REPLACE[tools]="${T}/tools.sh"
   job_event "${head_sha}" "$2" "${3:-.}"
@@ -1030,11 +1030,11 @@ unset -f before_engines
 # fails <name> <step> <code>: the verify job fails there, and nothing after it
 # runs, so there is no artifact and no job output.
 fails() { run_job verify; job_failed_with "$@"; }
-job clean "${T}/fix.none"; rm "${JOB}/net/files/verifix-runner-0.1.0.tar"
+job clean "${T}/fix.none"; rm "${JOB}/net/files/verifix-runner-0.2.0.tar"
 fails "no runner bundle fails the job" runner runner_download_failed
-job clean "${T}/fix.none"; cp "${T}/changed.tar" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+job clean "${T}/fix.none"; cp "${T}/changed.tar" "${JOB}/net/files/verifix-runner-0.2.0.tar"
 fails "another runner bundle fails the job" runner runner_hash_mismatch
-job clean "${T}/fix.none"; rm "${JOB}/net/bundle" "${JOB}/net/files/verifix-runner-0.1.0.tar"
+job clean "${T}/fix.none"; rm "${JOB}/net/bundle" "${JOB}/net/files/verifix-runner-0.2.0.tar"
 fails "no runner bundle fails the job, also when the fix bundle is missing" runner runner_download_failed
 job clean "${T}/fix.none"; unset 'REPLACE[tools]'
 fails "an Opengrep that cannot be fetched fails the job" tools opengrep_download_failed

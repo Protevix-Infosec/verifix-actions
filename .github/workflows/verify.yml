@@ -362,8 +362,8 @@ jobs:
 
           # ---- verifix: main ----
           fetch_verified runner \
-            "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.1.0/verifix-runner-0.1.0.tar" \
-            "329bd9c0b9af49daeb39f9603cc64dcbe2dc6979cc209242ef52b02028f0163f" \
+            "https://github.com/Protevix-Infosec/verifix-actions/releases/download/runner-0.2.0/verifix-runner-0.2.0.tar" \
+            "713dba90107bf22a01f5da41d1d42be31d8f2fabcba959380f6625bb3c782d9c" \
             "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_MAX_BYTES}"
           extract_runner "${RUNNER_TEMP}/verifix-runner.tar" "${RUNNER_TEMP}/verifix-runner"
           echo "verifix: runner bundle verified"
